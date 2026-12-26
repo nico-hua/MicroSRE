@@ -1,6 +1,8 @@
 # 复制为当前工作目录下的 tools.toml，自定义内置工具和远端 MCP 服务。
 # 文件或 builtin 字段缺失时启用全部内置工具。builtin = [] 仅关闭内置工具。
 [tools]
+# 同一轮内置工具和 MCP 工具合计的最大并发数，须为正整数。设为 1 按请求顺序串行执行。
+max_concurrency = 4
 builtin = [
     "get_current_time",   # 系统当前 UTC 时间
     "query_logs",         # 模拟日志

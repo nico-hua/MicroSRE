@@ -9,6 +9,7 @@ from typing import Any, Protocol, TypedDict, runtime_checkable
 from pydantic import BaseModel, JsonValue
 
 DEFAULT_TOOL_TIMEOUT_SECONDS = 30.0
+DEFAULT_MAX_CONCURRENCY = 4
 
 
 class ToolArgumentError(ValueError):
@@ -24,7 +25,11 @@ class ToolDefinition(TypedDict):
 
 
 class Tool(Protocol):
-    """注册器在执行前按工具声明的 Pydantic 模型或 JSON Schema 校验输入。"""
+    """注册器按 Pydantic 模型或 JSON Schema 校验输入。
+
+    线程安全的工具可声明 supports_concurrency = True。共享同一非并发资源的工具
+    用 concurrency_group 指向该资源实例。这两项都是可选的本地执行信息。
+    """
 
     name: str
     description: str

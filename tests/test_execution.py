@@ -36,7 +36,7 @@ def request(*services: str, usage: TokenUsage | None = None) -> Message:
 
 
 def test_all_requests_run_even_when_last_batch_exceeds_thirty() -> None:
-    """整批请求串行执行，即使是最后一轮也要按原标识回填全部结果。"""
+    """并发数不限制整批大小，最后一轮也要按原标识回填全部结果。"""
     services = [f"service-{i}" for i in range(32)]
     model = FakeLLM(request("order"), request(*services))
     tool = FakeTool({"order": "OK", **{name: name for name in services}})
@@ -55,7 +55,7 @@ def test_all_requests_run_even_when_last_batch_exceeds_thirty() -> None:
 
 
 def test_three_simulated_tools_run_across_rounds() -> None:
-    """上一轮已查日志，接下来仍可串行执行不同工具，并继续请求模型。"""
+    """上一轮已查日志，接下来仍可批量执行不同工具，并按原顺序回填。"""
     factories = builtin_factories()
     tools = [factories[name]() for name in ("query_logs", "query_metrics", "get_service_status")]
     batch = Message(

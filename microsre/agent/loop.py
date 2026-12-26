@@ -1,4 +1,4 @@
-"""按模型轮数串行调度同步模型和已注册工具。"""
+"""按轮调用模型，待本轮工具结果全部就绪后按请求顺序回填。"""
 
 import time
 from collections.abc import Callable, Sequence
@@ -64,8 +64,7 @@ class AgentLoop:
                 final_answer = assistant.content
                 break
 
-            for call in assistant.tool_calls:
-                result = registry.execute(call)
+            for result in registry.execute_batch(assistant.tool_calls):
                 messages.append(Message(role="tool", tool_result=result))
 
         stats.elapsed_seconds = self._clock() - started

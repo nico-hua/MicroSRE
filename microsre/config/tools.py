@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, ValidationError
 
-from microsre.tools.base import validate_tool_name
+from microsre.tools.base import DEFAULT_MAX_CONCURRENCY, validate_tool_name
 
 
 class ToolConfigurationError(ValueError):
@@ -22,13 +22,14 @@ class MCPServerSettings(BaseModel, extra="forbid", strict=True, hide_input_in_er
     allowed_tools: list[str] = Field(default_factory=list)
 
 
-class _BuiltinSelection(BaseModel, extra="forbid", strict=True):
-    """[tools] 下只允许 builtin，缺省启用全部，空数组禁用全部。"""
+class _ToolsTable(BaseModel, extra="forbid", strict=True, hide_input_in_errors=True):
+    """[tools] 下的内置工具清单和所有工具共用的并发上限。"""
 
     builtin: list[str] | None = None
+    max_concurrency: int = Field(default=DEFAULT_MAX_CONCURRENCY, ge=1)
 
 
-class ToolSettings(_BuiltinSelection):
+class ToolSettings(_ToolsTable):
     """提供按声明顺序加载的内置工具和 MCP 服务。"""
 
     mcp_servers: dict[str, MCPServerSettings] = Field(default_factory=dict)
@@ -37,7 +38,7 @@ class ToolSettings(_BuiltinSelection):
 class _ToolsFile(BaseModel, extra="forbid", strict=True):
     """区分两个顶层表，避免拼写或嵌套错误导致意外启用工具。"""
 
-    tools: _BuiltinSelection = Field(default_factory=_BuiltinSelection)
+    tools: _ToolsTable = Field(default_factory=_ToolsTable)
     mcp_servers: dict[str, MCPServerSettings] = Field(default_factory=dict)
 
 
@@ -100,13 +101,19 @@ def load_tool_settings() -> ToolSettings:
         raise ToolConfigurationError("tools.toml 的 TOML 语法错误，请检查重复定义。") from None
     except ValidationError as exc:
         # 错误路径中可能含有用户输入的表名，不能直接转发校验异常。
-        if exc.errors(include_input=False)[0]["loc"][0] == "mcp_servers":
+        location = exc.errors(include_input=False)[0]["loc"]
+        if location == ("tools", "max_concurrency"):
+            raise ToolConfigurationError(
+                "tools.toml 的 tools.max_concurrency 必须是正整数。"
+            ) from None
+        if location[0] == "mcp_servers":
             raise ToolConfigurationError(
                 "tools.toml 的 mcp_servers 须按服务名分表，仅支持布尔值 enabled、"
                 "字符串 url 和字符串数组 allowed_tools。"
             ) from None
         raise ToolConfigurationError(
-            "tools.toml 仅支持 [tools] 和 [mcp_servers.服务名]，tools.builtin 须为字符串数组。"
+            "tools.toml 仅支持 [tools] 和 [mcp_servers.服务名]。"
+            "请检查 tools.builtin 字符串数组和 tools.max_concurrency 正整数。"
         ) from None
 
     seen: set[str] = set()
@@ -118,4 +125,8 @@ def load_tool_settings() -> ToolSettings:
         seen.add(name)
     for name, server in settings.mcp_servers.items():
         _validate_server(name, server)
-    return ToolSettings(builtin=settings.tools.builtin, mcp_servers=settings.mcp_servers)
+    return ToolSettings(
+        builtin=settings.tools.builtin,
+        max_concurrency=settings.tools.max_concurrency,
+        mcp_servers=settings.mcp_servers,
+    )

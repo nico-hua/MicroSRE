@@ -34,7 +34,7 @@
 
 ### MCP 客户端
 
-MCP（模型上下文协议）默认禁用，没有启用的服务时加载器不会启动事件循环。每个启用的 `[mcp_servers.<服务名>]` 对应一个 Streamable HTTP 会话。当前不支持 stdio、旧版 SSE、OAuth、热更新或并发调用。
+MCP（模型上下文协议）默认禁用，没有启用的服务时加载器不会启动事件循环。每个启用的 `[mcp_servers.<服务名>]` 对应一个 Streamable HTTP 会话。不同会话可并发调用，同一会话内按请求顺序串行。当前不支持 stdio、旧版 SSE、OAuth 或热更新。
 
 1. **连接与发现**　[mcp_connections()](../microsre/tools/mcp/client.py) 统一管理单次命令的连接。AnyIO 的 `BlockingPortal` 将同步调用交给异步事件循环，由官方 `mcp` SDK 初始化会话。每个服务在加载时只做一次分页发现，遇到重复游标即报错。初始化与整次分页发现各限时 30 秒，后续各轮复用连接。
 2. **筛选与注册**　加载器按服务声明顺序和 `allowed_tools` 顺序注册，仅精确匹配远端原名。模型看到 `服务名__工具原名`。白名单项缺失、名称冲突或输入 Schema 无效时加载失败。若白名单工具标有 `readOnlyHint=false` 或 `destructiveHint=true`，也会中止加载。启用前需要人工核实工具只读，并在服务端限制权限。
@@ -51,12 +51,13 @@ CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](..
 
 | 操作 | 行为 |
 | --- | --- |
-| `ToolRegistry(tools)`、`register(tool)` | 批量初始化和单个注册共用同一路径。名称须唯一且匹配 `[A-Za-z0-9_-]{1,64}`。超时与参数 Schema 校验全部通过后才写入字典。 |
+| `ToolRegistry(tools, max_concurrency=4)`、`register(tool)` | 批量初始化和单个注册共用同一路径。名称须唯一且匹配 `[A-Za-z0-9_-]{1,64}`。超时与参数 Schema 校验全部通过后才写入字典。 |
 | `list_names()` | 按注册顺序返回新的名称列表。 |
 | `get(name)` | 返回原工具的注册记录，名称未知时返回 `None`。 |
-| `for_run(stats, clock=clock)` | 浅拷贝注册表，复用已注册的工具实例、定义缓存和超时配置。为本次调查单独维护执行统计与连续调用记录。 |
+| `for_run(stats, clock=clock)` | 保留并发上限，浅拷贝注册表，复用工具实例、定义缓存和超时配置。本次调查独立维护统计与连续调用记录。 |
 | `get_definitions()` | 按注册顺序返回仅含名称、描述及参数 Schema 的定义副本。 |
-| `execute(call)` | 处理一个请求，返回与原 `tool_call_id` 配对的 `ToolResult`。 |
+| `execute_batch(calls) -> list[ToolResult]` | 处理一轮的全部请求。结果与输入等长、同序，成功和失败都保留原 `tool_call_id`。 |
+| `execute(call)` | 复用批处理逻辑，返回一条 `ToolResult`。 |
 
 注册时缓存[工具定义](../microsre/tools/base.py)。每次模型请求（含重试）都通过 `get_definitions()` 取得定义的深拷贝。客户端改写嵌套参数的默认值不会影响同轮重试、后续轮次或其他调查。
 
@@ -64,7 +65,7 @@ CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](..
 
 每次 [AgentLoop.run()](../microsre/agent/loop.py) 新建消息历史和 [ExecutionStats](../microsre/agent/stats.py)，调用 `registry.for_run(stats, clock=clock)` 取得本次调查的注册器。各轮共用它的判重状态和计数，下一次调查重新开始。
 
-循环负责轮数、模型重试、Token 统计和消息回填。每次请求把历史和工具定义的副本传给 [LLMClient](../microsre/llm/base.py)。保存完整的助手消息副本后，依次调用注册器的 `execute(call)`，将每个结果写入一条 `tool` 消息。
+循环负责轮数、模型重试、Token 统计和消息回填。每次请求把历史和工具定义的副本传给 [LLMClient](../microsre/llm/base.py)。保存完整的助手消息副本后，若有工具请求，循环将整批 `tool_calls` 交给注册器。收齐结果后按请求顺序追加 `tool` 消息，再决定是否进入下一轮。
 
 ```mermaid
 flowchart TD
@@ -82,20 +83,17 @@ flowchart TD
     Outcome -->|是| Save["追加 assistant，累计已报告的 Token"]
     Save --> Calls{"有工具请求？"}
     Calls -->|否| Final["返回 final_answer 和统计"]
-    Calls -->|是| Next["按顺序取一条工具请求"]
-    subgraph Registry["ToolRegistry.execute(call)"]
-        Lookup["请求次数加一，按名称查找工具"] --> Check{"查找、参数校验和判重通过？"}
-        Check -->|否| Failure["生成结构化错误"]
-        Check -->|是| Tool["执行次数加一，按工具时限调用并计时"]
-        Tool -->|成功| Result["返回带原调用标识的 ToolResult"]
-        Tool -->|超时或异常| Failure
-        Failure --> Result
+    subgraph Registry["ToolRegistry.execute_batch(calls)"]
+        Prepare["按请求顺序准备整批，记录校验和判重错误"] --> Ready{"还有可执行的请求？"}
+        Ready -->|是| Run["在并发上限内调度，遵守独占与会话顺序"]
+        Run --> Collect["按原始索引收齐结果与错误，汇总执行次数"]
+        Ready -->|否| Collect
     end
-    Next --> Lookup
-    Result --> Append["AgentLoop 按 tool_call_id 追加 tool 消息"]
-    Append --> More{"本轮还有请求？"}
-    More -->|是| Next
-    More -->|否| Steps
+    Calls -->|是| Prepare
+    Collect --> Append["AgentLoop 按原顺序回填，保留 tool_call_id"]
+    Append --> Steps
+    Run -->|用户中断| Cancel["停止调度，取消未开始的任务"]
+    Cancel --> Close["等待已启动的任务结束，回收线程池后释放连接"]
 ```
 
 ## 执行控制与统计
@@ -110,25 +108,43 @@ flowchart TD
 - 认证失败、配置错误、协议错误、额度耗尽和永久请求错误直接抛出。重试用完时抛出最后一次模型异常。
 - 退避从 1 秒开始，每次翻倍。重试沿用同一轮历史和工具描述，助手消息只追加一次，已执行的工具不会重放。
 
-### 工具执行与超时
+### 单轮工具批处理
+
+`tools.toml` 的 `[tools]` 表用 `max_concurrency` 限制同时执行的调用数，默认 4，必须是正整数。设为 1 时严格按请求顺序串行执行。每轮请求总数不限。[`ToolRegistry.execute_batch()`](../microsre/tools/registry.py) 分三个阶段处理。
+
+1. **按序准备**　调用线程先计入整批请求数，再按请求顺序查找工具、深拷贝参数、校验、标准化并判重。未通过的请求在原位置记录错误。整批准备完成后才开始执行。
+2. **有界并发**　注册器按工具的并发声明分段。对连续且可并发的请求，`ThreadPoolExecutor` 只接收可以开始执行的任务。任一任务完成后即可调度下一项。并发设置不进入模型参数。
+3. **按序汇总**　工作线程只标记自己的任务是否开始执行，返回结果或结构化错误。调用线程按原始索引收齐结果，汇总实际执行次数。`AgentLoop` 得到完整列表后统一写入消息历史。
+
+| 调用类型 | 调度规则 |
+| --- | --- |
+| 四个内置工具 | 均声明 `supports_concurrency = True`，可并发执行。 |
+| 自定义工具 | 默认独占执行，前面的任务全部结束后才执行，后续任务等它返回。确认线程安全后可显式启用并发。 |
+| MCP 工具 | `MCPTool` 允许并发，`concurrency_group` 指向共享的 `MCPClient` 实例。每个会话只提交队首请求，排队不占用工作线程。不同会话可与内置工具并发，复用命令内的 AnyIO 事件循环。 |
+
+例如并发上限为 2，模型依次请求 `kubernetes__list_pods`、`kubernetes__get_pod_logs` 和 `get_current_time`。前两项共用会话，第二项等待第一项结束。第三项可以和第一项同时执行，即使最先完成，也排在第三条消息中。
+
+### 参数、超时与中断
 
 注册器调用 [`resolve_tool_timeout()`](../microsre/tools/base.py) 解析类或实例的 `timeout_seconds` 属性。缺省时取 `DEFAULT_TOOL_TIMEOUT_SECONDS`（30 秒），显式值必须是有限正数，布尔值也会被拒绝。工具参数 Schema 的顶层必须描述 JSON 对象，不能把 `timeout_seconds` 声明为字段或别名。模型传入未声明的超时字段会收到 `invalid_arguments`。
 
-[`ToolRegistry.execute(call)`](../microsre/tools/registry.py) 按名称查找工具并深拷贝原始参数。内置工具通过 Pydantic 严格校验类型、拒绝额外字段并补齐默认值。MCP 工具注册时，[schema.py](../microsre/tools/schema.py) 用 `jsonschema` 检查远端输入 Schema、拒绝外部引用并生成可复用的校验器。`default` 仅作注解，额外字段按 Schema 规则处理。本地校验失败的请求不会发往远端。
+内置工具通过 Pydantic 严格校验参数副本的类型、拒绝额外字段并补齐默认值。MCP 工具注册时，[schema.py](../microsre/tools/schema.py) 用 `jsonschema` 检查远端输入 Schema、拒绝外部引用并生成可复用的校验器。`default` 仅作注解，额外字段按 Schema 规则处理。本地校验失败的请求不会发往远端。
 
-注册器按工具名和键排序后的参数 JSON 判重，忽略调用 ID。实际执行其他工具或换用另一组参数会重新计数。
+注册器按工具名和键排序后的参数 JSON 跨轮判重，忽略调用 ID。判重依据是通过校验的请求顺序，与执行完成顺序无关。换用其他工具或另一组有效参数会重新计数。
 
-工具执行用单调时钟计时，参数校验耗时只计入调查总耗时。普通 [Tool](../microsre/tools/base.py) 实现 `execute(arguments)`。支持超时的 `TimeoutAwareTool` 通过 `execute_with_timeout(arguments, timeout_seconds=...)` 将时限传给底层 I/O。同步函数阻塞期间无法强制中断，控制权交还后才能检查耗时并丢弃迟到的结果。
+工具超时从实际调用开始，用单调时钟计时。参数校验和排队只计入调查总耗时。普通 [Tool](../microsre/tools/base.py) 实现 `execute(arguments)`。支持超时的 `TimeoutAwareTool` 通过 `execute_with_timeout(arguments, timeout_seconds=...)` 将时限传给底层 I/O。普通同步函数交还控制权后才能检查耗时并丢弃迟到的结果。
 
 | 错误码 | 触发条件与处理 |
 | --- | --- |
 | `unknown_tool` | 注册器未找到该名称，跳过执行。 |
 | `invalid_arguments` | 本地参数校验失败或远端拒绝参数，不回显原始输入。只有后者计入执行次数。 |
-| `duplicate_call` | 同名同参的工具已连续执行三次，拒绝后续重复请求。 |
+| `duplicate_call` | 同名同参的连续请求只允许前三次进入执行阶段。 |
 | `tool_timeout` | 工具抛出 `TimeoutError`，或返回、报错时已达到时限。 |
 | `execution_error` | 校验器或工具出现其他异常，返回脱敏错误。 |
 
-进入工具实现后，即使报错或超时也计入执行次数。例如连续四次请求同一查询，前三次均返回 `tool_timeout`，第四次直接返回 `duplicate_call`。共计 4 次请求、3 次执行，循环按各自的 `tool_call_id` 回填 4 条结果。用户中断（`KeyboardInterrupt`）直接向上传递。
+进入工具实现后，即使报错或超时也计入执行次数。例如连续四次请求同一查询，前三次均返回 `tool_timeout`，第四次返回 `duplicate_call`。共计 4 次请求、3 次执行，循环按各自的 `tool_call_id` 回填 4 条结果。
+
+收到 `KeyboardInterrupt` 时停止提交新任务，取消尚未开始的任务，等待执行中的任务结束并回收线程池，再退出工具上下文、关闭 MCP 会话。已运行的同步函数无法强制终止，命令可能要等底层 I/O 返回才能退出。
 
 ### 统计口径
 
@@ -143,10 +159,11 @@ flowchart TD
 
 适配层从同一 HTTP 响应的原始 JSON 校验非负整数，避免 SDK 把布尔值或数字字符串转换为用量。下一轮历史不发送 `usage`。
 
-[工具执行测试](../tests/test_executor.py)通过注册器验证单次调用和连续判重。[循环测试](../tests/test_execution.py)用 `FakeClock` 验证轮数、超时、配对与状态隔离，模拟传输测试核对重试时的消息历史和 HTTP 超时。
+[工具执行测试](../tests/test_executor.py)验证单次调用和连续判重。[循环测试](../tests/test_execution.py)验证轮数、超时、配对与状态隔离。[批处理测试](../tests/test_concurrency.py)通过同步点控制完成顺序，检查并发上限和消息回填。[MCP 并发测试](../tests/test_mcp_concurrency.py)检查同一会话排队、跨会话并发和中断时的清理顺序。
 
 ```powershell
 python -m pytest -v tests/test_builtin.py tests/test_tool_loader.py
+python -m pytest -v tests/test_concurrency.py tests/test_mcp_concurrency.py
 python -m pytest -v tests/test_mcp_config.py tests/test_mcp_client.py tests/test_mcp.py tests/test_schema.py
 python -m pytest -v tests/test_registry.py tests/test_executor.py tests/test_execution.py
 python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http_history_and_configured_timeout
@@ -154,7 +171,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http
 
 ## OpenAI 兼容客户端与 Function Calling
 
-[OpenAICompatibleClient](../microsre/llm/openai_compatible.py) 实现 `LLMClient.chat`。Function Calling 允许模型提出结构化调用请求，`AgentLoop` 将请求按顺序交给本次调查的注册器。
+[OpenAICompatibleClient](../microsre/llm/openai_compatible.py) 实现 `LLMClient.chat`。Function Calling 允许模型在一条助手消息中提出多个结构化调用请求，`AgentLoop` 将它们整批交给本次调查的注册器。
 
 构造客户端时可以复用已校验的 `LLMSettings`，省略时才调用 `load_llm_settings()`。密钥用 `SecretStr` 保存，仅在初始化 SDK 时提取。导入模块、查看 CLI 帮助和版本、直接使用 `FakeLLM` 均无需模型配置。
 
@@ -195,11 +212,11 @@ sequenceDiagram
     M-->>C: 请求 query_logs，调用标识 pay-7
     C-->>A: 返回含 ToolCall 的 Message
     A->>A: 保存含工具请求的 assistant 消息
-    A->>R: execute(call)
+    A->>R: execute_batch(assistant.tool_calls)
     R->>R: 查找工具、校验参数副本、补齐默认值并判重
     R->>T: execute，service=payment，limit=10
     T-->>R: Redis connection refused
-    R-->>A: ToolResult，tool_call_id 为 pay-7
+    R-->>A: 返回结果列表，唯一的 tool_call_id 为 pay-7
     A->>A: 追加 tool 消息，tool_call_id 为 pay-7
     A->>R: get_definitions()
     R-->>A: 新的工具定义副本
@@ -212,7 +229,7 @@ sequenceDiagram
     A-->>Caller: AgentResult
 ```
 
-每个 `ToolCall` 对应一条 `tool` 消息。消息中的 `tool_result` 沿用 `ToolCall.tool_call_id`，用 `status` 标记状态。成功时提供 `result`，失败时提供 `error_code` 和 `error`。单个请求失败后，循环仍按顺序处理本轮其余请求。
+每个 `ToolCall` 对应一条 `tool` 消息。消息中的 `tool_result` 沿用 `ToolCall.tool_call_id`，用 `status` 标记状态。成功时提供 `result`，失败时提供 `error_code` 和 `error`。单个请求失败不会阻止本轮其他请求执行。
 
 上例中模型只指定了 `service`。默认值 `limit=10` 只在传给工具的参数副本中补齐，第二轮历史中的原始请求仍不含 `limit`。
 

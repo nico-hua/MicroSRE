@@ -492,6 +492,23 @@ def test_retry_counts_requests_separately_from_rounds(
     assert "重试次数 1" in result.stderr and "私密信息" not in result.stderr
 
 
+def test_interrupted_tool_batch_exits_without_another_model_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """工作线程的中断交由 CLI 处理，保持退出码与错误脱敏约定。"""
+    calls = [ToolCall(tool_call_id=str(i), name="get_current_time") for i in range(2)]
+    model = FakeLLM(Message(role="assistant", tool_calls=calls))
+    manager = use_model(monkeypatch, model)
+    monkeypatch.setattr(
+        "microsre.tools.builtin.current_time.GetCurrentTime.execute",
+        MagicMock(side_effect=KeyboardInterrupt("private-marker")),
+    )
+    result = CliRunner().invoke(app, ["ask", "查询时间", "-v"])
+    assert result.exit_code == 130 and not result.stdout and "中断" in result.stderr
+    assert "private-marker" not in result.output and len(model.histories) == 1
+    manager.__exit__.assert_called_once()
+
+
 def test_retry_stops_at_file_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """文件只允许重试一次时，连续两次超时后不应继续请求模型。"""
     write_model_config(tmp_path, "LLM_MAX_RETRIES=1\n")

@@ -33,16 +33,19 @@ python -m microsre ask --help   # 查看问答选项
 
 直接运行 `python -m microsre` 也会显示帮助。如果 Python 的脚本目录已在 PATH 中，可以使用 `microsre --help` 和 `microsre --version`。
 
-### 选择内置工具
+### 选择内置工具与设置并发上限
 
 `tools list` 和 `ask` 都从当前工作目录的 `tools.toml` 加载工具。没有该文件或未指定 `tools.builtin` 时，默认启用全部四个内置工具。可参考 [tools.example.toml](tools.example.toml) 按需选择。
 
 ```toml
 [tools]
 builtin = ["get_current_time", "query_logs", "query_metrics", "get_service_status"]
+max_concurrency = 4
 ```
 
 只列出需要的名称即可按顺序加载。`builtin = []` 仅关闭内置工具。如需纯文本问答，还要禁用所有 MCP 服务。
+
+`max_concurrency` 限制同一轮同时执行的工具调用数，须为正整数，默认 4。设为 1 时严格按请求顺序串行。超过上限的请求会排队，整批结果始终按原始请求顺序回填。
 
 ### 接入只读 MCP 工具
 
@@ -117,9 +120,9 @@ with OpenAICompatibleClient(settings=settings) as client:
 - 重试增加实际模型请求数和总耗时，沿用本轮消息，不重复执行已完成的工具。模型轮数只统计每轮的首次请求。
 - 工具请求数包含未知工具、无效参数及重复请求。实际执行数只统计进入工具实现的次数，包含执行失败和超时。
 - 输入、输出和总 Token 分别累计服务端已报告的数值。缺报时显示未知或不完整。总耗时包含模型请求、重试等待和工具处理。
-- `final_answer` 表示获得最终回答。最后一轮如果仍有工具请求，循环会串行处理整批请求，逐一回填结果，再以 `max_steps` 停止，不把中间说明作为答案。
+- `final_answer` 表示获得最终回答。最后一轮如果仍有工具请求，循环会收齐整批结果，按请求顺序逐一回填，再以 `max_steps` 停止，不把中间说明作为答案。
 
-每个工具默认超时 30 秒，开发者可在工具类或实例上设置 `timeout_seconds = 60.0` 等有限正数。模型无法通过查询参数修改时限。支持超时的工具可把秒数传给底层 I/O，普通同步调用需要等函数返回才能判定超时。迟到的结果会被丢弃并回填 `tool_timeout`，后续请求继续执行。详见[执行控制与统计](docs/ARCHITECTURE.md#执行控制与统计)。
+每个工具默认超时 30 秒，从实际执行开始计时，校验和排队时间只计入调查总耗时。开发者可在工具类或实例上设置 `timeout_seconds = 60.0` 等有限正数。模型无法通过查询参数修改时限。支持超时的工具可把秒数传给底层 I/O，普通同步调用需要等函数返回才能判定超时。迟到的结果会被丢弃并回填 `tool_timeout`。详见[执行控制与统计](docs/ARCHITECTURE.md#执行控制与统计)。
 
 ## 工具调用
 
@@ -154,13 +157,16 @@ with load_tool_registry() as registry:
         print(result.final_answer or result.stop_reason)
 ```
 
-也可用 `AgentLoop(llm=client, tools=[tool])` 直接注入符合 [Tool 接口](microsre/tools/base.py) 的本地工具。有工具时客户端设置 `tool_choice="auto"`，模型可以直接回答，也可以一次请求多个工具。循环按顺序处理请求，把结果或结构化错误写入消息历史。工具返回内容会发送给配置的模型服务，请先脱敏。
+也可用 `AgentLoop(llm=client, tools=[tool])` 直接注入符合 [Tool 接口](microsre/tools/base.py) 的本地工具。有工具时客户端设置 `tool_choice="auto"`，模型可以直接回答，也可以一次请求多个工具。工具返回内容会发送给配置的模型服务，请先脱敏。
+
+四个内置工具和不同 MCP 会话之间可以并发。同一 MCP 会话内的调用按原顺序串行。自定义工具默认独占执行，只有确认线程安全后才应声明 `supports_concurrency = True`。例如同轮先请求日志、再请求指标，即使指标先返回，模型仍按日志、指标的顺序收到结果。
 
 客户端支持 `tool_calls`，旧版 `function_call` 会触发 `LLMUnsupportedToolError`。调用标识重复、参数无法解析为 JSON 对象等协议错误会触发 `LLMInvalidResponseError`。如果参数是合法对象但不符合工具要求，循环会回填 `invalid_arguments` 供模型修正。
 
-同一工具使用相同的校验后参数连续执行 3 次后，再次重复会收到 `duplicate_call`。调整服务名或查询时间窗口即可发起不同查询。以下命令可离线检查最后一轮批量请求的执行和回填顺序。
+判重按请求顺序跨轮进行。同名同参的连续请求从第 4 次起收到 `duplicate_call`。调整服务名或查询时间窗口即可发起不同查询。以下命令可离线检查并发上限、同一会话排队及最后一轮的回填顺序。
 
 ```powershell
+python -m pytest -v tests/test_concurrency.py tests/test_mcp_concurrency.py
 python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_last_batch_exceeds_thirty
 ```
 

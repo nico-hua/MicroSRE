@@ -2,10 +2,14 @@
 
 import json
 import time
-from collections.abc import Callable, Iterable
+from collections import deque
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import groupby
+from threading import Event
 from typing import Any
 
 from jsonschema.protocols import Validator
@@ -14,6 +18,7 @@ from pydantic import BaseModel, JsonValue, ValidationError
 from microsre.agent.messages import ToolCall, ToolErrorCode, ToolResult
 from microsre.agent.stats import ExecutionStats
 from microsre.tools.base import (
+    DEFAULT_MAX_CONCURRENCY,
     TimeoutAwareTool,
     Tool,
     ToolArgumentError,
@@ -31,6 +36,8 @@ class RegisteredTool:
 
     tool: Tool = field(repr=False)
     timeout_seconds: float
+    supports_concurrency: bool
+    concurrency_group: object | None = field(repr=False)
     _definition: ToolDefinition = field(repr=False)
     _validator: type[BaseModel] | Validator = field(repr=False)
 
@@ -40,6 +47,17 @@ class RegisteredTool:
         return deepcopy(self._definition)
 
 
+@dataclass(slots=True)
+class _PreparedCall:
+    """一项已通过校验和判重的请求，仅执行它的线程会设置 started。"""
+
+    index: int
+    call: ToolCall
+    entry: RegisteredTool
+    arguments: dict[str, Any]
+    started: bool = False
+
+
 class ToolRegistry:
     """按名称注册和执行工具，可为不同调查复用已校验的注册记录。"""
 
@@ -47,10 +65,14 @@ class ToolRegistry:
         self,
         tools: Iterable[Tool] = (),
         *,
+        max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         stats: ExecutionStats | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """按输入顺序注册，直接调用 execute 时使用本实例的统计和单调时钟。"""
+        if type(max_concurrency) is not int or max_concurrency < 1:
+            raise ValueError("max_concurrency 必须是正整数")
+        self._max_concurrency = max_concurrency
         self._entries: dict[str, RegisteredTool] = {}
         self._stats = stats if stats is not None else ExecutionStats()
         self._clock = clock
@@ -59,11 +81,16 @@ class ToolRegistry:
         for tool in tools:
             self.register(tool)
 
+    @property
+    def max_concurrency(self) -> int:
+        """返回同一批次允许同时执行的工具数量上限。"""
+        return self._max_concurrency
+
     def for_run(
         self, stats: ExecutionStats, *, clock: Callable[[], float] = time.monotonic
     ) -> "ToolRegistry":
         """为本次调查隔离判重、统计和时钟，同时保留工具实例与已缓存的定义。"""
-        registry = ToolRegistry(stats=stats, clock=clock)
+        registry = ToolRegistry(max_concurrency=self.max_concurrency, stats=stats, clock=clock)
         # 只复制名称映射，确保本次模型看到的工具和可执行的工具始终一致。
         registry._entries = self._entries.copy()
         return registry
@@ -81,6 +108,8 @@ class ToolRegistry:
         self._entries[name] = RegisteredTool(
             tool=tool,
             timeout_seconds=timeout,
+            supports_concurrency=getattr(tool, "supports_concurrency", False) is True,
+            concurrency_group=getattr(tool, "concurrency_group", None),
             _definition=definition,
             _validator=(
                 compile_schema(definition["parameters"])
@@ -102,20 +131,45 @@ class ToolRegistry:
         return list(self._entries)
 
     def execute(self, call: ToolCall) -> ToolResult:
-        """处理单个请求，未知工具也会计数并按原调用标识返回错误。"""
-        self._stats.tool_call_count += 1
+        """单个请求和批量请求使用相同的校验、判重和执行路径。"""
+        return self.execute_batch([call])[0]
+
+    def execute_batch(self, calls: Sequence[ToolCall]) -> list[ToolResult]:
+        """先按请求顺序准备整批，再有界执行，最终按原始索引汇总。"""
+        results: dict[int, ToolResult] = {}
+        pending: list[_PreparedCall] = []
+        self._stats.tool_call_count += len(calls)
+        for index, call in enumerate(calls):
+            try:
+                item = self._prepare(index, call)
+            except Exception as exc:
+                # 校验器自身出错也要隔离，且不能将原始参数或异常文本交给模型。
+                results[index] = _execution_error(call, exc)
+                continue
+            if isinstance(item, ToolResult):
+                results[index] = item
+            else:
+                pending.append(item)
+
+        try:
+            # 未声明并发能力的工具独占执行，前后两个并发区间不能越过它。
+            for parallel, group in groupby(pending, key=lambda job: job.entry.supports_concurrency):
+                jobs = list(group)
+                if parallel and self.max_concurrency > 1 and len(jobs) > 1:
+                    self._execute_parallel(jobs, results)
+                else:
+                    for job in jobs:
+                        results[job.index] = self._execute_prepared(job)
+        finally:
+            # 工作线程全部结束后才读标记，中断时也只计实际进入工具的请求。
+            self._stats.tool_execution_count += sum(job.started for job in pending)
+        return [results[index] for index in range(len(calls))]
+
+    def _prepare(self, index: int, call: ToolCall) -> _PreparedCall | ToolResult:
+        """按注册时的约束校验参数，对实际要执行的内容判重。"""
         entry = self.get(call.name)
         if entry is None:
             return _failure(call, "unknown_tool", f"未找到工具 {call.name}")
-
-        try:
-            return self._execute_registered(call, entry)
-        except Exception as exc:
-            # 隔离工具和自定义校验器的内部故障，只反馈异常类型，用户中断继续向上传递。
-            return _failure(call, "execution_error", f"工具执行失败（{type(exc).__name__}）")
-
-    def _execute_registered(self, call: ToolCall, entry: RegisteredTool) -> ToolResult:
-        """按注册时的约束校验参数，对实际要执行的内容判重。"""
         # 校验器和工具可能修改嵌套参数，消息历史必须保留原始请求。
         arguments = deepcopy(call.arguments)
         validator = entry._validator
@@ -143,13 +197,7 @@ class ToolRegistry:
         if self._is_duplicate(call.name, signature):
             return _failure(call, "duplicate_call", "相同工具和参数已连续执行三次，请调整查询条件")
 
-        try:
-            output = self._invoke(entry, arguments)
-        except ToolArgumentError:
-            return _failure(call, "invalid_arguments", "工具拒绝了调用参数")
-        except TimeoutError:
-            return _failure(call, "tool_timeout", "工具执行超时")
-        return ToolResult(tool_call_id=call.tool_call_id, status="success", result=output)
+        return _PreparedCall(index, call, entry, arguments)
 
     def _is_duplicate(self, name: str, normalized_json: str) -> bool:
         """按键排序后判重，拒绝第四次及以后连续重复的请求。"""
@@ -160,10 +208,60 @@ class ToolRegistry:
         self._consecutive_count += 1
         return self._consecutive_count > 3
 
-    def _invoke(self, entry: RegisteredTool, arguments: dict[str, Any]) -> JsonValue:
+    def _execute_parallel(self, jobs: list[_PreparedCall], results: dict[int, ToolResult]) -> None:
+        """仅提交可立即执行的队首，任一任务完成后即可补位。"""
+        stopped = Event()
+
+        def run(job: _PreparedCall) -> ToolResult | None:
+            """工作线程可能早于首批提交结束就收到中断，及时阻止其他任务启动。"""
+            if stopped.is_set():
+                return None
+            try:
+                return self._execute_prepared(job)
+            except KeyboardInterrupt:
+                stopped.set()
+                raise
+
+        ready = _execution_queues(jobs)
+        limit = min(self.max_concurrency, len(ready))
+        running: dict[Future[ToolResult | None], deque[_PreparedCall]] = {}
+        pool = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="microsre-tool")
+        try:
+            while ready or running:
+                while ready and len(running) < limit and not stopped.is_set():
+                    queue = ready.popleft()
+                    running[pool.submit(run, queue[0])] = queue
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in done:
+                    queue = running.pop(future)
+                    job = queue.popleft()
+                    result = future.result()
+                    if result is not None:
+                        results[job.index] = result
+                    if queue:
+                        ready.append(queue)
+        finally:
+            # 中断时不再补位，取消未开始的任务，等待在途调用退出后才允许释放连接。
+            stopped.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    def _execute_prepared(self, job: _PreparedCall) -> ToolResult:
+        """只执行本项任务，异常脱敏后按原标识返回，不触碰判重状态和调查统计。"""
+        call = job.call
+        try:
+            output = self._invoke(job)
+            return ToolResult(tool_call_id=call.tool_call_id, status="success", result=output)
+        except ToolArgumentError:
+            return _failure(call, "invalid_arguments", "工具拒绝了调用参数")
+        except TimeoutError:
+            return _failure(call, "tool_timeout", "工具执行超时")
+        except Exception as exc:
+            return _execution_error(call, exc)
+
+    def _invoke(self, job: _PreparedCall) -> JsonValue:
         """仅计量工具执行阶段，达到注册时限后丢弃迟到的结果。"""
-        tool = entry.tool
-        timeout = entry.timeout_seconds
+        tool = job.entry.tool
+        timeout = job.entry.timeout_seconds
         invoke: Callable[[dict[str, Any]], JsonValue]
         if isinstance(tool, TimeoutAwareTool):
             invoke = partial(tool.execute_with_timeout, timeout_seconds=timeout)
@@ -171,9 +269,9 @@ class ToolRegistry:
             invoke = tool.execute
 
         started = self._clock()
-        self._stats.tool_execution_count += 1
+        job.started = True
         try:
-            output = invoke(arguments)
+            output = invoke(job.arguments)
         except Exception as exc:
             # 超过时限才报告的普通 I/O 故障也按超时处理。
             if self._clock() - started >= timeout:
@@ -183,6 +281,25 @@ class ToolRegistry:
         if self._clock() - started >= timeout:
             raise TimeoutError
         return output
+
+
+def _execution_queues(jobs: list[_PreparedCall]) -> deque[deque[_PreparedCall]]:
+    """独立任务各占一队，共享资源的任务按原始请求顺序共用一队。"""
+    ready: deque[deque[_PreparedCall]] = deque()
+    groups: dict[int, deque[_PreparedCall]] = {}
+    for job in jobs:
+        resource = job.entry.concurrency_group
+        # 比较资源实例身份，不依赖工具名或资源自定义的相等、哈希行为。
+        queue = deque() if resource is None else groups.setdefault(id(resource), deque())
+        if not queue:
+            ready.append(queue)
+        queue.append(job)
+    return ready
+
+
+def _execution_error(call: ToolCall, exc: Exception) -> ToolResult:
+    """对工具与校验器的内部故障只报告类型。"""
+    return _failure(call, "execution_error", f"工具执行失败（{type(exc).__name__}）")
 
 
 def _failure(call: ToolCall, code: ToolErrorCode, message: str) -> ToolResult:

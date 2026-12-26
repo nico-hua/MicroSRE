@@ -16,6 +16,7 @@ class GetCurrentTime(Tool):
     """读取本机当前 UTC 时间。"""
 
     name = "get_current_time"
+    supports_concurrency = True
     description = "获取真实系统当前 UTC 时间，返回 ISO 8601 和 Unix 时间戳（秒）。"
     parameters: type[BaseModel] = _NoArguments
 

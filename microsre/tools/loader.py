@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 from microsre.config.tools import MCPServerSettings, ToolConfigurationError, load_tool_settings
+from microsre.tools.base import Tool
 from microsre.tools.builtin import builtin_factories
 from microsre.tools.mcp.adapter import MCPTool
 from microsre.tools.mcp.client import MCPClient, mcp_connections
@@ -15,8 +16,8 @@ class ToolLoadError(RuntimeError):
     """已启用的工具来源无法连接、发现或安全注册。"""
 
 
-def _builtins(selected: list[str] | None) -> ToolRegistry:
-    """先检查全部名称，再按配置顺序构造并注册选中的内置工具。"""
+def _builtins(selected: list[str] | None) -> Iterator[Tool]:
+    """先检查全部名称，再按配置顺序构造选中的内置工具。"""
     factories = builtin_factories()
     names = list(factories) if selected is None else selected
     for name in names:
@@ -27,7 +28,8 @@ def _builtins(selected: list[str] | None) -> ToolRegistry:
                 f"tools.toml 的 tools.builtin 包含未知工具{hint}。"
                 f"可选工具有 {'、'.join(factories)}。"
             )
-    return ToolRegistry(factories[name]() for name in names)
+    for name in names:
+        yield factories[name]()
 
 
 def _register_server(
@@ -74,7 +76,7 @@ def _register_server(
 def load_tool_registry() -> Iterator[ToolRegistry]:
     """全部工具成功装配后才交给命令，未启用 MCP 时无需启动事件循环。"""
     settings = load_tool_settings()
-    registry = _builtins(settings.builtin)
+    registry = ToolRegistry(_builtins(settings.builtin), max_concurrency=settings.max_concurrency)
     enabled = [(name, cfg) for name, cfg in settings.mcp_servers.items() if cfg.enabled]
     if not enabled:
         yield registry

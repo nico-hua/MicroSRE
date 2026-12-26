@@ -24,6 +24,9 @@ class _WindowQuery(_ServiceQuery):
 class _SimulatedDataMixin:
     """为模拟查询工具提供共享数据源的构造方法。"""
 
+    # 数据源只读，查询结果每次独立构造。
+    supports_concurrency = True
+
     def __init__(self, data_source: SimulatedDataSource) -> None:
         """保存共享数据源，避免各工具重复创建样本。"""
         self.data_source = data_source

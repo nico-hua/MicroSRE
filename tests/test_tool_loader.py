@@ -1,11 +1,13 @@
-"""从隔离的工作目录验证内置工具配置、按需构造和注册顺序。"""
+"""从隔离的工作目录验证工具配置、按需构造、注册顺序和并发上限。"""
 
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from mcp import types
 
 from microsre.agent.messages import ToolCall
+from microsre.agent.stats import ExecutionStats
 from microsre.config.tools import ToolConfigurationError, load_tool_settings
 from microsre.tools.builtin.tools import GetServiceStatus, QueryLogs, QueryMetrics
 from microsre.tools.loader import load_tool_registry
@@ -25,8 +27,11 @@ def test_missing_selection_registers_all_tools(config_file: Path, content: str |
     """文件或字段缺失时按清单顺序加载。"""
     if content is not None:
         config_file.write_text(content, encoding="utf-8-sig")
-    assert load_tool_settings().builtin is None
+    settings = load_tool_settings()
+    assert settings.builtin is None
+    assert settings.max_concurrency == 4
     with load_tool_registry() as registry:
+        assert registry.max_concurrency == 4
         assert registry.list_names() == ALL_NAMES
         assert [item["name"] for item in registry.get_definitions()] == ALL_NAMES
 
@@ -37,7 +42,66 @@ def test_example_matches_default_registration(config_file: Path) -> None:
     config_file.write_bytes(example.read_bytes())
     assert load_tool_settings().builtin == ALL_NAMES
     with load_tool_registry() as registry:
+        assert registry.max_concurrency == 4
         assert registry.list_names() == ALL_NAMES
+
+
+@pytest.mark.parametrize(("selection", "names"), [("", ALL_NAMES), ("builtin = []", [])])
+def test_serial_limit_does_not_change_selection(
+    config_file: Path, selection: str, names: list[str]
+) -> None:
+    """设为串行不限制注册数量，未启用任何工具时仍保留配置。"""
+    config_file.write_text(f"[tools]\nmax_concurrency = 1\n{selection}", encoding="utf-8")
+    assert load_tool_settings().max_concurrency == 1
+    with (
+        patch("microsre.tools.loader.mcp_connections", side_effect=AssertionError),
+        load_tool_registry() as registry,
+    ):
+        assert registry.list_names() == names
+        assert registry.max_concurrency == 1
+        assert registry.for_run(ExecutionStats()).max_concurrency == 1
+
+
+def test_mcp_registry_inherits_concurrency_limit(config_file: Path) -> None:
+    """关闭内置工具后，MCP 注册器和每次调查仍沿用配置的并发上限。"""
+    config_file.write_text(
+        "[tools]\nbuiltin = []\nmax_concurrency = 7\n"
+        '[mcp_servers.cluster]\nenabled = true\nurl = "https://offline.invalid/mcp"\n'
+        'allowed_tools = ["pods"]\n',
+        encoding="utf-8",
+    )
+    with patch("microsre.tools.loader.mcp_connections") as connections:
+        connect = connections.return_value.__enter__.return_value
+        connect.return_value.list_tools.return_value = [
+            types.Tool(name="pods", inputSchema={"type": "object"})
+        ]
+        with load_tool_registry() as registry:
+            assert registry.list_names() == ["cluster__pods"]
+            assert registry.max_concurrency == 7
+            assert registry.for_run(ExecutionStats()).max_concurrency == 7
+
+
+@pytest.mark.parametrize(
+    "value", ["0", "-1", "true", "false", "1.0", '"4"', '"private-marker"', "[]"]
+)
+def test_invalid_concurrency_is_redacted_before_loading(config_file: Path, value: str) -> None:
+    """非正整数和错类型配置须在工具初始化前报错，不能泄露文件内容。"""
+    config_file.write_text(
+        f"[tools]\nmax_concurrency = {value}\n"
+        '[mcp_servers.cluster]\nenabled = true\nurl = "https://private.invalid/mcp"\n'
+        'allowed_tools = ["pods"]\n',
+        encoding="utf-8",
+    )
+    with (
+        patch("microsre.tools.loader.builtin_factories", side_effect=AssertionError),
+        patch("microsre.tools.loader.mcp_connections", side_effect=AssertionError),
+        pytest.raises(ToolConfigurationError) as caught,
+        load_tool_registry(),
+    ):
+        pytest.fail("非法并发上限不应生成注册器")
+    message = str(caught.value)
+    assert "tools.toml" in message and "max_concurrency" in message and "正整数" in message
+    assert "private-marker" not in message and "private.invalid" not in message
 
 
 @pytest.mark.parametrize("names", [[], ["get_current_time"]])

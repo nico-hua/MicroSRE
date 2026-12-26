@@ -13,6 +13,8 @@ from microsre.tools.mcp.sanitize import clean_text, safe_content, safe_schema
 class MCPTool(Tool):
     """注册时使用限定名称，发往同一服务的请求复用会话并使用原始名称。"""
 
+    supports_concurrency = True
+
     def __init__(self, server: str, tool: types.Tool, client: MCPClient) -> None:
         """保存本地来源信息，只向模型提供受限的外部说明和参数定义。"""
         self.name = f"{server}__{tool.name}"
@@ -22,6 +24,11 @@ class MCPTool(Tool):
         self._client = client
         self._server = server
         self._original_name = tool.name
+
+    @property
+    def concurrency_group(self) -> MCPClient:
+        """共用一个客户端的工具须串行，避免覆盖会话的取消范围和 HTTP 超时。"""
+        return self._client
 
     @property
     def parameters(self) -> dict[str, Any]:
