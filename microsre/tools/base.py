@@ -1,12 +1,18 @@
 """将模型可见的工具描述与本地执行接口分开。"""
 
+import re
 from abc import abstractmethod
+from copy import deepcopy
 from sys import float_info
 from typing import Any, Protocol, TypedDict, runtime_checkable
 
 from pydantic import BaseModel, JsonValue
 
 DEFAULT_TOOL_TIMEOUT_SECONDS = 30.0
+
+
+class ToolArgumentError(ValueError):
+    """工具在执行时发现额外的参数约束，不应向模型转发原始错误。"""
 
 
 class ToolDefinition(TypedDict):
@@ -18,15 +24,19 @@ class ToolDefinition(TypedDict):
 
 
 class Tool(Protocol):
-    """内置工具显式继承此协议，注册器在执行前用参数模型校验输入。"""
+    """注册器在执行前按工具声明的 Pydantic 模型或 JSON Schema 校验输入。"""
 
     name: str
     description: str
-    parameters: type[BaseModel]
+
+    @property
+    def parameters(self) -> type[BaseModel] | dict[str, Any]:
+        """提供只读的参数定义，具体工具可直接用类属性声明。"""
+        ...
 
     @abstractmethod
     def execute(self, arguments: dict[str, Any]) -> JsonValue:
-        """接收校验后包含默认值的参数，返回可序列化的查询结果。"""
+        """接收已校验的参数，返回可序列化的查询结果。"""
         ...
 
 
@@ -39,6 +49,12 @@ class TimeoutAwareTool(Tool, Protocol):
     ) -> JsonValue:
         """在给定的秒数内执行，超时时抛出 TimeoutError。"""
         ...
+
+
+def validate_tool_name(name: str) -> None:
+    """注册名称须符合模型的函数名约束，错误中不回显未校验的名称。"""
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+        raise ValueError("工具名称必须由 1 至 64 个 ASCII 字母、数字、下划线或连字符组成")
 
 
 def resolve_tool_timeout(tool: Tool) -> float:
@@ -55,15 +71,23 @@ def resolve_tool_timeout(tool: Tool) -> float:
 
 def describe_tool(tool: Tool) -> ToolDefinition:
     """校验工具参数的对象结构，禁止将超时元数据声明为参数或别名。"""
-    schema = tool.parameters.model_json_schema()
+    parameters = tool.parameters
+    if isinstance(parameters, dict):
+        # 原生 Schema 的可选字段和附加字段由声明方决定，不强加 Pydantic 的策略。
+        schema = deepcopy(parameters)
+    elif isinstance(parameters, type) and issubclass(parameters, BaseModel):
+        if "timeout_seconds" in parameters.model_fields:
+            raise ValueError(f"工具 {tool.name} 不能将 timeout_seconds 声明为模型参数")
+        schema = parameters.model_json_schema() | {"additionalProperties": False}
+    else:
+        raise ValueError("工具参数必须是 Pydantic 模型或 JSON Schema 对象")
     # Function Calling 和 ToolCall 都要求参数是 JSON 对象。
     properties = schema.get("properties", {})
     if schema.get("type") != "object" or not isinstance(properties, dict):
         raise ValueError(f"工具 {tool.name} 的参数 Schema 必须描述 JSON 对象")
-    if "timeout_seconds" in tool.parameters.model_fields or "timeout_seconds" in properties:
+    required = schema.get("required", [])
+    if "timeout_seconds" in properties or (
+        isinstance(required, list) and "timeout_seconds" in required
+    ):
         raise ValueError(f"工具 {tool.name} 不能将 timeout_seconds 声明为模型参数")
-    return ToolDefinition(
-        name=tool.name,
-        description=tool.description,
-        parameters=schema | {"additionalProperties": False},
-    )
+    return ToolDefinition(name=tool.name, description=tool.description, parameters=schema)

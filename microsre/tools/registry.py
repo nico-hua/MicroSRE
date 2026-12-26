@@ -4,10 +4,11 @@ import json
 import time
 from collections.abc import Callable, Iterable
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
+from jsonschema.protocols import Validator
 from pydantic import BaseModel, JsonValue, ValidationError
 
 from microsre.agent.messages import ToolCall, ToolErrorCode, ToolResult
@@ -15,19 +16,23 @@ from microsre.agent.stats import ExecutionStats
 from microsre.tools.base import (
     TimeoutAwareTool,
     Tool,
+    ToolArgumentError,
     ToolDefinition,
     describe_tool,
     resolve_tool_timeout,
+    validate_tool_name,
 )
+from microsre.tools.schema import compile_schema
 
 
 @dataclass(frozen=True, slots=True)
 class RegisteredTool:
-    """保存工具实例、注册时确定的超时和模型定义。"""
+    """复用注册时确定的工具、超时、模型定义和参数校验器。"""
 
-    tool: Tool
+    tool: Tool = field(repr=False)
     timeout_seconds: float
-    _definition: ToolDefinition
+    _definition: ToolDefinition = field(repr=False)
+    _validator: type[BaseModel] | Validator = field(repr=False)
 
     @property
     def definition(self) -> ToolDefinition:
@@ -66,17 +71,23 @@ class ToolRegistry:
     def register(self, tool: Tool) -> None:
         """校验名称、超时和参数定义，全部成功后才写入记录。"""
         name = tool.name
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("工具名称不能为空")
+        validate_tool_name(name)
         if name in self._entries:
             raise ValueError(f"工具名称重复：{name}")
 
-        entry = RegisteredTool(
+        timeout = resolve_tool_timeout(tool)
+        definition = describe_tool(tool)
+        parameters = tool.parameters
+        self._entries[name] = RegisteredTool(
             tool=tool,
-            timeout_seconds=resolve_tool_timeout(tool),
-            _definition=describe_tool(tool),
+            timeout_seconds=timeout,
+            _definition=definition,
+            _validator=(
+                compile_schema(definition["parameters"])
+                if isinstance(parameters, dict)
+                else parameters
+            ),
         )
-        self._entries[name] = entry
 
     def get(self, name: str) -> RegisteredTool | None:
         """按原名称查找注册记录，未知工具返回 None。"""
@@ -104,32 +115,45 @@ class ToolRegistry:
             return _failure(call, "execution_error", f"工具执行失败（{type(exc).__name__}）")
 
     def _execute_registered(self, call: ToolCall, entry: RegisteredTool) -> ToolResult:
-        """严格校验参数，按补齐默认值后的内容判重，再执行工具。"""
-        try:
-            # 校验器可能原地修改嵌套参数，消息历史必须保留模型的原始请求。
-            params = entry.tool.parameters.model_validate(
-                deepcopy(call.arguments), strict=True, extra="forbid"
-            )
-        except ValidationError as exc:
-            issues = [
-                f"{'.'.join(map(str, issue['loc'])) or 'arguments'} ({issue['type']})"
-                for issue in exc.errors(include_input=False, include_context=False)
-            ]
-            return _failure(call, "invalid_arguments", "参数错误：" + "、".join(issues))
+        """按注册时的约束校验参数，对实际要执行的内容判重。"""
+        # 校验器和工具可能修改嵌套参数，消息历史必须保留原始请求。
+        arguments = deepcopy(call.arguments)
+        validator = entry._validator
+        if isinstance(validator, type):
+            try:
+                params = validator.model_validate(arguments, strict=True, extra="forbid")
+            except ValidationError as exc:
+                issues = [
+                    f"{'.'.join(map(str, issue['loc'])) or 'arguments'} ({issue['type']})"
+                    for issue in exc.errors(include_input=False, include_context=False)
+                ]
+                return _failure(call, "invalid_arguments", "参数错误：" + "、".join(issues))
+            arguments = params.model_dump()
+            normalized = params.model_dump(mode="json")
+        else:
+            # JSON Schema 的 default 只作说明，不向调用中插入模型没有提供的参数。
+            if "timeout_seconds" in arguments or not validator.is_valid(arguments):
+                return _failure(call, "invalid_arguments", "工具参数不符合 JSON Schema")
+            normalized = arguments
 
-        arguments = params.model_dump()
-        if self._is_duplicate(call.name, params):
+        try:
+            signature = json.dumps(normalized, sort_keys=True, allow_nan=False)
+        except ValueError:
+            return _failure(call, "invalid_arguments", "工具参数无法编码为有效 JSON")
+        if self._is_duplicate(call.name, signature):
             return _failure(call, "duplicate_call", "相同工具和参数已连续执行三次，请调整查询条件")
 
         try:
             output = self._invoke(entry, arguments)
+        except ToolArgumentError:
+            return _failure(call, "invalid_arguments", "工具拒绝了调用参数")
         except TimeoutError:
             return _failure(call, "tool_timeout", "工具执行超时")
         return ToolResult(tool_call_id=call.tool_call_id, status="success", result=output)
 
-    def _is_duplicate(self, name: str, params: BaseModel) -> bool:
-        """按补齐默认值后的参数判重，拒绝第四次及以后连续重复的请求。"""
-        signature = (name, json.dumps(params.model_dump(mode="json"), sort_keys=True))
+    def _is_duplicate(self, name: str, normalized_json: str) -> bool:
+        """按键排序后判重，拒绝第四次及以后连续重复的请求。"""
+        signature = (name, normalized_json)
         if signature != self._last_signature:
             self._last_signature = signature
             self._consecutive_count = 0

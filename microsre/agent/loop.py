@@ -1,4 +1,4 @@
-"""按模型轮数串行调度同步模型和本地工具。"""
+"""按模型轮数串行调度同步模型和已注册工具。"""
 
 import time
 from collections.abc import Callable, Sequence

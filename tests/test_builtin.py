@@ -46,6 +46,7 @@ def simulated_tools() -> tuple[Tool, ...]:
 
 def query(tool: Tool, service: str, **options: int) -> dict[str, Any]:
     """按执行循环的调用约定校验参数、补齐默认值并执行工具。"""
+    assert not isinstance(tool.parameters, dict)
     params = tool.parameters.model_validate({"service": service, **options}, strict=True)
     result = tool.execute(params.model_dump())
     assert isinstance(result, dict)
@@ -58,6 +59,7 @@ def test_tool_definitions_describe_available_queries() -> None:
     assert [tool.name for tool in tools] == ["query_logs", "query_metrics", "get_service_status"]
     assert get_args(ServiceName) == ("gateway", "order", "payment", "redis")
     for tool in tools:
+        assert not isinstance(tool.parameters, dict)
         schema = tool.parameters.model_json_schema()
         fields = schema["properties"]
         assert "模拟" in tool.description and all(field["description"] for field in fields.values())
@@ -82,6 +84,7 @@ def test_invalid_queries_are_rejected() -> None:
     with pytest.raises(ValidationError):
         query(status, "redis", limit=1)
     for tool in (logs, metrics):
+        assert not isinstance(tool.parameters, dict)
         for key, maximum in (("window_minutes", 60), ("limit", 100)):
             for value in (0, maximum + 1, True, "5"):
                 with pytest.raises(ValidationError):

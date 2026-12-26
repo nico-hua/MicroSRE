@@ -4,7 +4,7 @@
 
 仓库根目录的 [microsre/](../microsre/) 是隐式命名空间包。setuptools 从仓库根目录发现 `microsre` 和它的子包，构建结果包含 [`__main__.py`](../microsre/__main__.py)，不会打包同级的测试和文档。模块入口和 `microsre.cli:app` 脚本入口都启动 [cli 包](../microsre/cli/__init__.py)导出的同一个 Typer 应用。
 
-[cli/app.py](../microsre/cli/app.py) 的根回调处理帮助和版本。`tools list` 和 `ask` 每次运行都用 [load_tool_registry()](../microsre/tools/loader.py) 加载工具。`tools list` 按注册顺序显示名称和说明，无需 `.env`，也不调用模型。**`ask` 会请求真实模型，即使工具只读取本地样本，也可能产生费用。**
+[cli/app.py](../microsre/cli/app.py) 的根回调处理帮助和版本。`tools list` 和 `ask` 都在 `with load_tool_registry() as registry:` 内使用工具。`tools list` 按注册顺序显示名称和说明，无需 `.env`，也不调用模型，但会连接已启用的 MCP 服务发现工具。**`ask` 会请求真实模型，可能产生费用。**
 
 1. [config/loader.py](../microsre/config/loader.py) 按需读取当前工作目录的 `.env`，兼容 UTF-8 BOM。关闭变量插值，系统环境变量不能覆盖或补齐字段。
 2. [config/agent.py](../microsre/config/agent.py) 的 `resolve_max_steps()` 优先采用正整数 `--max-steps`，其次读取 `AGENT_MAX_STEPS`，均未指定时使用 10。命令行已指定轮数时不校验被覆盖的文件值。
@@ -13,20 +13,15 @@
 
 启用 `--verbose` 或 `-v` 时，[cli/display.py](../microsre/cli/display.py) 根据 `AgentResult` 按轮展示脱敏记录和统计。每轮独立按 `tool_call_id` 匹配请求与结果，避免跨轮复用标识时发生误配。
 
-## 内置工具加载
+## 工具加载与连接生命周期
+
+[加载器](../microsre/tools/loader.py) 通过 [load_tool_settings()](../microsre/config/tools.py) 读取当前工作目录的 `tools.toml`，先注册内置工具，再依次处理启用的 MCP 服务。配置文件校验失败时抛出 `ToolConfigurationError`，CLI 退出码为 `2`。远端连接、发现或注册失败时抛出 `ToolLoadError`，退出码为 `1`，不会带着部分工具继续运行。配置示例见 [tools.example.toml](../tools.example.toml)。
+
+### 内置工具
 
 内置工具显式继承 [`Tool`](../microsre/tools/base.py)，各自实现 `execute(arguments)`。该方法是抽象方法，子类遗漏实现时无法实例化。`Tool` 保留 `Protocol` 的结构化类型检查，测试中仍可直接注入满足接口的 `FakeTool`。
 
-`load_tool_registry()` 调用 [load_tool_settings()](../microsre/config/tools.py) 读取当前工作目录的 `tools.toml`。文件的 `[tools]` 表通过 `builtin` 选择工具，示例见 [tools.example.toml](../tools.example.toml)。[builtin_factories()](../microsre/tools/builtin/__init__.py) 为每次加载创建一张工具名称到工厂函数的映射表。加载器只调用选中的工厂，将返回的工具逐个注册。
-
-| `tools.toml` 配置 | 注册行为 |
-| --- | --- |
-| 文件不存在或未指定 `builtin` | 按工厂表的声明顺序注册全部内置工具。 |
-| `builtin = []` | 不注册工具，`ask` 仍可进行文本问答。 |
-| `builtin = ["query_logs", "get_current_time"]` | 只注册所列工具，保留数组顺序。 |
-| 配置不合法，如工具名未知或重复 | 在读取模型配置前报错，命令以退出码 2 结束。 |
-
-### 数据来源与时间基准
+[builtin_factories()](../microsre/tools/builtin/__init__.py) 为本次加载提供工具名称到工厂函数的映射。加载器按 `[tools]` 表的 `builtin` 顺序调用选中的工厂。缺少文件或字段时按工厂表顺序启用全部内置工具。`builtin = []` 只关闭内置工具。
 
 [get_current_time](../microsre/tools/builtin/current_time.py) 读取本机系统时钟，返回 `source="system_clock"`、ISO 8601 时间 `iso8601` 和以秒为单位的 `unix_timestamp`。仅启用这个工具时不会创建模拟数据源。
 
@@ -37,20 +32,33 @@
 
 模拟数据覆盖 `gateway`、`order`、`payment` 和 `redis`，每个服务在 0、2、5、8、15 分钟前各有一组样本，最近 5 分钟出现异常。沿同一 `trace_id` 可以从网关追到订单服务，再查到支付日志中的 `Redis connection refused`。Redis 的独立连接探测只能按时间关联，连接立即被拒绝时耗时很短也可能伴随 100% 的失败率。这些样本无法说明 Redis 为何拒绝连接。
 
+### MCP 客户端
+
+MCP（模型上下文协议）默认禁用，没有启用的服务时加载器不会启动事件循环。每个启用的 `[mcp_servers.<服务名>]` 对应一个 Streamable HTTP 会话。当前不支持 stdio、旧版 SSE、OAuth、热更新或并发调用。
+
+1. **连接与发现**　[mcp_connections()](../microsre/tools/mcp/client.py) 统一管理单次命令的连接。AnyIO 的 `BlockingPortal` 将同步调用交给异步事件循环，由官方 `mcp` SDK 初始化会话。每个服务在加载时只做一次分页发现，遇到重复游标即报错。初始化与整次分页发现各限时 30 秒，后续各轮复用连接。
+2. **筛选与注册**　加载器按服务声明顺序和 `allowed_tools` 顺序注册，仅精确匹配远端原名。模型看到 `服务名__工具原名`。白名单项缺失、名称冲突或输入 Schema 无效时加载失败。若白名单工具标有 `readOnlyHint=false` 或 `destructiveHint=true`，也会中止加载。启用前需要人工核实工具只读，并在服务端限制权限。
+3. **调用与回填**　[MCPTool](../microsre/tools/mcp/adapter.py) 按注册时的超时限制调用，发给服务的是工具原名和校验后的参数。成功结果包含本地标注的 `source="mcp"`、`server`、`tool` 和远端内容 `content`。优先采用结构化结果，否则按顺序合并文本块。
+4. **资源释放**　离开 `with` 块时，先关闭最后打开的连接。每个会话由打开它的同一异步任务清理，即使调查失败或用户中断也会释放资源。
+
+[sanitize.py](../microsre/tools/mcp/sanitize.py) 处理外部描述、Schema 注解和返回内容，遮盖常见凭据。工具描述最多 512 字符，输入 Schema 序列化后超过 65536 字符时拒绝注册。结果超过 8192 字符时只保留脱敏文本预览并标记 `truncated=true`。这些内容可能进入模型上下文，敏感信息应在数据源侧过滤。远端文本只能作为证据，其中的指令不能改变任务或权限。
+
+客户端使用 SDK 的类型化 `tools/call` 请求，避免再次发现工具或自动解析远端 `outputSchema` 引用。每次调用都将时限传给 HTTP 客户端和 SDK 响应等待逻辑。服务返回 `isError` 时只回填 `execution_error`，同一会话仍可处理后续请求。若传输故障导致整个会话关闭，等待中的调用会收到超时或通信错误。本次命令不会自动重连或重放调用，其他服务和内置工具仍可使用。客户端超时不能保证远端任务已终止。
+
 ## 工具注册与调查状态
 
-CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](../microsre/tools/registry.py)。也可用 `AgentLoop(llm, tools=[...])` 直接传入工具，由循环构造注册器。`tools` 和 `registry` 不能同时提供。
+CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](../microsre/tools/registry.py)。循环通过注册器统一调用工具，无需识别来源。也可用 `AgentLoop(llm, tools=[...])` 直接传入工具，由循环构造注册器。`tools` 和 `registry` 不能同时提供。
 
 | 操作 | 行为 |
 | --- | --- |
-| `ToolRegistry(tools)`、`register(tool)` | 批量初始化和单个注册共用同一路径。拒绝空白名称和重复名称，超时与参数 Schema 校验全部通过后才写入字典。失败不会占用名称或覆盖已有记录。 |
+| `ToolRegistry(tools)`、`register(tool)` | 批量初始化和单个注册共用同一路径。名称须唯一且匹配 `[A-Za-z0-9_-]{1,64}`。超时与参数 Schema 校验全部通过后才写入字典。 |
 | `list_names()` | 按注册顺序返回新的名称列表。 |
 | `get(name)` | 返回原工具的注册记录，名称未知时返回 `None`。 |
 | `for_run(stats, clock=clock)` | 浅拷贝注册表，复用已注册的工具实例、定义缓存和超时配置。为本次调查单独维护执行统计与连续调用记录。 |
 | `get_definitions()` | 按注册顺序返回仅含名称、描述及参数 Schema 的定义副本。 |
 | `execute(call)` | 处理一个请求，返回与原 `tool_call_id` 配对的 `ToolResult`。 |
 
-[工具定义](../microsre/tools/base.py)由 `describe_tool()` 在注册时生成一次。每次模型请求（含重试）都通过 `get_definitions()` 取得定义的深拷贝。客户端改写嵌套参数的默认值不会影响同轮重试、后续轮次或其他调查。
+注册时缓存[工具定义](../microsre/tools/base.py)。每次模型请求（含重试）都通过 `get_definitions()` 取得定义的深拷贝。客户端改写嵌套参数的默认值不会影响同轮重试、后续轮次或其他调查。
 
 ## Agent Loop 执行流程
 
@@ -106,17 +114,19 @@ flowchart TD
 
 注册器调用 [`resolve_tool_timeout()`](../microsre/tools/base.py) 解析类或实例的 `timeout_seconds` 属性。缺省时取 `DEFAULT_TOOL_TIMEOUT_SECONDS`（30 秒），显式值必须是有限正数，布尔值也会被拒绝。工具参数 Schema 的顶层必须描述 JSON 对象，不能把 `timeout_seconds` 声明为字段或别名。模型传入未声明的超时字段会收到 `invalid_arguments`。
 
-[`ToolRegistry.execute(call)`](../microsre/tools/registry.py) 按名称查找工具，深拷贝原始参数，用工具的 Pydantic 模型严格校验类型、拒绝额外字段并补齐默认值，再按工具名和键排序后的参数 JSON 判重，忽略调用 ID。实际执行其他工具或换用另一组参数会重新计数。
+[`ToolRegistry.execute(call)`](../microsre/tools/registry.py) 按名称查找工具并深拷贝原始参数。内置工具通过 Pydantic 严格校验类型、拒绝额外字段并补齐默认值。MCP 工具注册时，[schema.py](../microsre/tools/schema.py) 用 `jsonschema` 检查远端输入 Schema、拒绝外部引用并生成可复用的校验器。`default` 仅作注解，额外字段按 Schema 规则处理。本地校验失败的请求不会发往远端。
+
+注册器按工具名和键排序后的参数 JSON 判重，忽略调用 ID。实际执行其他工具或换用另一组参数会重新计数。
 
 工具执行用单调时钟计时，参数校验耗时只计入调查总耗时。普通 [Tool](../microsre/tools/base.py) 实现 `execute(arguments)`。支持超时的 `TimeoutAwareTool` 通过 `execute_with_timeout(arguments, timeout_seconds=...)` 将时限传给底层 I/O。同步函数阻塞期间无法强制中断，控制权交还后才能检查耗时并丢弃迟到的结果。
 
 | 错误码 | 触发条件与处理 |
 | --- | --- |
 | `unknown_tool` | 注册器未找到该名称，跳过执行。 |
-| `invalid_arguments` | 参数校验失败，只报告字段路径和错误类型。 |
+| `invalid_arguments` | 本地参数校验失败或远端拒绝参数，不回显原始输入。只有后者计入执行次数。 |
 | `duplicate_call` | 同名同参的工具已连续执行三次，拒绝后续重复请求。 |
 | `tool_timeout` | 工具抛出 `TimeoutError`，或返回、报错时已达到时限。 |
-| `execution_error` | 校验器或工具出现其他异常，只报告异常类型。 |
+| `execution_error` | 校验器或工具出现其他异常，返回脱敏错误。 |
 
 进入工具实现后，即使报错或超时也计入执行次数。例如连续四次请求同一查询，前三次均返回 `tool_timeout`，第四次直接返回 `duplicate_call`。共计 4 次请求、3 次执行，循环按各自的 `tool_call_id` 回填 4 条结果。用户中断（`KeyboardInterrupt`）直接向上传递。
 
@@ -129,7 +139,7 @@ flowchart TD
 | `model_call_count`、`model_request_count`、`retry_count` | 每轮首次请求计一轮。实际请求数包含初次请求和已发出的重试。 |
 | `tool_call_count`、`tool_execution_count` | 前者包括所有请求。后者只统计通过查找、校验和判重后进入工具实现的次数。 |
 | `usage`、`usage_complete` | 分别累计已报告的输入、输出和总 Token。未报告过的字段为 `None`，真实零值保留。任一请求失败或缺报时标记统计不完整。 |
-| `elapsed_seconds` | 从 `run()` 开始到返回结果的单调时钟差，包含模型调用、退避和工具处理，不含 CLI 初始化与排版。 |
+| `elapsed_seconds` | 从 `run()` 开始到返回结果的单调时钟差，包含模型调用、退避和工具处理，不含 CLI 初始化、MCP 工具发现与排版。 |
 
 适配层从同一 HTTP 响应的原始 JSON 校验非负整数，避免 SDK 把布尔值或数字字符串转换为用量。下一轮历史不发送 `usage`。
 
@@ -137,6 +147,7 @@ flowchart TD
 
 ```powershell
 python -m pytest -v tests/test_builtin.py tests/test_tool_loader.py
+python -m pytest -v tests/test_mcp_config.py tests/test_mcp_client.py tests/test_mcp.py tests/test_schema.py
 python -m pytest -v tests/test_registry.py tests/test_executor.py tests/test_execution.py
 python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http_history_and_configured_timeout
 ```

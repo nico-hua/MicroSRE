@@ -1,20 +1,86 @@
-"""根据当前目录的配置装配一个独立的工具注册器。"""
+"""根据当前目录的配置装配工具，按命令管理远端连接。"""
 
-from microsre.config.tools import ToolConfigurationError, load_tool_settings
+import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+
+from microsre.config.tools import MCPServerSettings, ToolConfigurationError, load_tool_settings
 from microsre.tools.builtin import builtin_factories
+from microsre.tools.mcp.adapter import MCPTool
+from microsre.tools.mcp.client import MCPClient, mcp_connections
 from microsre.tools.registry import ToolRegistry
 
 
-def load_tool_registry() -> ToolRegistry:
-    """先检查全部名称，再按配置顺序构造并注册选中的工具。"""
-    selected = load_tool_settings().builtin
+class ToolLoadError(RuntimeError):
+    """已启用的工具来源无法连接、发现或安全注册。"""
+
+
+def _builtins(selected: list[str] | None) -> ToolRegistry:
+    """先检查全部名称，再按配置顺序构造并注册选中的内置工具。"""
     factories = builtin_factories()
-    # 空数组显式关闭工具，只有未指定时才使用默认顺序。
     names = list(factories) if selected is None else selected
     for name in names:
         if name not in factories:
+            # 仅回显普通内置名称的拼写，避免输出误填的地址或凭据。
+            hint = f" {name!r}" if re.fullmatch(r"[a-z][a-z_]{0,31}", name) else ""
             raise ToolConfigurationError(
-                f"tools.toml 的 tools.builtin 包含未知工具 {name!r}。"
+                f"tools.toml 的 tools.builtin 包含未知工具{hint}。"
                 f"可选工具有 {'、'.join(factories)}。"
             )
     return ToolRegistry(factories[name]() for name in names)
+
+
+def _register_server(
+    registry: ToolRegistry,
+    server: str,
+    settings: MCPServerSettings,
+    connect: Callable[[str], MCPClient],
+) -> None:
+    """一次发现，按本地白名单顺序精确匹配原名，不受远端列表顺序影响。"""
+    try:
+        client = connect(settings.url)
+        definitions = client.list_tools()
+    except Exception:
+        # SDK 异常可能含 URL、HTTP 正文或服务端消息，不转发给终端。
+        raise ToolLoadError(
+            f"MCP 服务 {server} 初始化或工具发现失败，请检查地址和服务状态。"
+        ) from None
+
+    selected = {}
+    for tool in definitions:
+        if tool.name not in settings.allowed_tools:
+            continue
+        if tool.name in selected:
+            raise ToolLoadError(f"MCP 服务 {server} 返回重复的白名单工具名。")
+        hints = tool.annotations
+        if hints and (hints.readOnlyHint is False or hints.destructiveHint is True):
+            raise ToolLoadError(f"MCP 服务 {server} 的工具 {tool.name} 与只读要求冲突。")
+        selected[tool.name] = tool
+
+    for name in settings.allowed_tools:
+        if name not in selected:
+            raise ToolLoadError(f"MCP 服务 {server} 未提供白名单工具 {name}。")
+        if registry.get(f"{server}__{name}") is not None:
+            raise ToolLoadError(f"MCP 服务 {server} 的工具 {name} 注册名称冲突。")
+        try:
+            registry.register(MCPTool(server, selected[name], client))
+        except Exception:
+            raise ToolLoadError(
+                f"MCP 服务 {server} 的工具 {name} 定义或参数 Schema 无效。"
+            ) from None
+
+
+@contextmanager
+def load_tool_registry() -> Iterator[ToolRegistry]:
+    """全部工具成功装配后才交给命令，未启用 MCP 时无需启动事件循环。"""
+    settings = load_tool_settings()
+    registry = _builtins(settings.builtin)
+    enabled = [(name, cfg) for name, cfg in settings.mcp_servers.items() if cfg.enabled]
+    if not enabled:
+        yield registry
+        return
+
+    with mcp_connections() as connect:
+        for name, config in enabled:
+            _register_server(registry, name, config, connect)
+        yield registry

@@ -1,5 +1,5 @@
-# 复制为当前工作目录下的 tools.toml，自定义启用的内置工具。
-# 文件或 builtin 字段缺失时启用全部工具。设为 builtin = [] 可禁用全部。
+# 复制为当前工作目录下的 tools.toml，自定义内置工具和远端 MCP 服务。
+# 文件或 builtin 字段缺失时启用全部内置工具。builtin = [] 仅关闭内置工具。
 [tools]
 builtin = [
     "get_current_time",   # 系统当前 UTC 时间
@@ -7,3 +7,10 @@ builtin = [
     "query_metrics",      # 模拟指标
     "get_service_status", # 模拟服务状态
 ]
+
+# MCP 服务默认关闭。确认服务地址可信、下列工具只读后，再将 enabled 改为 true。
+# 按服务分别列出精确的原始工具名，不添加服务名前缀，不使用通配符。
+[mcp_servers.kubernetes]
+enabled = false
+url = "http://localhost:8001/mcp"
+allowed_tools = ["list_pods", "get_pod_logs"]

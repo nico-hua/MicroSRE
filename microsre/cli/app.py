@@ -1,5 +1,7 @@
 """MicroSRE 命令行入口。"""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from importlib.metadata import version
 from typing import Annotated
 
@@ -11,11 +13,11 @@ from microsre.cli.display import format_answer, format_model_error, show_trace
 from microsre.config import ToolConfigurationError, load_llm_settings, resolve_max_steps
 from microsre.llm.exceptions import LLMConfigurationError, LLMError, LLMInvalidResponseError
 from microsre.llm.openai_compatible import OpenAICompatibleClient
-from microsre.tools.loader import load_tool_registry
+from microsre.tools.loader import ToolLoadError, load_tool_registry
 from microsre.tools.registry import ToolRegistry
 
 app = typer.Typer(add_completion=False, rich_markup_mode=None, pretty_exceptions_show_locals=False)
-tools_app = typer.Typer(help="查看当前目录启用的内置工具。", no_args_is_help=True)
+tools_app = typer.Typer(help="查看当前目录启用的内置和 MCP 工具。", no_args_is_help=True)
 app.add_typer(tools_app, name="tools")
 
 
@@ -32,19 +34,28 @@ def main(
         typer.echo(ctx.get_help())
 
 
-def _load_registry() -> ToolRegistry:
-    """两个子命令统一处理工具配置错误，无需加载模型配置。"""
+@contextmanager
+def _load_registry() -> Iterator[ToolRegistry]:
+    """统一管理命令所用的工具连接，区分配置、服务和中断错误。"""
     try:
-        return load_tool_registry()
+        with load_tool_registry() as registry:
+            yield registry
     except ToolConfigurationError as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(2) from None
+    except ToolLoadError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+    except KeyboardInterrupt:
+        typer.echo("用户已中断本次请求。", err=True)
+        raise typer.Exit(130) from None
 
 
 @tools_app.command("list")
 def list_tools() -> None:
     """按注册顺序列出工具名称和描述，无需模型配置。"""
-    definitions = _load_registry().get_definitions()
+    with _load_registry() as registry:
+        definitions = registry.get_definitions()
     if not definitions:
         typer.echo("未启用任何工具。")
     for definition in definitions:
@@ -83,18 +94,18 @@ def ask(
         raise typer.BadParameter("问题不能为空或仅包含空白字符", param_hint="问题")
 
     try:
-        registry = _load_registry()
-        steps = resolve_max_steps(max_steps)
-        settings = load_llm_settings()
-        with OpenAICompatibleClient(settings=settings) as client:
-            agent = AgentLoop(
-                llm=client,
-                registry=registry,
-                max_steps=steps,
-                max_retries=settings.max_retries,
-                system_prompt=SYSTEM_PROMPT,
-            )
-            result = agent.run(question.strip())
+        with _load_registry() as registry:
+            steps = resolve_max_steps(max_steps)
+            settings = load_llm_settings()
+            with OpenAICompatibleClient(settings=settings) as client:
+                agent = AgentLoop(
+                    llm=client,
+                    registry=registry,
+                    max_steps=steps,
+                    max_retries=settings.max_retries,
+                    system_prompt=SYSTEM_PROMPT,
+                )
+                result = agent.run(question.strip())
 
         if verbose:
             show_trace(result, set(registry.list_names()))
@@ -108,6 +119,3 @@ def ask(
     except LLMError as error:
         typer.echo(format_model_error(error), err=True)
         raise typer.Exit(2 if isinstance(error, LLMConfigurationError) else 1) from None
-    except KeyboardInterrupt:
-        typer.echo("用户已中断本次请求。", err=True)
-        raise typer.Exit(130) from None
