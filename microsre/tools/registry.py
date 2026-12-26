@@ -177,10 +177,15 @@ class ToolRegistry:
             try:
                 params = validator.model_validate(arguments, strict=True, extra="forbid")
             except ValidationError as exc:
-                issues = [
-                    f"{'.'.join(map(str, issue['loc'])) or 'arguments'} ({issue['type']})"
-                    for issue in exc.errors(include_input=False, include_context=False)
-                ]
+                issues = []
+                for issue in exc.errors(include_input=False):
+                    # 只接受工具显式提供的安全提示，不转发校验器消息或错误上下文。
+                    error = issue.get("ctx", {}).get("error")
+                    if isinstance(error, ToolArgumentError) and error.hint:
+                        issues.append(error.hint)
+                    else:
+                        field_name = ".".join(map(str, issue["loc"])) or "arguments"
+                        issues.append(f"{field_name} ({issue['type']})")
                 return _failure(call, "invalid_arguments", "参数错误：" + "、".join(issues))
             arguments = params.model_dump()
             normalized = params.model_dump(mode="json")
@@ -251,8 +256,8 @@ class ToolRegistry:
         try:
             output = self._invoke(job)
             return ToolResult(tool_call_id=call.tool_call_id, status="success", result=output)
-        except ToolArgumentError:
-            return _failure(call, "invalid_arguments", "工具拒绝了调用参数")
+        except ToolArgumentError as exc:
+            return _failure(call, "invalid_arguments", exc.hint or "工具拒绝了调用参数")
         except TimeoutError:
             return _failure(call, "tool_timeout", "工具执行超时")
         except Exception as exc:

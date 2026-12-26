@@ -2,7 +2,7 @@
 
 MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目目标是让大模型按需调用只读工具，关联监控指标、分布式调用链和日志，生成附有证据的故障诊断报告。
 
-默认只启用系统时间工具 `get_current_time`。配置 [Prometheus](#配置工具与数据源) 后，可用 `list_metrics` 发现真实指标名。通过 MCP（Model Context Protocol，模型上下文协议）还可接入外部只读工具。运行[离线测试](#工具调用)无需密钥或外部服务。
+默认只启用系统时间工具 `get_current_time`。配置 [Prometheus](#配置工具与数据源) 后，可用 `list_metrics` 发现指标名，再用 `query_prometheus` 执行 PromQL（Prometheus 查询语言），检查当前值或回看历史变化。通过 MCP（Model Context Protocol，模型上下文协议）还可接入外部只读工具。运行[离线测试](#工具调用)无需密钥或外部服务。
 
 **`ask` 会请求真实模型，可能产生费用。** `tools list` 无需模型，不查询 Prometheus，但会连接已启用的 MCP 服务获取工具清单。
 
@@ -51,11 +51,12 @@ enabled = true
 url = "http://127.0.0.1:9090"
 ```
 
-Prometheus 默认关闭。实验环境的默认端口为 `9090`，[独立演练示例](docs/LAB.md#启动独立演练项目)使用 `19090`，请按实际映射填写 HTTP(S) 基础地址，勿包含凭据、查询串或片段。保存后运行 `python -m microsre tools list`，未启用 MCP 时应依次列出 `get_current_time`、`list_metrics`。要确认服务连通性，可[直接调用工具](docs/CLI.md#验证指标发现)，无需模型。
+Prometheus 默认关闭。实验环境的默认端口为 `9090`，[独立演练示例](docs/LAB.md#启动独立演练项目)使用 `19090`，请按实际映射填写 HTTP(S) 基础地址，勿包含凭据、查询串或片段。使用上面的配置且未启用 MCP 时，运行 `python -m microsre tools list` 应依次列出 `get_current_time`、`list_metrics`、`query_prometheus`。可在本机[直接执行 PromQL](docs/CLI.md#直接执行-promql) 验证真实查询，无需模型。
 
 - `builtin` 只选择系统工具，省略时全部启用。旧配置若报未知工具，请移除失效名称。`builtin = []` 仅关闭系统工具，纯文本问答还需禁用 Prometheus 和所有 MCP 服务。
 - `max_concurrency` 限制同一轮同时执行的工具调用数，须为正整数，默认 4。设为 1 时严格按请求顺序串行。整批结果始终按原始请求顺序回填。
-- `list_metrics` 支持按字面前缀筛选，默认最多返回 50 个名字。它只能发现指标名，无法读取数值、执行 PromQL 或判断服务是否健康。
+- `list_metrics` 按字面前缀筛选，默认最多返回 50 个名字。名称可能来自历史序列。
+- `query_prometheus` 默认查询当前值。可指定历史时刻、起止时间，或用 `window_minutes` 回看最近 1 到 60 分钟。默认最多返回 10 条序列。对照[实验查询示例](docs/LAB.md#近-30-秒的-promql)时请核对时间、单位和截断标志，空结果不能当作零值或健康证明。
 
 ### 接入只读 MCP 工具
 
@@ -79,8 +80,9 @@ allowed_tools = ["list_pods", "get_pod_logs"]
 ```powershell
 python -m microsre ask "什么是微服务？"
 python -m microsre ask "请查询当前系统时间，并给出 Unix 时间戳。" -v
-# 下一条命令需要先启用 Prometheus
+# 以下两条命令需要先启用 Prometheus
 python -m microsre ask "请调用 list_metrics 列出 microsre_ 开头的指标名，说明结果是否截断。" -v --max-steps 5
+python -m microsre ask "请先发现可用指标，再用 PromQL 检查近 5 分钟各接口 QPS，指出缺少样本的时段。" -v
 ```
 
 工具结果用 `source` 标明来源。`system_clock` 表示本机系统时间，`prometheus` 表示已配置的指标服务，`mcp` 结果还包含具体服务名和工具名。
@@ -136,10 +138,13 @@ with OpenAICompatibleClient(settings=settings) as client:
 
 ## 工具调用
 
-在仓库根目录运行以下离线测试。它们使用测试替身和 `httpx.MockTransport`，验证指标发现、工具加载，以及模型下一轮收到的工具结果是否与原 `tool_call_id` 配对。
+各工具的用途、参数、返回示例和实现过程见 [Agent 工具设计](docs/TOOLS.md)。
+
+在仓库根目录运行以下离线测试。它们使用测试替身和 `httpx.MockTransport`，验证指标发现、PromQL 查询、工具加载，以及模型下一轮收到的工具结果是否与原 `tool_call_id` 配对。
 
 ```powershell
 python -m pytest -v tests/test_prometheus.py tests/test_prometheus_loader.py
+python -m pytest -v tests/test_prometheus_query.py tests/test_prometheus_results.py
 python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payment_via_sdk
 ```
 
@@ -162,13 +167,13 @@ with load_tool_registry() as registry:
             max_steps=resolve_max_steps(),
             max_retries=settings.max_retries,
         )
-        result = agent.run("请用 list_metrics 查找 microsre_http_ 开头的指标名。")
+        result = agent.run("先查找 microsre_http_ 开头的指标名，再用 PromQL 查询各接口 QPS。")
         print(result.final_answer or result.stop_reason)
 ```
 
 也可用 `AgentLoop(llm=client, tools=[tool])` 直接注入符合 [Tool 接口](microsre/tools/base.py) 的本地工具。有工具时客户端设置 `tool_choice="auto"`，模型可以直接回答，也可以一次请求多个工具。工具返回内容会发送给配置的模型服务，请先脱敏。
 
-`get_current_time`、`list_metrics` 和不同 MCP 会话之间可以并发。同一 MCP 会话内的调用按原顺序串行。自定义工具默认独占执行，只有确认线程安全后才应声明 `supports_concurrency = True`。
+系统时间工具、两个 Prometheus 工具和不同 MCP 会话之间可以并发。同一 MCP 会话内的调用按原顺序串行。自定义工具默认独占执行，只有确认线程安全后才应声明 `supports_concurrency = True`。
 
 客户端支持 `tool_calls`，旧版 `function_call` 会触发 `LLMUnsupportedToolError`。调用标识重复、参数无法解析为 JSON 对象等协议错误会触发 `LLMInvalidResponseError`。如果参数是合法对象但不符合工具要求，循环会回填 `invalid_arguments` 供模型修正。
 
@@ -181,7 +186,7 @@ python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_las
 
 ## 微服务实验环境
 
-[lab/](lab/) 用 Docker Compose 启动 Gateway、Order、Payment、PostgreSQL 和 Redis。可以结账、查单、重放请求，在 Grafana 中对照 Prometheus 指标、Loki 业务日志和 Tempo 调用链，定位单笔请求失败的环节。Payment 只模拟支付，不扣款。Agent 可通过显式配置的 Prometheus 发现指标名，不读取 `lab/runs/` 演练报告。
+[lab/](lab/) 用 Docker Compose 启动 Gateway、Order、Payment、PostgreSQL 和 Redis。可以结账、查单、重放请求，在 Grafana 中对照 Prometheus 指标、Loki 业务日志和 Tempo 调用链，定位单笔请求失败的环节。Payment 只模拟支付，不扣款。Agent 可通过显式配置的 Prometheus 发现和查询指标，不读取 `lab/runs/` 演练报告。
 
 在仓库根目录打开 PowerShell，启动 Docker，使用支持 `--wait` 的 Docker Compose。第一次运行时用 Python 在已忽略的 `lab/.env` 中生成随机数据库密码。后续沿用该文件，不要提交、展示或覆盖它。
 

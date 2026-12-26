@@ -15,6 +15,8 @@
 
 ## 工具加载与连接生命周期
 
+各工具的用途和实现见 [Agent 工具设计](TOOLS.md)，其中包含[即时查询和范围查询示例](TOOLS.md#query_prometheus)。
+
 [加载器](../microsre/tools/loader.py) 通过 [load_tool_settings()](../microsre/config/tools.py) 读取当前工作目录的 `tools.toml`。工具和数据源不从 `.env` 或系统环境变量补齐。缺少配置文件时只启用系统工具。填写配置后，加载器依次装配系统工具、Prometheus 工具和 MCP 工具，按此顺序注册到同一 `ToolRegistry`。示例见 [tools.example.toml](../tools.example.toml)。
 
 配置无效时抛出 `ToolConfigurationError`，CLI 退出码为 `2`。Prometheus 客户端或工具初始化失败、MCP 连接、发现或注册失败时抛出 `ToolLoadError`，退出码为 `1`。加载器通过 `ExitStack` 管理连接，装配中途失败、调用出错、用户中断和正常结束时都按创建的逆序清理资源。
@@ -25,17 +27,22 @@
 
 当前只有 [get_current_time](../microsre/tools/builtin/current_time.py)。它读取系统时钟，返回 `source="system_clock"`、ISO 8601 时间 `iso8601` 和以秒计的 `unix_timestamp`。系统工具继承 [`Tool`](../microsre/tools/base.py) 并实现 `execute(arguments)`。该协议也允许直接注入实现同样接口的 `FakeTool`。
 
-### Prometheus 指标发现
+### Prometheus 指标发现与查询
 
-`[prometheus]` 默认关闭。启用后，加载器为本次命令创建一个 [PrometheusClient](../microsre/tools/prometheus/client.py)，注入该组的 [ListMetrics](../microsre/tools/prometheus/tools.py) 工具。`tools list` 只读取定义，不向 Prometheus 发请求。实际查询在工具执行时发生。
+`[prometheus]` 默认关闭。启用后，加载器依次注册 [ListMetrics 和 QueryPrometheus](../microsre/tools/prometheus/tools.py)，两者共享本次命令的 [PrometheusClient](../microsre/tools/prometheus/client.py) 和同步 HTTPX 连接池。`tools list` 只读取定义，不向 Prometheus 发请求。
 
-1. **参数**　模型只传 `prefix` 和 `limit`。前缀为至多 256 个可打印字符，默认空字符串，不筛选。`limit` 默认为 50，范围为 1 至 100。注册器校验并补齐默认值，再按标准化参数判重。
-2. **请求**　客户端只访问 `GET /api/v1/label/__name__/values`。有前缀时将其按字面量转义，用 `match[]` 在服务端筛选。向服务端请求 `limit + 1` 项，额外一项用于区分“刚好返回上限”和“还有更多”。
-3. **边界**　基础地址由 `tools.toml` 指定，只接受无凭据、查询串和片段的 HTTP(S) 地址。同步 HTTPX 客户端复用连接池，不继承环境代理，不跟随重定向。`TimeoutAwareTool` 将注册时的超时传给每次请求，默认 30 秒。
-4. **结果**　客户端只接受未压缩的 JSON，限制响应体为 1 MiB，校验 API 状态和指标名列表。工具按完整名称同时限制条数与结果大小（紧凑 UTF-8 JSON 至多 16 KiB）。结果含 `source="prometheus"`、`metrics`、实际返回数量 `count` 和截断标志 `truncated`。空列表且未截断才表示没有匹配项。
-5. **失败**　请求超时、HTTP 408 和 504、API 返回的 `timeout` 错误均回填 `tool_timeout`。连接失败、其他 HTTP 错误、API 错误及无效响应由客户端分类，通过 `execution_error` 回填，不传递请求地址、异常正文或原始响应。
+| 工具与用途 | 只读 GET 路径 | 时间及筛选规则 |
+| --- | --- | --- |
+| `list_metrics` 发现指标名 | `/api/v1/label/__name__/values` | `prefix` 至多 256 个可打印字符，默认不过滤。有前缀时先按字面量转义，再用 `match[]` 筛选。`limit` 默认 50，范围 1 至 100。 |
+| `query_prometheus` 即时查询 | `/api/v1/query` | 指定 `time` 或使用执行时刻。即时查询也可能返回多点序列，例如 `up[1m]`。 |
+| `query_prometheus` 范围查询 | `/api/v1/query_range` | 使用 `start`、`end` 或 `window_minutes`。相对窗口在工具开始执行时才换算为绝对区间，排队不会提前固定窗口。 |
 
-`list_metrics` 只发现名称，适合在构建 PromQL 前核对可用指标。名称可能来自历史数据，无法据此推断当前值或抓取状态。实验环境默认使用 `9090`，独立演练示例使用 `19090`，详见[无模型验证步骤](CLI.md#验证指标发现)。
+注册器先校验时间参数和查询规模，再按标准化参数判重。PromQL 交给服务端解析。范围最多 60 分钟，每条序列的计算点数为 `floor(跨度秒数 / step_seconds) + 1`，含起点，最多 300 点。工具按 UTC 返回实际查询时刻或区间。详见[参数组合及无模型验证步骤](CLI.md#直接执行-promql)。
+
+- **传输**　基础地址只取自 `tools.toml`，保留反向代理路径前缀。客户端不继承环境代理，不跟随重定向，不重试。工具超时默认 30 秒，逐次传入 HTTPX，执行 PromQL 时也传给服务端 `timeout`。只接受不超过 1 MiB 的未压缩 JSON。
+- **结果**　`list_metrics` 返回名称列表 `metrics`。名称可能来自历史序列，必须结合样本判断当前状态。`query_prometheus` 按实际 `resultType` 解析 `vector`、`matrix`、`scalar` 或 `string`，保留标签、时间戳和字符串样本值。遇到暂不支持的原生直方图样本时整次查询报错，避免漏掉部分序列。
+- **截断**　PromQL 查询默认返回至多 10 条序列，可设为 1 至 50。两种工具都向服务端多请求一项，以区分刚好达到上限和存在更多数据。结果的紧凑 UTF-8 JSON 至多 16 KiB，只保留完整名称或样本。`truncated=true` 时，即使 `count` 未达到数量上限，最后一条序列也可能只保留部分样本。
+- **失败**　可识别的查询语法、参数或类型错误以 `invalid_arguments` 返回修正提示。请求超时、HTTP 408 或 504、API 的 `timeout` 错误均回填 `tool_timeout`。其他连接、HTTP、API 及响应格式错误回填 `execution_error`。不传递完整地址、原始响应或异常正文。
 
 ### MCP 客户端
 
@@ -123,7 +130,7 @@ flowchart TD
 
 | 调用类型 | 调度规则 |
 | --- | --- |
-| `get_current_time`、`list_metrics` | 均声明 `supports_concurrency = True`。指标查询共享同步 HTTPX 连接池，每次调用分别构造参数并传入超时，不修改客户端的共享配置。 |
+| `get_current_time`、`list_metrics`、`query_prometheus` | 均声明 `supports_concurrency = True`。指标查询共享同步 HTTPX 连接池，每次调用分别构造参数并传入超时，不修改客户端的共享配置。 |
 | 自定义工具 | 默认独占执行，前面的任务全部结束后才执行，后续任务等它返回。确认线程安全后可显式启用并发。 |
 | MCP 工具 | `MCPTool` 允许并发，`concurrency_group` 指向共享的 `MCPClient` 实例。同一会话只提交队首请求，排队不占用工作线程。不同会话可与系统工具和 Prometheus 工具并发，复用命令内的 AnyIO 事件循环。 |
 
@@ -169,6 +176,7 @@ flowchart TD
 ```powershell
 python -m pytest -v tests/test_builtin.py tests/test_tool_loader.py
 python -m pytest -v tests/test_prometheus.py tests/test_prometheus_loader.py
+python -m pytest -v tests/test_prometheus_query.py tests/test_prometheus_results.py
 python -m pytest -v tests/test_concurrency.py tests/test_mcp_concurrency.py
 python -m pytest -v tests/test_mcp_config.py tests/test_mcp_client.py tests/test_mcp.py tests/test_schema.py
 python -m pytest -v tests/test_registry.py tests/test_executor.py tests/test_execution.py
@@ -195,7 +203,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http
 
 ## 模型与工具交互时序
 
-以下为一次指标发现的示意流程。调用方在 [`load_tool_registry()`](../microsre/tools/loader.py) 作用域中注入注册器。模型只接收工具定义和执行结果，连接参数留在客户端。
+以下示例中，模型先发现指标，再根据返回的名称构建 PromQL。调用方在 [`load_tool_registry()`](../microsre/tools/loader.py) 作用域中注入注册器，连接参数留在客户端。
 
 ```mermaid
 sequenceDiagram
@@ -205,6 +213,7 @@ sequenceDiagram
     participant R as 本次调查的 ToolRegistry
     participant L as LLMClient
     participant T as ListMetrics
+    participant Q as QueryPrometheus
     participant C as PrometheusClient
     participant P as Prometheus
     Caller->>A: run(question)
@@ -228,6 +237,18 @@ sequenceDiagram
     A->>R: get_definitions()
     R-->>A: 新的工具定义副本
     A->>L: chat(含请求和结果的完整历史，工具描述)
+    L-->>A: 请求 query_prometheus，查询最近 5 分钟，调用标识 m2
+    A->>A: 保存含工具请求的 assistant 消息
+    A->>R: execute_batch(assistant.tool_calls)
+    R->>Q: 校验和判重后执行
+    Q->>C: 计算 UTC 起止时间，提交 PromQL
+    C->>P: GET /api/v1/query_range
+    P-->>C: API 响应
+    C-->>Q: 查询数据
+    Q-->>R: 时间范围、序列、样本和截断标志
+    R-->>A: 以 m2 配对的 ToolResult
+    A->>A: 追加 tool 消息
+    A->>L: chat(含两轮工具结果的历史，工具描述)
     L-->>A: assistant 文本，无工具请求
     A-->>Caller: AgentResult
 ```
@@ -265,7 +286,7 @@ flowchart LR
     C -->|logs · OTLP HTTP| L[(Loki)]
     C -->|traces · OTLP gRPC| T[(Tempo)]
     M[(Prometheus)] -->|每 5 秒抓取 /metrics| Apps
-    A["Agent · list_metrics"] -->|显式启用后只读指标名| M
+    A["Agent · list_metrics / query_prometheus"] -->|显式启用后只读查询| M
     D[Grafana] -->|PromQL| M
     D -->|LogQL| L
     D -->|trace_id| T
@@ -281,7 +302,7 @@ flowchart LR
 
 [Grafana](LAB.md#grafana-关联查询) 直接查询三个后端。先用指标确定服务、接口和异常时段，再从该时段的错误日志按 `trace_id` 跳到 Tempo。选中 Span 后，可按服务名和同一 `trace_id` 回查 Loki 中的本跳请求日志。
 
-实验服务与 Agent 互不导入。Agent 使用宿主机可访问的 Prometheus 端口发现指标名，不读取 `lab/runs/` 的故障真值。实验环境中的 PromQL、日志和调用链仍由用户在 Grafana 等界面查询。
+实验服务与 Agent 互不导入。Agent 使用宿主机可访问的 Prometheus 端口发现指标并执行 PromQL，默认端口为 `9090`，[独立演练示例](LAB.md#启动独立演练项目)使用 `19090`。Agent 不读取 `lab/runs/` 的故障真值。日志和调用链仍由用户在 Grafana 中核对。
 
 ### 宿主机故障演练
 

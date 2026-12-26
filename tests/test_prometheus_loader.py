@@ -1,6 +1,8 @@
 """在独立工作目录验证 Prometheus 配置、注册顺序和命令级连接池。"""
 
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from threading import Barrier, Event
 from typing import Any
 from unittest.mock import patch
 
@@ -9,11 +11,13 @@ import pytest
 from mcp import types
 from typer.testing import CliRunner
 
-from microsre.agent.messages import ToolCall
+from microsre.agent.loop import AgentLoop
+from microsre.agent.messages import Message, ToolCall
 from microsre.agent.stats import ExecutionStats
 from microsre.cli import app
 from microsre.config.tools import ToolConfigurationError, load_tool_settings
 from microsre.tools.loader import ToolLoadError, load_tool_registry
+from tests.fakes import FakeLLM
 
 PROMETHEUS = """
 [prometheus]
@@ -82,10 +86,11 @@ def test_environment_is_ignored(config_file: Path, monkeypatch: pytest.MonkeyPat
         "[prometheus]\ntimeout_seconds = 3",
         "[prometheus]\nenabled = false\nurl = 'file:///invalid'",
         "[tools]\nbuiltin = ['list_metrics']",
+        "[tools]\nbuiltin = ['query_prometheus']",
     ],
 )
 def test_invalid_group_rejected_before_loading(config_file: Path, content: str) -> None:
-    """只支持独立顶层配置，系统工具清单不能直接启用指标发现。"""
+    """只支持独立顶层配置，系统工具清单不能直接启用数据源工具。"""
     config_file.write_text(content, encoding="utf-8")
     with (
         patch("microsre.tools.loader.PrometheusClient", side_effect=AssertionError),
@@ -128,17 +133,24 @@ def test_unsafe_url_is_redacted(config_file: Path, url: str) -> None:
     assert "private-marker" not in result.output and "metrics.invalid" not in result.output
 
 
-@pytest.fixture
-def clients(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Client]:
+def _reply(request: httpx.Request) -> httpx.Response:
+    """按实际请求路径和查询表达式返回发现或查询结果。"""
+    assert request.method == "GET" and request.url.host == "metrics.invalid"
+    if request.url.path == "/prom/api/v1/label/__name__/values":
+        return httpx.Response(200, json={"status": "success", "data": ["up"]})
+    assert request.url.path == "/prom/api/v1/query"
+    assert request.url.params["query"] == 'up{instance="node-a"}'
+    sample = {"metric": {"instance": "node-a"}, "value": [1710000000, "0"]}
+    data = {"resultType": "vector", "result": [sample]}
+    return httpx.Response(200, json={"status": "success", "data": data})
+
+
+def _mock_clients(
+    monkeypatch: pytest.MonkeyPatch, reply: Callable[[httpx.Request], httpx.Response]
+) -> list[httpx.Client]:
     """只替换传输层，记录真实 HTTPX 客户端的打开与关闭状态。"""
     opened: list[httpx.Client] = []
     client = httpx.Client
-
-    def reply(request: httpx.Request) -> httpx.Response:
-        """保留配置中的路径前缀，防止向错误的服务路径请求指标。"""
-        assert request.url.host == "metrics.invalid"
-        assert request.url.path == "/prom/api/v1/label/__name__/values"
-        return httpx.Response(200, json={"status": "success", "data": ["up"]})
 
     def create(**options: Any) -> httpx.Client:
         """同一命令中出现重复构造或未释放连接时可在测试结束前发现。"""
@@ -148,6 +160,12 @@ def clients(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Client]:
 
     monkeypatch.setattr(httpx, "Client", create)
     return opened
+
+
+@pytest.fixture
+def clients(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Client]:
+    """为同次加载的两个工具提供统一的离线端点。"""
+    return _mock_clients(monkeypatch, _reply)
 
 
 def test_list_closes_without_probing(config_file: Path, clients: list[httpx.Client]) -> None:
@@ -175,6 +193,87 @@ def test_clients_are_scoped_to_loading(config_file: Path, clients: list[httpx.Cl
         assert clients[-1].is_closed
 
 
+def test_discovery_and_query_run_concurrently_in_order(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """在同一连接池内让查询先返回，模型仍按原调用顺序收到两种工具结果。"""
+    config_file.write_text(PROMETHEUS, encoding="utf-8")
+    entered = Barrier(2, timeout=5)
+    queried = Event()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """只有两个请求都进入传输层，且查询已返回响应，发现请求才能继续。"""
+        entered.wait()
+        response = _reply(request)
+        if request.url.path.endswith("/query"):
+            queried.set()
+        else:
+            assert queried.wait(5)
+        return response
+
+    clients = _mock_clients(monkeypatch, respond)
+    calls = [
+        ToolCall(tool_call_id="names", name="list_metrics"),
+        ToolCall(
+            tool_call_id="values",
+            name="query_prometheus",
+            arguments={"query": 'up{instance="node-a"}'},
+        ),
+    ]
+    model = FakeLLM(
+        Message(role="assistant", tool_calls=calls), Message(role="assistant", content="完成")
+    )
+    with load_tool_registry() as registry:
+        result = AgentLoop(model, registry=registry).run("列出指标并检查抓取状态")
+    assert len(clients) == 1 and clients[0].is_closed
+    names, values = (item.tool_result for item in model.histories[1][-2:])
+    assert names and names.tool_call_id == "names" and isinstance(names.result, dict)
+    assert names.result["metrics"] == ["up"]
+    assert values and values.tool_call_id == "values" and isinstance(values.result, dict)
+    assert values.result["result_type"] == "vector"
+    assert result.stats.tool_execution_count == result.stats.tool_call_count == 2
+
+
+def test_model_discovers_and_queries_metric(config_file: Path, clients: list[httpx.Client]) -> None:
+    """根据实际发现的名称生成 PromQL，再从查询回填中提取标签与零值样本。"""
+    config_file.write_text(PROMETHEUS, encoding="utf-8")
+    discover = ToolCall(tool_call_id="discover", name="list_metrics")
+
+    def query(history: Sequence[Message]) -> Message:
+        """使用首轮工具结果构造下一轮请求。"""
+        found = history[-1].tool_result
+        assert found and found.tool_call_id == "discover" and isinstance(found.result, dict)
+        metrics = found.result["metrics"]
+        assert isinstance(metrics, list) and metrics == ["up"]
+        call = ToolCall(
+            tool_call_id="query",
+            name="query_prometheus",
+            arguments={"query": f'{metrics[0]}{{instance="node-a"}}'},
+        )
+        return Message(role="assistant", tool_calls=[call])
+
+    def answer(history: Sequence[Message]) -> Message:
+        """保留零值的含义，不能将其当作缺少样本。"""
+        values = history[-1].tool_result
+        assert values and values.tool_call_id == "query" and isinstance(values.result, dict)
+        result = values.result
+        assert result["source"] == "prometheus" and result["result_type"] == "vector"
+        assert result["count"] == 1 and result["truncated"] is False
+        data = result["data"]
+        assert isinstance(data, list) and isinstance(data[0], dict)
+        metric, sample = data[0]["metric"], data[0]["value"]
+        assert isinstance(metric, dict) and isinstance(sample, list)
+        return Message(role="assistant", content=f"{metric['instance']} 的抓取状态为 {sample[1]}")
+
+    llm = FakeLLM(Message(role="assistant", tool_calls=[discover]), query, answer)
+    with load_tool_registry() as registry:
+        result = AgentLoop(llm, registry=registry).run("请先确认指标名，再检查 node-a 的抓取状态")
+    assert result.final_answer == "node-a 的抓取状态为 0"
+    assert result.model_call_count == 3 and result.stats.tool_execution_count == 2
+    assert llm.histories[2] == result.messages[:-1]
+    assert len(clients) == 1 and clients[0].is_closed
+
+
 @pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
 def test_mixed_tools_release_on_abort(
     config_file: Path, clients: list[httpx.Client], error: type[BaseException]
@@ -187,7 +286,12 @@ def test_mixed_tools_release_on_abort(
             types.Tool(name="pods", inputSchema={"type": "object"})
         ]
         with pytest.raises(error), load_tool_registry() as registry:
-            assert registry.list_names() == ["get_current_time", "list_metrics", "cluster__pods"]
+            assert registry.list_names() == [
+                "get_current_time",
+                "list_metrics",
+                "query_prometheus",
+                "cluster__pods",
+            ]
             assert registry.max_concurrency == 2
             assert len(clients) == 1 and not clients[0].is_closed
             raise error
@@ -207,11 +311,14 @@ def test_discovery_failure_closes_pool(config_file: Path, clients: list[httpx.Cl
     assert len(clients) == 1 and clients[0].is_closed
 
 
-def test_registration_failure_is_safe(config_file: Path, clients: list[httpx.Client]) -> None:
+@pytest.mark.parametrize("tool", ["ListMetrics", "QueryPrometheus"])
+def test_registration_failure_is_safe(
+    config_file: Path, clients: list[httpx.Client], tool: str
+) -> None:
     """指标工具无法注册时释放连接池，不回显内部异常或继续连接 MCP 服务。"""
     config_file.write_text(PROMETHEUS + MCP, encoding="utf-8")
     with (
-        patch("microsre.tools.loader.ListMetrics", side_effect=ValueError("private-marker")),
+        patch(f"microsre.tools.loader.{tool}", side_effect=ValueError("private-marker")),
         patch("microsre.tools.loader.mcp_connections", side_effect=AssertionError),
     ):
         result = CliRunner().invoke(app, ["tools", "list"])

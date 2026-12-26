@@ -4,7 +4,7 @@ import re
 from abc import abstractmethod
 from copy import deepcopy
 from sys import float_info
-from typing import Any, Protocol, TypedDict, runtime_checkable
+from typing import Any, LiteralString, Protocol, TypedDict, runtime_checkable
 
 from pydantic import BaseModel, JsonValue
 
@@ -13,7 +13,14 @@ DEFAULT_MAX_CONCURRENCY = 4
 
 
 class ToolArgumentError(ValueError):
-    """工具在执行时发现额外的参数约束，不应向模型转发原始错误。"""
+    """可向模型提供本地固定的修正提示，原始异常参数始终不对外展示。"""
+
+    def __init__(self, *args: object, hint: LiteralString | None = None) -> None:
+        """hint 仅填写代码中的常量，禁止拼入用户输入或服务端错误。"""
+        if hint and not args:
+            args = (hint,)
+        super().__init__(*args)
+        self.hint = hint
 
 
 class ToolDefinition(TypedDict):

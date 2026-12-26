@@ -31,6 +31,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 | --- | --- | --- |
 | 本机系统时钟 | `get_current_time` | 默认启用。返回 `source=system_clock`、`iso8601` 和秒级 Unix 时间戳 `unix_timestamp` |
 | Prometheus | `list_metrics` | `[prometheus]` 显式启用后自动注册，仅发现指标名 |
+| Prometheus | `query_prometheus` | 与 `list_metrics` 一起注册，按 PromQL 查询即时值或一段时间的样本 |
 | MCP | `服务名__工具原名` | 启用对应服务后，按服务声明顺序和 `allowed_tools` 顺序注册 |
 
 缺少 `tools.toml` 时只会列出 `get_current_time`。可将 [tools.example.toml](../tools.example.toml) 复制为当前目录下的 `tools.toml`。若已有配置，请编辑相应表，避免重复声明。修改后重新运行命令生效。
@@ -51,7 +52,7 @@ url = "http://127.0.0.1:9090"
 
 - `[prometheus]` 与 `[tools]` 同级。启用时必须填写 HTTP(S) 基础地址，可保留反向代理的路径前缀，省略 `/api/v1`。地址不能包含凭据、查询串或片段。默认实验端口为 `9090`，[独立演练示例](LAB.md#启动独立演练项目)使用 `http://127.0.0.1:19090`。宿主机端口改变时手动更新 `url`，Agent 不读取 Compose 环境变量。
 - `tools.builtin` 只控制系统工具。省略时全部启用，`builtin = []` 时全部关闭。若要纯文本问答，还需关闭 Prometheus 和所有 MCP 服务。
-- 运行 `python -m microsre tools list`。按上面的配置且未启用 MCP 时，应先看到 `get_current_time`，再看到 `list_metrics`。只想用 Prometheus 时，设置 `builtin = []`。不要将 `list_metrics` 填入 `builtin`。
+- 运行 `python -m microsre tools list`。按上面的配置且未启用 MCP 时，应依次看到 `get_current_time`、`list_metrics`、`query_prometheus`。只想用 Prometheus 时，设置 `builtin = []`。不要将数据源工具名填入 `builtin`。
 - 旧配置若含失效工具名，命令会提示未知工具并返回退出码 `2`。从 `builtin` 移除相应名称后重试。
 
 ### 验证指标发现
@@ -80,6 +81,57 @@ with load_tool_registry() as registry:
 - `count=0` 且 `truncated=false` 表示查询成功但未找到匹配名称。检查前缀、实验端口和 [Prometheus 抓取状态](LAB.md#prometheus-监控)。
 - `truncated=true` 表示还有未返回的名称。可细化前缀，或在允许范围内增大 `limit`。若已达到工具结果的 16 KiB 上限，单纯增大 `limit` 无法显示更多名称。
 - `status="error"` 时查看 `error_code`。`unknown_tool` 表示未注册，`invalid_arguments` 表示参数不符合要求，`tool_timeout` 表示超时，`execution_error` 表示连接失败、HTTP 或 API 错误、响应过大或无效等。查询失败不能视为空结果。
+
+### 直接执行 PromQL
+
+以下 PowerShell 示例无需模型。第一条请求检查实验服务当前的抓取状态，第二条请求按接口查看最近 5 分钟的 QPS。先让[实验流量](LAB.md#本机流量工具)持续一段时间，以便计算速率。
+
+```powershell
+@'
+from microsre.agent.messages import ToolCall
+from microsre.tools.loader import load_tool_registry
+
+calls = [
+    ToolCall(
+        tool_call_id="targets",
+        name="query_prometheus",
+        arguments={"query": 'up{job="microsre"}'},
+    ),
+    ToolCall(
+        tool_call_id="qps",
+        name="query_prometheus",
+        arguments={
+            "query": "sum by (service, method, route) (rate(microsre_http_requests_total[30s]))",
+            "window_minutes": 5,
+            "step_seconds": 15,
+        },
+    ),
+]
+with load_tool_registry() as registry:
+    for result in registry.execute_batch(calls):
+        print(result.model_dump_json(indent=2, exclude_none=True))
+'@ | python -
+```
+
+`query` 必填，最多 4096 个字符，不能全为空白。`limit` 限制序列数，默认 10，取 1 到 50 的整数。选择下表中的一种时间方式，历史示例请换成实际有数据的时段。
+
+| 需求 | 除 `query` 外的时间参数 |
+| --- | --- |
+| 当前值 | 全部省略 |
+| 历史时刻 | `"time": "2026-01-15T10:00:00+08:00"` |
+| 最近几分钟 | `"window_minutes": 5`，可取 1 到 60 的整数 |
+| 指定区间 | `"start": "2026-01-15T01:55:00Z", "end": "2026-01-15T02:00:00Z"` |
+
+时间须为带时区的 RFC3339 字符串，结果按 UTC 返回。绝对区间须成对提供起止时间，起点早于终点，跨度最多 60 分钟。相对窗口以工具实际执行时刻为终点。若要逐点对比多条表达式，建议共用同一组 `start` 和 `end`。
+
+仅范围查询可用 `step_seconds`，默认 15 秒，至少 5 秒，须为整数。每条序列最多计算 300 点，包含起点。查询 60 分钟时，步长 5 秒会产生 721 点，改用 15 秒可降至 241 点。表达式中的 `[30s]` 是每次计算速率时回看的时长，独立于步长。
+
+先检查 `status`。成功时 `result` 包含 `source="prometheus"`、实际查询时间 `time` 或 `start`、`end`、`step_seconds`，以及 `result_type`、`data`、`count` 和 `truncated`。
+
+- `vector` 的每条序列有标签 `metric` 和单个样本 `value`，`matrix` 的每条序列有 `metric` 和样本数组 `values`。即时查询也可能返回 `matrix`，例如 `up[1m]`。`scalar` 和 `string` 直接返回一个样本。样本为 `[Unix 秒时间戳, 字符串]`，数值中的 `"NaN"`、`"+Inf"`、`"-Inf"` 保持字符串形式。
+- `count` 为返回的序列数，完整的单值结果计 1。空列表且未截断表示没有匹配样本，与样本值 `"0"` 不同。检查时间范围、标签选择和抓取状态，不能仅凭空结果判定服务正常。
+- `truncated=true` 表示序列或样本不完整。若连一个样本也放不下，`data` 为空且 `count=0`。检查实际返回的样本时间，必要时收紧标签筛选、缩短窗口或增大步长。增大 `limit` 仍受 16 KiB 结果上限约束。
+- 失败时查看 `error_code` 和 `error`。遇到 `invalid_arguments`，按提示调整时间参数或 PromQL。范围查询若误用了 `up[1m]` 这类区间向量，可将表达式改为 `up`，用 `window_minutes` 控制回看时长。`tool_timeout` 和 `execution_error` 表示查询未成功，工具不会自动重试。
 
 ### 设置同一轮的并发上限
 
@@ -160,16 +212,16 @@ python -m microsre ask "HTTP 502 和 503 有什么区别？分别应该先检查
 python -m microsre ask "请调用 get_current_time，告诉我系统时间和 Unix 时间戳。" -v
 ```
 
-### 查询指标名并限制轮数
+### 查询指标并限制轮数
 
-请先[启用 Prometheus](#启用-prometheus)，确认可以将指标名发送给配置的模型服务，再运行示例。
+请先[启用 Prometheus](#启用-prometheus)，确认可以将指标名、标签与样本发送给配置的模型服务，再运行示例。不要把密钥或凭据写入查询表达式。
 
 ```powershell
 python -m microsre ask "请用 list_metrics 查找 microsre_ 开头的指标名，最多返回 10 项。" -v
-python -m microsre ask "列出 microsre_http_ 开头的指标名，说明是否截断。不要推断当前错误率。" --verbose --max-steps 5
+python -m microsre ask "先发现可用的请求指标，再用 PromQL 查询近 5 分钟各接口的 5xx 错误率。注明窗口、单位和数据缺口。" --verbose --max-steps 5
 ```
 
-发现指标名后，可以参考[查询示例](LAB.md#近-30-秒的-promql)在 Prometheus 中构建 PromQL。`list_metrics` 不提供样本值、标签或指标元数据，也不执行 PromQL。仅凭名称无法确认当前错误率、延迟或故障原因。
+可参考[实验查询示例](LAB.md#近-30-秒的-promql)核对模型选择的口径。`list_metrics` 发现的名称可能来自历史序列，判断指定时段的变化需要结合 `query_prometheus` 返回的样本。
 
 `--max-steps` 统计模型轮数。一轮可以请求多个工具。如果只给 1 轮，模型在该轮请求工具后，程序仍会执行并回填结果，但没有下一轮让模型总结，命令会以退出码 `3` 结束。
 
@@ -177,7 +229,7 @@ python -m microsre ask "列出 microsre_http_ 开头的指标名，说明是否�
 
 `ask` 将最终回答写入标准输出（stdout），将详细记录和错误写入标准错误（stderr）。开启 `-v` 后，重点查看以下信息。
 
-- **工具记录**按模型请求顺序列出工具名、脱敏参数和状态。参数摘要仅展示请求中 1 到 100 的整数 `limit`，隐藏 `prefix` 等自由文本。工具请求次数包含无效参数和被拒绝的重复请求，实际执行次数只统计进入工具实现的调用。
+- **工具记录**按模型请求顺序列出工具名、脱敏参数和状态。参数摘要仅展示请求中 1 到 100 的整数 `limit`，隐藏 `prefix`、`query` 等自由文本。工具请求次数包含无效参数和被拒绝的重复请求，实际执行次数只统计进入工具实现的调用。
 - **模型统计**区分模型轮数、实际请求次数和重试次数。重试增加请求数，不占用新轮次。
 - **用量与耗时**分别显示输入、输出、总 Token 及调查总耗时。模型未完整报告用量时会标记未知或不完整。
 - **停止原因**为 `final_answer` 时已取得回答，为 `max_steps` 时调查未完成。调查记录在结束后统一显示。

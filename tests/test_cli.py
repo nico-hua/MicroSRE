@@ -125,7 +125,8 @@ def test_cli_package_exports_the_typer_application() -> None:
 
 def test_namespace_and_module_entrypoint() -> None:
     """根包无需初始化文件，模块入口复用控制台应用，导入时不启动命令。"""
-    assert import_module("microsre").__spec__.origin is None
+    spec = import_module("microsre").__spec__
+    assert spec is not None and spec.origin is None
     assert import_module("microsre.__main__").app is app
 
 
@@ -153,8 +154,8 @@ def test_help_and_version_never_create_client(
         (None, BUILTIN_NAMES),
         ("[tools]", BUILTIN_NAMES),
         ('[tools]\nbuiltin = ["get_current_time"]', ["get_current_time"]),
-        (PROMETHEUS, ["get_current_time", "list_metrics"]),
-        ("[tools]\nbuiltin=[]\n" + PROMETHEUS, ["list_metrics"]),
+        (PROMETHEUS, ["get_current_time", "list_metrics", "query_prometheus"]),
+        ("[tools]\nbuiltin=[]\n" + PROMETHEUS, ["list_metrics", "query_prometheus"]),
         ("[tools]\nbuiltin = []", []),
     ],
 )
@@ -179,9 +180,13 @@ def test_tools_list_respects_config_without_model(
     if not names:
         assert result.stdout.strip() == "未启用任何工具。"
         return
-    assert [line.split()[0] for line in result.stdout.splitlines()] == names
-    assert ("Prometheus" in result.stdout) == ("list_metrics" in names)
-    assert ("UTC" in result.stdout) == ("get_current_time" in names)
+    lines = result.stdout.splitlines()
+    assert [line.split()[0] for line in lines] == names
+    # PromQL 工具也可能说明 UTC 时间，按工具分别核对描述。
+    descriptions = dict(line.split(maxsplit=1) for line in lines)
+    assert ("UTC" in descriptions.get("get_current_time", "")) == ("get_current_time" in names)
+    assert ("Prometheus" in descriptions.get("list_metrics", "")) == ("list_metrics" in names)
+    assert ("PromQL" in descriptions.get("query_prometheus", "")) == ("query_prometheus" in names)
 
 
 @pytest.mark.parametrize("args", [["ask", "支付异常"], ["tools", "list"]])
@@ -288,7 +293,11 @@ def test_ask_uses_selected_tools_in_order(tmp_path: Path, monkeypatch: pytest.Mo
     result = CliRunner().invoke(app, ["ask", "现在几点？"])
     assert result.exit_code == 0
     assert result.stdout.strip() == "已获取当前时间。"
-    assert [tool["name"] for tool in model.tools[0]] == ["get_current_time", "list_metrics"]
+    assert [tool["name"] for tool in model.tools[0]] == [
+        "get_current_time",
+        "list_metrics",
+        "query_prometheus",
+    ]
     feedback = model.histories[1][-1].tool_result
     assert feedback and feedback.status == "success" and feedback.tool_call_id == "now"
     assert isinstance(feedback.result, dict) and feedback.result["source"] == "system_clock"

@@ -1,6 +1,6 @@
 # 微服务实验环境设计
 
-结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。用[本机流量工具](#本机流量工具)产生请求，在 [Grafana](#grafana-关联查询) 中从 Prometheus 的错误率和延迟找到异常时段，再从 Loki 的错误日志进入 Tempo，定位单笔结账失败的环节。Payment 不扣款，实验无需模型。实验服务与 Agent 互不导入，Agent 可通过 [Prometheus](#prometheus-监控) 发现指标名。
+结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。用[本机流量工具](#本机流量工具)产生请求，在 [Grafana](#grafana-关联查询) 中从 Prometheus 的错误率和延迟找到异常时段，再从 Loki 的错误日志进入 Tempo，定位单笔结账失败的环节。Payment 不扣款，实验无需模型。实验服务与 Agent 互不导入，Agent 可通过 [Prometheus](#prometheus-监控) 发现指标名并查询样本。
 
 ## 启动与数据保留
 
@@ -362,7 +362,11 @@ up{job="microsre"}
 
 先确认三个 `instance` 的 `up` 值均为 1。`up` 由 Prometheus 生成，只表示上次抓取成功与否。即使 Redis 停机，只要三个应用的 `/metrics` 仍能正常响应，三条序列就应保持为 1。若某个目标为 0 或缺失，先排查抓取，避免把缺少错误样本解读为业务正常。
 
-也可在宿主机[直接调用 `list_metrics`](CLI.md#验证指标发现) 发现 `microsre_` 开头的指标名，无需模型。在 Agent 当前工作目录的 `tools.toml` 中，将 `[prometheus]` 下的 `enabled` 设为 `true`，`url` 填写 `http://127.0.0.1:9090` 或[独立演练示例](#启动独立演练项目)的 `http://127.0.0.1:19090`。`LAB_PROMETHEUS_PORT` 只控制 Compose 端口映射。名称可能来自历史序列，实际数值和当前抓取状态仍需在 Prometheus 或 Grafana 核对。
+也可在宿主机通过 `ToolRegistry` 查询，无需模型。在 Agent 当前工作目录的 `tools.toml` 中，将 `[prometheus]` 下的 `enabled` 设为 `true`，`url` 填写 `http://127.0.0.1:9090` 或[独立演练示例](#启动独立演练项目)的 `http://127.0.0.1:19090`。`LAB_PROMETHEUS_PORT` 只控制 Compose 端口映射。
+
+1. 用 [`list_metrics`](CLI.md#验证指标发现) 发现 `microsre_` 开头的指标。用 [`query_prometheus`](CLI.md#直接执行-promql) 查询上面的 `up`，再将下文的任一表达式填入 `query`。
+2. 有持续流量时，设置 `window_minutes=5`、`step_seconds=15`，对照各接口 QPS、5xx 错误率、P95 延迟与依赖错误频率。每隔 15 秒计算一次，`rate(...[30s])` 在每个计算点独立回看 30 秒。
+3. 复查历史事件时，在 Grafana 选定包含异常前后的时段，用带时区的 `start`、`end` 替代 `window_minutes`。对照相同时段、步长和标签，检查 `truncated` 及样本缺口。只向工具传入时间和表达式，不提供故障目标或演练报告。
 
 ### 指标定义
 
@@ -427,7 +431,7 @@ and (sum by (service, method, route) (rate(microsre_http_request_duration_second
 microsre_http_requests_in_progress{job="microsre"}
 ```
 
-**Payment 访问 Redis 的错误频率（次/秒）**。合计 `dependency_timeout` 和 `dependency_unavailable`。只在 Payment 有请求时展示，没有错误序列时补 0。要检查 PostgreSQL，把两处 `payment` 改为 `order`，`redis` 改为 `postgresql`。
+**Payment 访问 Redis 的错误频率（次/秒）**。合计 `dependency_timeout` 和 `dependency_unavailable`。只在 Payment 有请求时展示，没有错误序列时补 0。
 
 ```promql
 (
@@ -435,6 +439,16 @@ microsre_http_requests_in_progress{job="microsre"}
   or vector(0)
 )
 and (sum(rate(microsre_http_requests_total{service="payment"}[30s])) > 0)
+```
+
+**Order 访问 PostgreSQL 的错误频率（次/秒）**。同样只在 Order 有请求时展示。结账和查单都要访问订单库，判断影响范围时请分别核对两个接口的错误率。
+
+```promql
+(
+  sum(rate(microsre_dependency_errors_total{service="order", dependency="postgresql"}[30s]))
+  or vector(0)
+)
+and (sum(rate(microsre_http_requests_total{service="order"}[30s])) > 0)
 ```
 
 ### 对照客户端与服务端

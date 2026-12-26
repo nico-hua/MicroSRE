@@ -10,7 +10,7 @@ from microsre.tools.builtin import builtin_factories
 from microsre.tools.mcp.adapter import MCPTool
 from microsre.tools.mcp.client import MCPClient, mcp_connections
 from microsre.tools.prometheus.client import PrometheusClient
-from microsre.tools.prometheus.tools import ListMetrics
+from microsre.tools.prometheus.tools import ListMetrics, QueryPrometheus
 from microsre.tools.registry import ToolRegistry
 
 
@@ -84,6 +84,7 @@ def load_tool_registry() -> Iterator[ToolRegistry]:
             try:
                 client = stack.enter_context(PrometheusClient(settings.prometheus.url))
                 registry.register(ListMetrics(client))
+                registry.register(QueryPrometheus(client))
             except Exception:
                 raise ToolLoadError("Prometheus 客户端或指标工具初始化失败。") from None
 

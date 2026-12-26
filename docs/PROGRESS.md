@@ -2,6 +2,9 @@
 
 ## 2026-12-27
 
+- 补充 [Agent 工具设计](TOOLS.md)，逐项说明系统时间、指标发现、PromQL 查询的用途和实现，以及 MCP 外部工具的接入方式。
+- Phase 4.2 新增 [PromQL 即时与范围查询](CLI.md#直接执行-promql)。通过 `ToolRegistry` 回查历史指标副本，核对 Redis、PostgreSQL 和 Payment 停机及恢复窗口。
+- 实测 16 KiB 截断保留完整样本。606 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
 - Phase 4.1 移除内置模拟查询，默认只启用系统时间。通过 `tools.toml` 独立启用 [Prometheus 指标发现](CLI.md#验证指标发现)，保留 MCP 和原有执行规则。
 - 在独立实验项目的 `19090` 端口发现 7 个 `microsre_` 指标名，验证了前缀转义、空结果和截断。508 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
 - Phase 3.1 用 Compose 搭建[微服务实验环境](LAB.md)，按 `X-Request-ID` 关联 Gateway、Order 和 Payment 日志。
