@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import AnyHttpUrl, ValidationError
 from starlette.middleware.base import RequestResponseEndpoint
 
+from lab.services.metrics import ServiceMetrics
 from lab.services.models import (
     CheckoutRequest,
     DependencyError,
@@ -55,7 +56,7 @@ def create_service(
     storage_factory: Callable[[], AbstractAsyncContextManager[OrderStore | ReceiptStore]]
     | None = None,
 ) -> FastAPI:
-    """为每个服务安装相同的请求标识、访问日志和本地健康检查。"""
+    """为每个服务安装请求标识、访问日志、业务指标和本地健康检查。"""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -75,11 +76,14 @@ def create_service(
 
     app = FastAPI(title=name, lifespan=lifespan)
     app.state.downstream = downstream
+    metrics = ServiceMetrics(name)
+    app.add_api_route("/metrics", metrics.scrape, methods=["GET"], include_in_schema=False)
 
     @app.exception_handler(DependencyError)
     async def dependency_error(request: Request, exc: DependencyError) -> JSONResponse:
         """仅暴露失效的依赖与错误类别，驱动异常正文不进入响应或日志。"""
         code = "dependency_timeout" if exc.timeout else "dependency_unavailable"
+        metrics.dependency_error(exc.dependency, code)
         request.state.diagnostics.update(dependency=exc.dependency, error_code=code)
         return JSONResponse(
             status_code=504 if exc.timeout else 503,
@@ -96,6 +100,7 @@ def create_service(
         request.state.request_id = request_id
         request.state.diagnostics = {}
         status = 500
+        route = metrics.begin_request(request)
         try:
             response = await call_next(request)
             status = response.status_code
@@ -105,6 +110,9 @@ def create_service(
                 response.headers["X-Order-ID"] = request.state.diagnostics["order_id"]
             return response
         finally:
+            elapsed = perf_counter() - started
+            if route is not None:
+                metrics.finish_request(request.method, route, status, elapsed)
             record = {
                 "timestamp": datetime.now(UTC).isoformat(),
                 "service": name,
@@ -112,7 +120,7 @@ def create_service(
                 "method": request.method,
                 "path": request.url.path,
                 "status_code": status,
-                "duration_ms": round((perf_counter() - started) * 1000, 3),
+                "duration_ms": round(elapsed * 1000, 3),
                 **request.state.diagnostics,
             }
             logger.info(json.dumps(record, ensure_ascii=False))

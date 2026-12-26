@@ -80,7 +80,7 @@ class Lab:
         self.orders = MemoryOrders()
         self.receipts = MemoryReceipts()
         self.apps = {
-            "gateway": gateway.app,
+            "gateway": gateway.create_app(),
             "order": order.create_app(lambda: nullcontext(self.orders)),
             "payment": payment.create_app(lambda: nullcontext(self.receipts)),
         }

@@ -174,9 +174,9 @@ python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_las
 
 ## 微服务实验环境
 
-[lab/](lab/) 独立运行 Gateway、Order、Payment、PostgreSQL 和 Redis。可以结账、查单、重放请求并观察依赖故障。Payment 只模拟支付，不扣款。**Agent 尚未接入实验环境**，启停容器不会改变内置样本。
+[lab/](lab/) 用 Docker Compose 启动 Gateway、Order、Payment、PostgreSQL、Redis 和 Prometheus。可以结账、查单、重放请求，观察依赖故障如何影响各跳的错误率与延迟。Payment 只模拟支付，不扣款。**Agent 尚未接入实验环境**，启停容器不会改变内置样本。
 
-在仓库根目录打开 PowerShell，启动 Docker，使用支持 `--wait` 的 Docker Compose。第一次运行时用 Python 在已忽略的 `lab/.env` 中生成随机数据库密码。后续沿用该文件，不要提交、展示或覆盖它。若默认端口被占用，启动前设置 `$env:LAB_GATEWAY_PORT = '18081'`。
+在仓库根目录打开 PowerShell，启动 Docker，使用支持 `--wait` 的 Docker Compose。第一次运行时用 Python 在已忽略的 `lab/.env` 中生成随机数据库密码。后续沿用该文件，不要提交、展示或覆盖它。Gateway 和 Prometheus 仅绑定 `127.0.0.1`，默认端口分别为 18080 和 9090。如有冲突，启动前可设置 `$env:LAB_GATEWAY_PORT = '18081'` 和 `$env:LAB_PROMETHEUS_PORT = '19090'`。
 
 ```powershell
 if (-not (Test-Path -LiteralPath lab/.env)) {
@@ -201,13 +201,15 @@ Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
 
 结账和查单都应返回 `paid`。保持 `$checkout` 不变，再执行 `Invoke-RestMethod @checkout` 应得到相同的订单号和支付号。继续在同一窗口[验证重复支付与冲突](docs/LAB.md#验证重复支付与冲突)或[复现依赖故障](docs/LAB.md#按请求标识定位故障)。
 
-本机 Python 环境有 HTTPX 时，可用[流量工具](docs/LAB.md#本机流量工具)连续观察结账和查单。下例向当前 Gateway 发送 30 秒混合流量，**会写入实验订单**。要在持续流量下停启 Redis，请按[独立项目演练步骤](docs/LAB.md#持续流量下停止和恢复-redis)操作。
+Prometheus 每 5 秒抓取三个应用的 `/metrics`。在[目标页](http://127.0.0.1:9090/targets)确认三个目标均为 `UP`，再到[查询页](http://127.0.0.1:9090/query)执行[监控示例](docs/LAB.md#prometheus-监控)。若已改端口，请替换链接中的 9090。`UP` 只说明能抓取指标，依赖故障时仍要查看业务错误率。
+
+本机 Python 环境有 HTTPX 时，可用[流量工具](docs/LAB.md#本机流量工具)生成一分钟混合流量，**会写入实验订单**。要对比 Redis 停机前后的结账与查单结果，请按[独立项目演练步骤](docs/LAB.md#持续流量下停止和恢复-redis)操作。
 
 ```powershell
-python -m lab.traffic --port $port --rps 2 --duration 30
+python -m lab.traffic --port $port --rps 5 --duration 60
 ```
 
-实验结束后执行以下命令。PostgreSQL 的订单仍在，Redis 的临时回执会丢失。
+实验结束后执行以下命令。PostgreSQL 订单和 Prometheus 监控历史分别保留在独立命名卷中，Redis 的临时回执会丢失。
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml down

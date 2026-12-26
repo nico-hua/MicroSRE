@@ -245,7 +245,9 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 
 ## 实验服务调用链
 
-[微服务实验环境](LAB.md)位于独立的 [lab/](../lab/) 目录。只有 Gateway 发布本机端口。它把结账和查单请求转给 Order。结账时 Order 先将订单写入 PostgreSQL，再通过 HTTP 请求 Payment 模拟支付。查单只读 PostgreSQL。三个 FastAPI 服务使用 `X-Request-ID` 关联每一跳的 JSON 日志。
+[微服务实验环境](LAB.md)位于独立的 [lab/](../lab/) 目录。Gateway 把结账和查单请求转给 Order。结账时 Order 先将订单写入 PostgreSQL，再通过 HTTP 请求 Payment 模拟支付。查单只读 PostgreSQL。三个 FastAPI 服务使用 `X-Request-ID` 关联每一跳的 JSON 日志。
+
+Gateway 与 [Prometheus](LAB.md#prometheus-监控) 仅在宿主机回环地址发布端口。Prometheus 通过 Compose 默认网络每 5 秒抓取三个应用的 `/metrics`，不加入 PostgreSQL 或 Redis 的内部网络。应用中间件按路由模板统计业务请求，存储异常只在直接访问依赖的服务计数。
 
 Order 按可选的 `Idempotency-Key` 复用订单，Payment 用 Redis 按订单号临时去重。两者之间没有分布式事务。支付结果未知时订单保留 `pending`，允许同键手动重试。Redis 记录过期或丢失后，无法保证重试得到原支付号。详见[结账与重试](LAB.md#一次结账如何完成)。
 

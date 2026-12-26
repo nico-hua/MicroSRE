@@ -1,6 +1,6 @@
 # 微服务实验环境设计
 
-结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。可单笔操作，也可用[本机流量工具](#本机流量工具)观察一段时间内的变化。Payment 不扣款，实验无需模型或监控平台。实验服务与 Agent 互不导入，容器故障不会改变 Agent 的[内置样本](../microsre/tools/builtin/data.py)。
+结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。可单笔操作，也可用[本机流量工具](#本机流量工具)和 [Prometheus 监控](#prometheus-监控)观察故障对结账和查单的不同影响。Payment 不扣款，实验无需模型。实验服务与 Agent 互不导入，容器故障不会改变 Agent 的[内置样本](../microsre/tools/builtin/data.py)。
 
 ## 启动与数据保留
 
@@ -8,11 +8,12 @@
 
 - 首次创建的 `lab/.env` 只保存实验用 `LAB_POSTGRES_PASSWORD`。保留原文件，避免同名环境变量覆盖它。不要打印该文件或包含密码的完整 Compose 配置。
 - [Compose](../lab/compose.yaml) 在空的 `pgdata` 命名卷上初始化 PostgreSQL，并执行 [orders.sql](../lab/sql/orders.sql)。重启或重建容器会复用已有数据，修改 SQL 或密码文件不会自动修改现有数据库。
+- Prometheus 在独立的 `promdata` 命名卷中保存抓取历史。应用进程重启会重置自身计数器，Prometheus 中的历史样本仍在。
 - Redis 关闭快照和追加日志，数据只驻留内存。停止 Redis 会丢失所有临时回执，以下故障实验只应在本地实验环境执行。
 
 ## 服务拓扑与部署
 
-三个应用共用 [Dockerfile](../lab/Dockerfile) 和[实验依赖](../lab/requirements.txt)，由 Uvicorn 加载各模块的 `app`，在容器内监听 8000。只有 Gateway 映射到本机，默认地址为 `127.0.0.1:18080`，可用 `LAB_GATEWAY_PORT` 调整端口。
+三个应用共用 [Dockerfile](../lab/Dockerfile) 和[实验依赖](../lab/requirements.txt)，由 Uvicorn 加载各模块的 `app`，在容器内监听 8000。宿主机仅通过回环地址访问 Gateway（默认 `127.0.0.1:18080`）和 Prometheus（默认 `127.0.0.1:9090`）。启动前可分别设置 `LAB_GATEWAY_PORT` 和 `LAB_PROMETHEUS_PORT`。
 
 | 服务 | 接口或地址 | 职责 |
 | --- | --- | --- |
@@ -21,6 +22,7 @@
 | [Payment](../lab/services/payment.py) | `POST /payments` | 生成或复用模拟支付回执 |
 | PostgreSQL | `postgres:5432`，镜像 `postgres:17.12-bookworm` | 在内部网络 `orders` 为 Order 保存订单 |
 | Redis | `redis:6379`，镜像 `redis:7.4-alpine` | 在内部网络 `payments` 为 Payment 缓存回执 |
+| Prometheus | `prometheus:9090`，镜像 `prom/prometheus:v3.5.1` | 在默认网络抓取三个应用的 `/metrics`，不接入 `orders` 或 `payments` 网络 |
 
 Compose 启动时等待各自的直接依赖健康。运行中，应用的 `GET /health` 只检查本进程能否响应。即使支付或查单失败，Gateway 仍可返回 `{"service":"gateway","status":"ok"}`。
 
@@ -188,13 +190,109 @@ Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
 docker compose --env-file lab/.env -f lab/compose.yaml down
 ```
 
-上述命令移除容器和网络，保留 `pgdata`。不要加 `-v`，它会删除数据卷和实验订单。要验证持久化，在同一窗口重新启动并查原订单。
+上述命令移除容器和网络，保留 `pgdata` 和 `promdata`。不要加 `-v`，它会删除实验订单和监控历史。要验证持久化，在同一窗口重新启动并查原订单。
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml up -d --wait
 Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
 docker compose --env-file lab/.env -f lab/compose.yaml down
 ```
+
+## Prometheus 监控
+
+准备好 [README](../README.md#微服务实验环境) 中的 `lab/.env` 后，从仓库根目录启动整个实验环境并检查配置。若已启动，直接执行第二行。
+
+```powershell
+docker compose --env-file lab/.env -f lab/compose.yaml up --build -d --wait
+docker compose --env-file lab/.env -f lab/compose.yaml exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
+```
+
+[抓取配置](../lab/observability/prometheus/prometheus.yml)每 5 秒通过 Compose 服务名访问 `gateway:8000/metrics`、`order:8000/metrics` 和 `payment:8000/metrics`。打开[抓取目标](http://127.0.0.1:9090/targets)查看最近一次抓取和错误，在[查询页](http://127.0.0.1:9090/query)逐条运行下文的 PromQL。自定义宿主机端口后，相应替换两个链接的端口。
+
+```promql
+up{job="microsre"}
+```
+
+先确认三个 `instance` 的 `up` 值均为 1。`up` 由 Prometheus 生成，只表示上次抓取成功与否。即使 Redis 停机，只要三个应用的 `/metrics` 仍能正常响应，三条序列就应保持为 1。若某个目标为 0 或缺失，先排查抓取，避免把缺少错误样本解读为业务正常。
+
+### 指标定义
+
+[公共中间件](../lab/services/common.py)复用请求日志的计时，每个应用用独立的 [CollectorRegistry](../lab/services/metrics.py) 通过 `GET /metrics` 导出以下指标。
+
+| 指标 | 类型 | 应用标签 | 含义 |
+| --- | --- | --- | --- |
+| `microsre_http_requests_total` | Counter | `service`、`method`、`route`、`status_code` | 每跳按状态码累计完成的业务请求，含校验失败、业务错误与未处理异常 |
+| `microsre_http_request_duration_seconds` | Histogram | `service`、`method`、`route` | 从进入中间件到获得响应或抛出异常的秒数，包含本跳等待下游的时间 |
+| `microsre_http_requests_in_progress` | Gauge | `service` | 抓取瞬间正在处理的业务请求数，短请求可能落在两次抓取之间 |
+| `microsre_dependency_errors_total` | Counter | `service`、`dependency`、`error_code` | Order 直接捕获的 PostgreSQL 异常，或 Payment 直接捕获的 Redis 异常，按超时和不可用区分 |
+
+`route` 使用 `/orders/{order_id}` 等模板。请求标识、订单号、幂等键、原始 URL 和异常文本均不进入标签。健康检查、抓取、接口文档和未匹配路径不计入业务流量。依赖错误只在捕获 `DependencyError` 时计数。例如，Order 成功落库后收到 Payment 的 504，尽管 Order 日志有 `dependency="postgresql"`，此时也不会增加 PostgreSQL 错误数。
+
+### 近 30 秒的 PromQL
+
+用[持续流量演练](#持续流量下停止和恢复-redis)产生请求。每次切换状态后至少等 45 秒，让在途请求完成并覆盖一个稳定的 30 秒窗口。`rate` 至少需要同一序列的两次采样，会处理计数器重置并向窗口边界外推。新状态码或错误类别的首次计数可能发生在首次采样之前，错误率补零时仍需结合原始计数和日志核对。
+
+**每个接口的 QPS** 为每秒完成的请求数。对照客户端时只看 `service="gateway"`，跨服务求和会把同一笔结账重复计入。已采集的接口停止接收请求后速率降为 0，未出现过的接口可能没有序列。
+
+```promql
+sum by (service, method, route) (rate(microsre_http_requests_total[30s]))
+```
+
+**各接口 5xx 错误率（%）**。有请求但从未产生 5xx 时，用同组请求速率乘 0 补齐分子。分母的 `> 0` 保留正值、过滤零值，无流量时不显示百分比。查单还要对照客户端成功数或 200 状态码，避免漏掉 4xx。
+
+```promql
+100 * (
+  sum by (service, method, route) (rate(microsre_http_requests_total{status_code=~"5.."}[30s]))
+  or
+  0 * sum by (service, method, route) (rate(microsre_http_requests_total[30s]))
+) / (sum by (service, method, route) (rate(microsre_http_requests_total[30s])) > 0)
+```
+
+**平均延迟（秒）**。用直方图总耗时的增速除以请求数增速，包含失败请求。平均值和下方分位数都只显示有流量的接口。
+
+```promql
+sum by (service, method, route) (rate(microsre_http_request_duration_seconds_sum[30s]))
+/
+(sum by (service, method, route) (rate(microsre_http_request_duration_seconds_count[30s])) > 0)
+```
+
+**P95 与 P99 延迟（秒）**。`le` 表示累计桶的上界，聚合时要保留。有限桶覆盖 1 毫秒至 10 秒，含依赖和 HTTP 超时附近的 1、2、3、5 秒，另有 `+Inf` 桶。`histogram_quantile` 在桶内插值，分位数落在 `+Inf` 桶时只会返回最大有限上界 10 秒。
+
+```promql
+histogram_quantile(0.95,
+  sum by (service, method, route, le) (rate(microsre_http_request_duration_seconds_bucket[30s]))
+)
+and (sum by (service, method, route) (rate(microsre_http_request_duration_seconds_count[30s])) > 0)
+```
+
+```promql
+histogram_quantile(0.99,
+  sum by (service, method, route, le) (rate(microsre_http_request_duration_seconds_bucket[30s]))
+)
+and (sum by (service, method, route) (rate(microsre_http_request_duration_seconds_count[30s])) > 0)
+```
+
+**在途请求数**。Gauge 直接读取最近一次抓取值。
+
+```promql
+microsre_http_requests_in_progress{job="microsre"}
+```
+
+**Payment 访问 Redis 的错误频率（次/秒）**。合计 `dependency_timeout` 和 `dependency_unavailable`。只在 Payment 有请求时展示，没有错误序列时补 0。要检查 PostgreSQL，把两处 `payment` 改为 `order`，`redis` 改为 `postgresql`。
+
+```promql
+(
+  sum(rate(microsre_dependency_errors_total{service="payment", dependency="redis"}[30s]))
+  or vector(0)
+)
+and (sum(rate(microsre_http_requests_total{service="payment"}[30s])) > 0)
+```
+
+### 对照客户端与服务端
+
+流量工具按 10 秒窗口统计本次运行实际完结的请求，耗时包含网络往返和回执校验，连接失败、客户端超时、取消和无效回执也算失败。服务端按每一跳实际处理的请求统计所有客户端的流量，HTTP 200 即使未通过客户端校验也仍计为 200。客户端可能在服务返回前超时，连接失败的请求也可能根本没到 Gateway。
+
+比较时注意窗口、单位和算法。客户端按毫秒计算样本的最近秩，Prometheus 根据周期抓取的累计桶估算近 30 秒的分位数，单位为秒。两者适合对照趋势，无法逐条对应。排查单笔请求时用 `X-Request-ID` [关联日志](#按请求标识定位故障)。
 
 ## 本机流量工具
 
@@ -234,25 +332,27 @@ python -m lab.traffic --port 18080 --rps 5 --duration 60 --concurrency 16 --time
 
 ### 持续流量下停止和恢复 Redis
 
-在仓库根目录打开两个新的 PowerShell 窗口。沿用 [README](../README.md#微服务实验环境) 创建的 `lab/.env`。窗口 A 使用独立的 Compose 项目、数据卷和端口，避免停止原环境的 Redis。若 18082 已被占用，请在两个窗口换成同一个空闲端口。
+在仓库根目录打开两个新的 PowerShell 窗口。沿用 [README](../README.md#微服务实验环境) 创建的 `lab/.env`。窗口 A 使用独立的 Compose 项目、数据卷和端口，避免停止原环境的 Redis。若端口已被占用，选择空闲端口，同步修改窗口 B 的网关端口或浏览器中的监控地址。
 
 ```powershell
 $project = 'microsre-traffic-' + [guid]::NewGuid().ToString('N')
 $env:LAB_GATEWAY_PORT = '18082'
+$env:LAB_PROMETHEUS_PORT = '19090'
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project up --build -d --wait
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
 ```
 
-启动成功后，在窗口 B 发出持续流量。等到结账和查单都有成功记录，记下正常窗口的两组延迟和成功率。
+在[本次实验的抓取目标页](http://127.0.0.1:19090/targets)确认三个目标都已成功抓取。在窗口 B 发出持续流量，全程保持运行。
 
 ```powershell
-python -m lab.traffic --port 18082 --duration 0 --rps 5 --query-ratio 0.3
+python -m lab.traffic --port 18082 --duration 0 --rps 5 --query-ratio 0.2
 ```
 
-回到窗口 A 停止 Redis，等待 22 秒让窗口 B 覆盖至少一个完整的故障窗口，再查看最近的 Gateway 请求。
+正常运行至少 45 秒，确认结账和查单都有成功记录。在[本次实验的查询页](http://127.0.0.1:19090/query)执行[上述 PromQL](#近-30-秒的-promql)，记录基线。回到窗口 A 停止 Redis，等待 45 秒后重复查询，再查看 Gateway 日志。
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project stop redis
-Start-Sleep -Seconds 22
+Start-Sleep -Seconds 45
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project logs --no-log-prefix --tail 100 gateway |
     Select-String -SimpleMatch 'traffic-'
 ```
@@ -264,11 +364,21 @@ $requestId = Read-Host '输入失败结账的完整 request_id'
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project logs --no-log-prefix gateway order payment |
     Select-String -SimpleMatch ('"' + $requestId + '"')
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project up -d --wait redis
+Start-Sleep -Seconds 45
 ```
 
-查单只读 PostgreSQL，通常仍能成功。对照 Payment 的 `dependency`、`error_code` 和 Gateway 的 502 或 504，按[错误映射](#连接超时与错误映射)判断结账失败的来源。观察恢复后的完整窗口，确认新结账恢复。停机期间留下的 `pending` 订单不会自动重试。
+恢复后再次查询。以下是三个稳定窗口的预期变化，先确认两个接口的 QPS 都大于 0，再比较错误率。
 
-在窗口 B 按 `Ctrl+C` 查看汇总。最后在窗口 A 关闭本次独立项目，以下命令保留其订单数据卷。
+| 观察项 | 正常运行 | Redis 停机 | Redis 恢复 |
+| --- | --- | --- | --- |
+| Gateway `POST /checkout` 的 5xx 错误率 | 0% | 上升，持续故障时可达 100% | 回落至 0% |
+| Payment 的 Redis 依赖错误频率 | 0 | 上升 | 回落至 0 |
+| Gateway `GET /orders/{order_id}` | 查单成功 | 已有订单仍可查 | 查单成功 |
+| 三个应用的 `up` | 均为 1 | 均为 1 | 均为 1 |
+
+查单只读 PostgreSQL。对照 Payment 的 `dependency`、`error_code` 和 Gateway 的 502 或 504，按[错误映射](#连接超时与错误映射)判断结账失败的来源。停机期间留下的 `pending` 订单不会自动重试。
+
+在窗口 B 按 `Ctrl+C` 查看汇总。最后在窗口 A 关闭本次独立项目，以下命令保留其订单和监控数据卷。
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project down
@@ -279,6 +389,7 @@ docker compose --env-file lab/.env -f lab/compose.yaml -p $project down
 按[本地测试说明](../README.md#单独验证实验服务)准备依赖，在仓库根目录运行 `python -m pytest -v lab/tests` 和 `python -m mypy lab`。无需 Docker 或真实凭据。
 
 - [服务链路](../lab/tests/test_services.py)和[日志测试](../lab/tests/test_request_logs.py)在进程内调用 FastAPI 应用。
+- [指标测试](../lab/tests/test_metrics.py)直接读取各应用的 `/metrics`，验证计数、耗时、在途请求、标签和独立注册表，无需启动 Prometheus。
 - [幂等测试](../lab/tests/test_idempotency.py)覆盖并发请求、明确失败和支付成功但订单回写失败后的手动重试。
 - [PostgreSQL](../lab/tests/test_postgres.py) 和 [Redis](../lab/tests/test_receipts.py) 测试替换驱动调用。容器网络、SQL 初始化和实际数据保留行为仍需用 Compose 验证。
 - 只检查流量工具时，运行 `python -m pytest -v lab/tests -k traffic`。测试用虚拟时钟和模拟 HTTP 响应验证调度、故障恢复、统计和取消，避免写入实验订单。
