@@ -4,7 +4,8 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from functools import partial
-from importlib.metadata import version
+from importlib import import_module
+from importlib.metadata import distribution, version
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -12,18 +13,31 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
-from microsre import cli
 from microsre.agent.messages import Message, ToolCall
 from microsre.agent.stats import TokenUsage
 from microsre.cli import app
 from microsre.llm.exceptions import LLMAuthenticationError, LLMError, LLMTimeoutError
 from tests.fakes import FakeClock, FakeLLM
 
+# 包级 app 是 Typer 应用，替换依赖时必须定位到定义命令的模块。
+cli = import_module("microsre.cli.app")
+
+
+def write_model_config(tmp_path: Path, extra: str = "") -> None:
+    """仅在当前测试的临时目录放置离线模型配置。"""
+    (tmp_path / ".env").write_text(
+        "LLM_API_KEY=offline-only-marker\n"
+        "LLM_BASE_URL=https://example.invalid/v1\n"
+        "LLM_MODEL=test-model\n" + extra,
+        encoding="utf-8",
+    )
+
 
 @pytest.fixture(autouse=True)
 def isolate_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """所有命令使用临时工作目录，意外发起 HTTP 请求时立即失败。"""
     monkeypatch.chdir(tmp_path)
+    write_model_config(tmp_path)
 
     def block_network(*args: object) -> None:
         """防止测试因注入失效而访问真实模型。"""
@@ -32,11 +46,19 @@ def isolate_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", block_network)
 
 
+@pytest.fixture(autouse=True)
+def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    """所有 CLI 用例都用可控时钟，防止错误路径意外进入真实等待。"""
+    timer = FakeClock()
+    monkeypatch.setattr(cli, "AgentLoop", partial(cli.AgentLoop, clock=timer, sleep=timer.sleep))
+    return timer
+
+
 def use_model(monkeypatch: pytest.MonkeyPatch, model: FakeLLM) -> MagicMock:
     """注入离线模型并记录上下文管理器是否释放连接。"""
     client = MagicMock()
     client.__enter__.return_value = model
-    monkeypatch.setattr(cli, "OpenAICompatibleClient", lambda: client)
+    monkeypatch.setattr(cli, "OpenAICompatibleClient", lambda *, settings: client)
     return client
 
 
@@ -88,9 +110,24 @@ def test_module_entrypoint_reports_installed_version() -> None:
     assert result.stdout.strip() == f"MicroSRE {version('microsre')}"
 
 
+def test_cli_package_exports_the_typer_application() -> None:
+    """控制台入口通过包级 app 访问定义在子模块中的同一个 Typer 应用。"""
+    scripts = distribution("microsre").entry_points.select(group="console_scripts", name="microsre")
+    (entrypoint,) = scripts
+    assert entrypoint.load() is app is cli.app
+
+
+def test_namespace_and_module_entrypoint() -> None:
+    """根包无需初始化文件，模块入口复用控制台应用，导入时不启动命令。"""
+    assert import_module("microsre").__spec__.origin is None
+    assert import_module("microsre.__main__").app is app
+
+
 def test_help_and_version_never_create_client(monkeypatch: pytest.MonkeyPatch) -> None:
     """帮助和版本不加载模型配置，子命令帮助说明演示仍会调用真实模型。"""
     factory = MagicMock(side_effect=AssertionError("不应初始化客户端"))
+    loader = MagicMock(side_effect=AssertionError("不应加载模型配置"))
+    monkeypatch.setattr(cli, "load_llm_settings", loader)
     monkeypatch.setattr(cli, "OpenAICompatibleClient", factory)
     for args in ([], ["--version"], ["--help"], ["ask", "--help"]):
         result = CliRunner().invoke(app, args)
@@ -98,6 +135,7 @@ def test_help_and_version_never_create_client(monkeypatch: pytest.MonkeyPatch) -
     for option in ("--demo", "--verbose", "-v", "--max-steps", "真实模型"):
         assert option in result.output
     factory.assert_not_called()
+    loader.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -249,7 +287,7 @@ def test_max_steps_stops_without_exposing_partial_answer(
     """CLI 优先于文件和默认值，达到上限只输出未完成提示。"""
     monkeypatch.setenv("AGENT_MAX_STEPS", "99")
     if file_value is not None:
-        (tmp_path / ".env").write_text(f"AGENT_MAX_STEPS={file_value}\n", encoding="utf-8")
+        write_model_config(tmp_path, f"AGENT_MAX_STEPS={file_value}\n")
     call = ToolCall(tool_call_id="r", name="get_service_status", arguments={"service": "redis"})
     request = Message(role="assistant", content="中间回答", tool_calls=[call])
     model = FakeLLM(*([request] * expected))
@@ -263,33 +301,27 @@ def test_max_steps_stops_without_exposing_partial_answer(
     client.__exit__.assert_called_once()
 
 
-def test_configuration_errors_are_safe(tmp_path: Path) -> None:
+def test_configuration_errors_are_safe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """缺少模型配置和非法文件轮数都应提供中文配置提示，不回显原值。"""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.chdir(empty)
     runner = CliRunner()
     missing = runner.invoke(app, ["ask", "问题"])
     assert missing.exit_code == 2 and not missing.stdout
     assert ".env" in missing.stderr and "LLM_API_KEY" in missing.stderr
-    (tmp_path / ".env").write_text("AGENT_MAX_STEPS=secret-marker\n", encoding="utf-8")
+    (empty / ".env").write_text("AGENT_MAX_STEPS=secret-marker\n", encoding="utf-8")
     invalid = runner.invoke(app, ["ask", "问题"])
     assert invalid.exit_code == 2 and not invalid.stdout
     assert "AGENT_MAX_STEPS" in invalid.stderr and "secret-marker" not in invalid.output
 
 
-@pytest.mark.parametrize(
-    "key",
-    [
-        "AGENT_MAX_TOOL_CALLS",
-        "AGENT_MAX_TOTAL_TOKENS",
-        "AGENT_TIMEOUT_SECONDS",
-        "TOOL_TIMEOUT_SECONDS",
-        "LLM_MAX_RETRIES",
-    ],
-)
-def test_invalid_limits_report_only_safe_setting_names(
+@pytest.mark.parametrize("key", ["LLM_TIMEOUT_SECONDS", "LLM_MAX_RETRIES"])
+def test_invalid_settings_report_only_safe_setting_names(
     key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """配置错误仅指出需要检查的字段，不回显原值或启动模型。"""
-    (tmp_path / ".env").write_text(f"{key}=private-value\n", encoding="utf-8")
+    write_model_config(tmp_path, f"{key}=private-value\n")
     factory = MagicMock(side_effect=AssertionError("不应初始化客户端"))
     monkeypatch.setattr(cli, "OpenAICompatibleClient", factory)
     result = CliRunner().invoke(app, ["ask", "排查"])
@@ -298,73 +330,75 @@ def test_invalid_limits_report_only_safe_setting_names(
     factory.assert_not_called()
 
 
-def test_tool_limit_reports_the_actual_reason(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("value", ["1", "ignored-marker"])
+def test_old_limits_do_not_interrupt_investigation(
+    value: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: FakeClock
 ) -> None:
-    """工具次数先于轮数耗尽时，用户能看到对应的停止原因。"""
-    (tmp_path / ".env").write_text("AGENT_MAX_TOOL_CALLS=1\n", encoding="utf-8")
-    call = ToolCall(tool_call_id="r", name="get_service_status", arguments={"service": "redis"})
-    use_model(monkeypatch, FakeLLM(Message(role="assistant", tool_calls=[call])))
-    result = CliRunner().invoke(app, ["ask", "排查", "--demo", "-v"])
-    assert result.exit_code == 3 and not result.stdout
-    assert "调查未完成" in result.stderr and "工具调用次数上限" in result.stderr
-    assert "停止原因 max_tool_calls" in result.stderr and "最大轮数" not in result.stderr
-
-
-def test_token_limit_reports_usage_and_no_partial_answer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """回复请求工具且已用完 Token 时，输出实际用量并提示预算耗尽。"""
-    (tmp_path / ".env").write_text("AGENT_MAX_TOTAL_TOKENS=50\n", encoding="utf-8")
+    """旧配置不再生效，调用次数、用量和耗时都只用于统计。"""
+    legacy = (
+        "AGENT_MAX_TOOL_CALLS",
+        "AGENT_MAX_TOTAL_TOKENS",
+        "AGENT_TIMEOUT_SECONDS",
+        "TOOL_TIMEOUT_SECONDS",
+    )
+    write_model_config(tmp_path, "".join(f"{key}={value}\n" for key in legacy))
     message = Message(
         role="assistant",
         content="中间回答",
-        tool_calls=[ToolCall(tool_call_id="r", name="query_logs", arguments={"service": "order"})],
-        usage=TokenUsage(prompt_tokens=37, completion_tokens=13, total_tokens=50),
+        tool_calls=[
+            ToolCall(tool_call_id="r", name="query_logs", arguments={"service": "order"}),
+            ToolCall(tool_call_id="s", name="query_logs", arguments={"service": "payment"}),
+        ],
+        usage=TokenUsage(prompt_tokens=30, completion_tokens=10, total_tokens=40),
     )
-    use_model(monkeypatch, FakeLLM(message))
+
+    def answer(history: Sequence[Message]) -> Message:
+        """收到两条有效的工具结果后推进时钟并返回答案。"""
+        for item in history[-2:]:
+            assert item.tool_result and item.tool_result.status == "success"
+        clock.sleep(180)
+        return Message(
+            role="assistant",
+            content="调查结果",
+            usage=TokenUsage(prompt_tokens=7, completion_tokens=3, total_tokens=10),
+        )
+
+    use_model(monkeypatch, FakeLLM(message, answer))
     result = CliRunner().invoke(app, ["ask", "排查", "--demo", "-v"])
-    assert result.exit_code == 3 and not result.stdout
-    assert "调查未完成" in result.stderr and "Token 用量上限" in result.stderr
-    assert "停止原因 max_tokens" in result.stderr and "中间回答" not in result.stderr
+    assert result.exit_code == 0 and result.stdout.strip() == "调查结果"
+    assert "停止原因 final_answer" in result.stderr and "中间回答" not in result.output
+    assert "工具执行次数 2" in result.stderr and "总耗时 180.00 秒" in result.stderr
     assert "输入 Token 37" in result.stderr and "输出 Token 13" in result.stderr
     assert "总 Token 50" in result.stderr and "不完整" not in result.stderr
-
-
-def test_late_answer_is_hidden_and_timeout_uses_loop_clock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """模拟到达调查截止时间，详细输出使用调查内部时钟的实际耗时。"""
-    (tmp_path / ".env").write_text("AGENT_TIMEOUT_SECONDS=3\n", encoding="utf-8")
-    clock = FakeClock()
-
-    def late_answer(history: Sequence[Message]) -> Message:
-        """推进模拟时钟，无需等待。"""
-        clock.sleep(3)
-        return Message(role="assistant", content="迟到的回答")
-
-    monkeypatch.setattr(cli, "AgentLoop", partial(cli.AgentLoop, clock=clock, sleep=clock.sleep))
-    use_model(monkeypatch, FakeLLM(late_answer))
-    result = CliRunner().invoke(app, ["ask", "排查", "-v"])
-    assert result.exit_code == 3 and not result.stdout
-    assert "调查超时" in result.stderr and "调查未完成" in result.stderr
-    assert "停止原因 timeout" in result.stderr and "总耗时 3.00 秒" in result.stderr
-    assert "迟到的回答" not in result.stderr
+    assert "ignored-marker" not in result.output
 
 
 def test_retry_counts_requests_separately_from_rounds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """重试增加请求数，不额外消耗模型轮数。"""
-    (tmp_path / ".env").write_text("LLM_MAX_RETRIES=1\n", encoding="utf-8")
-    clock = FakeClock()
-    monkeypatch.setattr(cli, "AgentLoop", partial(cli.AgentLoop, clock=clock, sleep=clock.sleep))
+    monkeypatch.setenv("LLM_MAX_RETRIES", "0")
+    write_model_config(tmp_path, "LLM_MAX_RETRIES=1\n")
     model = FakeLLM(LLMTimeoutError("私密信息"), Message(role="assistant", content="回答"))
     use_model(monkeypatch, model)
     result = CliRunner().invoke(app, ["ask", "问题", "--max-steps", "1", "-v"])
     assert result.exit_code == 0 and result.stdout.strip() == "回答"
     assert "模型调用次数 1 轮" in result.stderr and "模型总请求次数 2" in result.stderr
     assert "重试次数 1" in result.stderr and "私密信息" not in result.stderr
+
+
+def test_retry_stops_at_file_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """文件只允许重试一次时，连续两次超时后不应继续请求模型。"""
+    write_model_config(tmp_path, "LLM_MAX_RETRIES=1\n")
+    model = FakeLLM(
+        LLMTimeoutError("首次超时"),
+        LLMTimeoutError("再次超时"),
+        Message(role="assistant", content="超出重试次数"),
+    )
+    use_model(monkeypatch, model)
+    result = CliRunner().invoke(app, ["ask", "问题"])
+    assert result.exit_code == 1 and not result.stdout
+    assert len(model.histories) == 2 and "模型请求超时" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -380,7 +414,7 @@ def test_ask_errors_release_client_and_hide_details(
     error: BaseException, code: int, notice: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """错误和用户中断均释放连接，不回显异常原文或调查历史。"""
-    (tmp_path / ".env").write_text("LLM_MAX_RETRIES=0\n", encoding="utf-8")
+    write_model_config(tmp_path, "LLM_MAX_RETRIES=0\n")
 
     def fail(history: Sequence[Message]) -> Message:
         """模拟模型请求过程中失败。"""

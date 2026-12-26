@@ -6,7 +6,7 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目目标�
 
 ## 安装
 
-需要 **Python 3.11+** 和 **pip**。首次安装时，在仓库根目录选择以下一种方式。已安装的用户可以直接[运行命令](#使用)。
+需要 **Python 3.11+** 和 **pip**。在仓库根目录选择以下一种方式安装。项目包已移到根目录，使用旧目录布局做过可编辑安装的开发者需要重新执行一次可编辑安装，以便从其他目录启动命令。
 
 只运行命令行工具时，从本地源码安装即可。
 
@@ -21,6 +21,8 @@ python -m pip install -e ".[dev]"
 ```
 
 ## 使用
+
+完整参数、按场景编写的命令示例、PowerShell 保存回答和退出码说明见 [CLI 使用指南](docs/CLI.md)。
 
 ```powershell
 python -m microsre --help       # 查看帮助
@@ -54,7 +56,7 @@ python -m microsre ask "排查订单服务异常" --demo --max-steps 5
 | `--verbose`、`-v` | 调查结束后显示脱敏工具记录、模型轮数与实际请求数、工具请求与执行数、重试次数、Token 用量、总耗时及停止原因。 |
 | `--max-steps` | 限制模型调用轮数，必须为正整数。命令行优先于 `.env` 中的 `AGENT_MAX_STEPS`，均未指定时为 10 轮。 |
 
-标准输出只包含最终回答，演示提醒、详细记录和错误写入标准错误。退出码 `0` 表示已回答，`1` 表示模型调用失败，`2` 表示参数或配置错误，`3` 表示执行预算耗尽且调查未完成，`130` 表示用户中断。
+标准输出只包含最终回答，演示提醒、详细记录和错误写入标准错误。退出码 `0` 表示已回答，`1` 表示模型调用失败，`2` 表示参数或配置错误，`3` 表示已达到最大轮数且调查未完成，`130` 表示用户中断。
 
 ## 模型配置与文本问答
 
@@ -67,39 +69,36 @@ python -m microsre ask "排查订单服务异常" --demo --max-steps 5
 | `LLM_API_KEY` | 必填，模型服务的 API Key |
 | `LLM_BASE_URL` | 必填，服务的 HTTP(S) 基础地址。例如 `https://example.invalid/v1`，请换成实际地址，保留所需版本路径，省略 `/chat/completions`、凭据和查询参数 |
 | `LLM_MODEL` | 必填，服务端支持的模型名称 |
-| `LLM_TIMEOUT_SECONDS` | 单次模型请求超时，默认 30 秒，最多使用调查剩余时间 |
-| `LLM_MAX_RETRIES` | 每轮模型请求的额外重试上限，默认 2 次，填 0 关闭 |
-| `AGENT_MAX_STEPS` | 默认 10 轮。开始下一轮前检查，最后一轮仍在其他预算内处理工具请求 |
-| `AGENT_MAX_TOOL_CALLS` | 默认处理 30 个工具请求。达到上限后停止调查，同批超额请求逐条回填 `budget_exceeded` |
-| `AGENT_MAX_TOTAL_TOKENS` | 默认留空不限。每轮响应后检查累计的 `total_tokens`，允许保留按时收到的最终回答 |
-| `AGENT_TIMEOUT_SECONDS` | 单次调查总时限，默认 120 秒，包括重试等待和工具执行 |
-| `TOOL_TIMEOUT_SECONDS` | 单个工具执行时限，默认 30 秒，最多使用调查剩余时间 |
+| `LLM_TIMEOUT_SECONDS` | 单次模型请求的网络超时，默认 30 秒。必须是有限正数，允许小数。每次重试使用同一设置 |
+| `LLM_MAX_RETRIES` | 每轮模型请求的额外重试上限，默认 2 次。必须是非负整数，填 0 关闭 |
+| `AGENT_MAX_STEPS` | 最大模型轮数，默认 10。必须是正整数，命令行 `--max-steps` 可覆盖 |
 
-次数和 Token 阈值使用正整数，重试次数可为零。超时秒数可用小数，必须为有限正数。`ask` 自动加载执行限制，在 Python 里可用 `load_execution_limits()` 取得同一份配置。
+调查只限制模型轮数。工具请求数、累计 Token 和总耗时仅用于统计。旧版 `.env` 中的这三项上限和全局工具超时配置会被忽略。
 
 以下 Python 示例会发出真实请求，可能产生费用。修改 `.env` 后，重新创建客户端即可加载新配置。
 
 ```python
 from microsre.agent.loop import AgentLoop
-from microsre.config import load_execution_limits
+from microsre.config import load_llm_settings, resolve_max_steps
 from microsre.llm.openai_compatible import OpenAICompatibleClient
 
-with OpenAICompatibleClient() as client:
-    agent = AgentLoop(llm=client, limits=load_execution_limits())
+settings = load_llm_settings()
+with OpenAICompatibleClient(settings=settings) as client:
+    agent = AgentLoop(llm=client, max_steps=resolve_max_steps(), max_retries=settings.max_retries)
     result = agent.run("请简单介绍微服务架构。")
     print(result.final_answer)
 ```
 
-客户端复用同步连接，使用非流式 Chat Completions。SDK 自动重试始终关闭。`AgentLoop` 对连接失败、请求超时、临时限流及可恢复的服务故障按轮重试，默认依次等待 1 秒、2 秒。认证、配置、额度耗尽、永久请求和协议错误直接抛出，调用方可捕获 [LLMError](src/microsre/llm/exceptions.py)。
+客户端复用同步连接，使用非流式 Chat Completions。SDK 自动重试始终关闭。`AgentLoop` 对连接失败、请求超时、临时限流及可恢复的服务故障按轮重试，默认依次等待 1 秒、2 秒。认证、配置、额度耗尽、永久请求和协议错误直接抛出，调用方可捕获 [LLMError](microsre/llm/exceptions.py)。
 
 ### 如何读执行统计
 
 - 重试增加实际模型请求数和总耗时，沿用本轮消息，不重复执行已完成的工具。模型轮数只统计每轮的首次请求。
-- 工具请求数包含被拒绝的请求，实际执行数只统计进入工具实现的次数。例如一次请求 3 个工具且配额只剩 2 个时，依次回填 3 条结果，第 3 条报告预算耗尽，随后停止。
-- 输入、输出和总 Token 分别累计服务端已报告的数值。缺报时显示未知或不完整。阈值在响应后才生效，可能被单次调用超过，缺报时也无法保证实际用量不超限。
-- `final_answer` 表示获得最终回答。`max_steps`、`max_tool_calls`、`max_tokens`、`timeout` 分别表示轮数、工具请求数、Token 阈值、调查时限触发停止。
+- 工具请求数包含未知工具、无效参数及重复请求。实际执行数只统计进入工具实现的次数，包含执行失败和超时。
+- 输入、输出和总 Token 分别累计服务端已报告的数值。缺报时显示未知或不完整。总耗时包含模型请求、重试等待和工具处理。
+- `final_answer` 表示获得最终回答。最后一轮如果仍有工具请求，循环会串行处理整批请求，逐一回填结果，再以 `max_steps` 停止，不把中间说明作为答案。
 
-同步工具按协作方式控制超时。工具可自行限制底层 I/O，普通阻塞函数需要等它返回才能判定超时，实际耗时可能超过配置。详见[执行预算与恢复](docs/ARCHITECTURE.md#执行预算与恢复)。
+每个工具默认超时 30 秒，开发者可在工具类或实例上设置 `timeout_seconds = 60.0` 等有限正数。模型无法通过查询参数修改时限。支持超时的工具可把秒数传给底层 I/O，普通同步调用需要等函数返回才能判定超时。迟到的结果会被丢弃并回填 `tool_timeout`，后续请求继续执行。详见[执行控制与统计](docs/ARCHITECTURE.md#执行控制与统计)。
 
 ## 工具调用
 
@@ -109,21 +108,29 @@ with OpenAICompatibleClient() as client:
 python -m pytest -v tests/test_openai_compatible.py::test_cli_demo_investigates_payment_via_sdk
 ```
 
-第一轮，模拟模型请求 `query_logs` 查询 `payment` 服务。[演示工具](src/microsre/tools/demo.py)返回包含 `Redis connection refused` 的日志。第二轮，模拟模型从请求历史中读取与原 `tool_call_id` 匹配的日志，给出支付服务连接 Redis 被拒绝的诊断。更多数据和调用细节见[架构设计](docs/ARCHITECTURE.md)。
+第一轮，模拟模型请求 `query_logs` 查询 `payment` 服务。[演示工具](microsre/tools/demo.py)返回包含 `Redis connection refused` 的日志。第二轮，模拟模型从请求历史中读取与原 `tool_call_id` 匹配的日志，给出支付服务连接 Redis 被拒绝的诊断。更多数据和调用细节见[架构设计](docs/ARCHITECTURE.md)。
 
-在 Python 中，通过 `AgentLoop(llm=client, tools=[tool])` 注入符合 [Tool 接口](src/microsre/tools/base.py) 的本地工具。客户端设置 `tool_choice="auto"`，模型可以直接回答，也可以一次请求多个工具。`AgentLoop` 串行执行并将每项结果或结构化错误发回模型。工具返回内容会发送给配置的模型服务，请先脱敏。
+在 Python 中，通过 `AgentLoop(llm=client, tools=[tool])` 注入符合 [Tool 接口](microsre/tools/base.py) 的本地工具。客户端设置 `tool_choice="auto"`，模型可以直接回答，也可以一次请求多个工具。`AgentLoop` 串行执行并将每项结果或结构化错误发回模型。工具返回内容会发送给配置的模型服务，请先脱敏。
 
 客户端支持 `tool_calls`，旧版 `function_call` 会触发 `LLMUnsupportedToolError`。调用标识重复、参数无法解析为 JSON 对象等协议错误会触发 `LLMInvalidResponseError`。如果参数是合法对象但不符合工具要求，循环会回填 `invalid_arguments` 供模型修正。
 
-同一工具使用相同的校验后参数连续执行 3 次后，再次重复会收到 `duplicate_call`。调整服务名或查询时间窗口即可发起不同查询。以下命令可离线检查工具配额和回填顺序。
+同一工具使用相同的校验后参数连续执行 3 次后，再次重复会收到 `duplicate_call`。调整服务名或查询时间窗口即可发起不同查询。以下命令可离线检查最后一轮批量请求的执行和回填顺序。
 
 ```powershell
-python -m pytest -v tests/test_execution.py::test_three_requests_with_budget_for_two
+python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_last_batch_exceeds_thirty
 ```
 
 ## 本地开发
 
-源码位于 [src/microsre/](src/microsre/)，测试位于 [tests/](tests/)。项目依赖、命令行入口和工具配置统一在 [pyproject.toml](pyproject.toml) 中维护。
+源码位于 [microsre/](microsre/)，测试位于 [tests/](tests/)。项目依赖、命令行入口和工具配置统一在 [pyproject.toml](pyproject.toml) 中维护。`microsre` 是隐式命名空间包，根目录仅用 [`__main__.py`](microsre/__main__.py) 启动 CLI。
+
+| 子包 | 职责 |
+| --- | --- |
+| [cli](microsre/cli/) | Typer 命令、依赖组装、终端展示与脱敏 |
+| [config](microsre/config/) | 读取当前目录的 `.env`，校验轮数和模型设置 |
+| [agent](microsre/agent/) | 同步执行循环、消息、统计与系统提示词 |
+| [llm](microsre/llm/) | 模型接口、OpenAI 兼容客户端与协议转换 |
+| [tools](microsre/tools/) | 工具接口、单次执行超时和本地演示工具 |
 
 在仓库根目录运行离线测试并查看覆盖率。
 
@@ -136,7 +143,8 @@ python -m pytest -v --cov=microsre
 ```powershell
 python -m ruff check .
 python -m ruff format --check .
-python -m mypy src
+python -m mypy microsre
+python -m pip check
 ```
 
 ### 可选的在线测试

@@ -149,6 +149,7 @@ def test_unknown_tool_and_execution_failure_do_not_skip_other_calls() -> None:
         ({"service": "payment", "limit": "5"}, "limit"),
         ({"service": "payment", "limit": 101}, "limit"),
         ({"service": "payment", "unexpected": True}, "unexpected"),
+        ({"service": "payment", "timeout_seconds": 90}, "timeout_seconds"),
     ],
 )
 def test_invalid_arguments_are_reported_before_execution(
@@ -210,7 +211,7 @@ def test_reusing_loop_isolates_history_and_counters() -> None:
     ]
 
 
-def test_invalid_step_budget_is_rejected() -> None:
+def test_invalid_step_count_is_rejected() -> None:
     """拒绝无效轮数，避免在没有模型响应时进入循环。"""
     with pytest.raises(ValueError, match="max_steps"):
         AgentLoop(FakeLLM(), max_steps=0)
@@ -274,11 +275,9 @@ def test_client_and_caller_cannot_mutate_another_run() -> None:
             self,
             messages: Sequence[Message],
             tools: Sequence[ToolDefinition],
-            *,
-            timeout_seconds: float | None = None,
         ) -> Message:
             """先记录实际输入，再模拟客户端内部的修改。"""
-            reply = super().chat(messages, tools, timeout_seconds=timeout_seconds)
+            reply = super().chat(messages, tools)
             messages[0].content = "被覆盖的输入"
             tools[0]["parameters"].clear()
             return reply

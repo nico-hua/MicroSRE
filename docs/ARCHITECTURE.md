@@ -1,18 +1,21 @@
 # MicroSRE 架构
 
-## 从 CLI 发起问答
+## 入口和配置
 
-[命令行入口](../src/microsre/cli.py)通过 Typer 根回调处理帮助和版本。只有执行 `ask` 才需要创建 `OpenAICompatibleClient`。
+仓库根目录的 [microsre/](../microsre/) 是隐式命名空间包。setuptools 从仓库根目录发现 `microsre` 和它的子包，构建结果包含 [`__main__.py`](../microsre/__main__.py)，不会打包同级的测试和文档。模块入口和 `microsre.cli:app` 脚本入口都启动 [cli 包](../microsre/cli/__init__.py)导出的同一个 Typer 应用。
 
-1. `ask` 校验问题和选项，调用 [`load_execution_limits`](../src/microsre/config.py) 读取当前工作目录 `.env` 的执行限制。轮数优先采用 `--max-steps`，其次读取 `AGENT_MAX_STEPS`，两者均未指定时使用 10。
-2. 命令将客户端、[SRE 系统提示词](../src/microsre/prompts.py)和执行限制传给 `AgentLoop`，调用 `run(question)`。普通问答不提供工具。指定 `--demo` 时，`create_demo_tools()` 提供三个只读工具。**演示工具读取本地模拟数据，问答仍会请求真实模型，可能产生费用。**
-3. `ask` 只把最终答案写入标准输出。演示提醒、调用记录和错误写入标准错误。若预算耗尽，命令提示真实的停止原因并以退出码 3 结束，不输出中间回答。
+[cli/app.py](../microsre/cli/app.py) 的根回调处理帮助和版本。只有 `ask` 在校验问题和参数后才读取配置、组装客户端和运行调查。
 
-启用 `--verbose` 或 `-v` 时，[展示模块](../src/microsre/display.py)在收到 `AgentResult` 后按轮回放脱敏记录，汇总模型与工具调用次数、总耗时和停止原因。每轮独立按 `tool_call_id` 匹配请求与结果，避免跨轮复用标识时发生误配。执行过程中不实时推送记录。
+1. [config/loader.py](../microsre/config/loader.py) 按需读取当前工作目录的 `.env`，兼容 UTF-8 BOM。关闭变量插值，系统环境变量不能覆盖或补齐字段。
+2. [config/agent.py](../microsre/config/agent.py) 的 `resolve_max_steps()` 优先采用正整数 `--max-steps`，其次读取 `AGENT_MAX_STEPS`，均未指定时使用 10。命令行已指定轮数时不校验被覆盖的文件值。
+3. [config/llm.py](../microsre/config/llm.py) 的 `load_llm_settings()` 校验密钥、地址、模型名称、请求超时和重试次数。CLI 将配置交给 `OpenAICompatibleClient`，把轮数、重试次数、客户端和[系统提示词](../microsre/agent/prompts.py)传给 `AgentLoop`。普通问答不注册工具。`--demo` 额外注入三个只读演示工具。**演示数据来自本地，问答仍会请求真实模型，可能产生费用。**
+4. `ask` 在上下文管理器内调用 `run(question)`，退出时释放连接。最终答案写入标准输出，演示提醒、调查记录和错误写入标准错误。轮数用完仍无终答时以退出码 3 结束，不展示中间回答。
+
+启用 `--verbose` 或 `-v` 时，[cli/display.py](../microsre/cli/display.py) 根据 `AgentResult` 按轮展示脱敏记录和统计。每轮独立按 `tool_call_id` 匹配请求与结果，避免跨轮复用标识时发生误配。
 
 ## 演示调查的数据
 
-[演示工具](../src/microsre/tools/demo.py)把时钟固定在 `2026-01-01T12:00:00Z`，可查询 `gateway`、`order`、`payment` 和 `redis`。每个服务在 0、2、5、8、15 分钟前各有一组样本，最近 5 分钟的样本出现异常。
+[演示工具](../microsre/tools/demo.py)把时钟固定在 `2026-01-01T12:00:00Z`，可查询 `gateway`、`order`、`payment` 和 `redis`。每个服务在 0、2、5、8、15 分钟前各有一组样本，最近 5 分钟的样本出现异常。
 
 - `query_logs` 返回日志，`query_metrics` 返回错误率和 P95 耗时。两者先按 `window_minutes` 回溯 1 至 60 分钟（含起点），再按时间倒序取至多 `limit` 条（1 至 100）。两项参数都默认为 10。
 - `get_service_status` 只需服务名，返回固定演示时刻的状态和探测详情。
@@ -21,86 +24,83 @@
 
 ## Agent Loop 执行流程
 
-[AgentLoop](../src/microsre/agent/loop.py) 接收模型、工具、系统提示词和可选的 [ExecutionLimits](../src/microsre/agent/budget.py)。未提供限制时使用默认值。兼容参数 `max_steps` 可以单独覆盖轮数。每次 `run(question)` 新建消息列表、计时器、[ExecutionStats](../src/microsre/agent/stats.py) 和连续调用记录，复用同一实例不会跨调查累积。
-
-执行循环通过 [LLMClient](../src/microsre/llm/base.py) 和 [Tool](../src/microsre/tools/base.py) 两个 Protocol 调用模型和工具，构造时拒绝同名工具。每次请求都传入历史和工具描述的副本，收到的助手消息也单独复制。只有整轮响应解析成功后才追加一次助手消息。
+[AgentLoop](../microsre/agent/loop.py) 通过 [LLMClient](../microsre/llm/base.py) 和 [Tool](../microsre/tools/base.py) 两个 Protocol 调用模型和工具。每次 `run()` 都创建独立的消息列表、起始时刻、[ExecutionStats 和 ConsecutiveCalls](../microsre/agent/stats.py)。客户端接收历史和工具定义的副本，返回的助手消息也会被复制。
 
 ```mermaid
 flowchart TD
-    Start["创建本次执行状态，初始化 system 和 user 消息"] --> Budget{"还有调查预算和模型轮数？"}
-    Budget -->|否| Stop["记录停止原因，保留历史和统计"]
-    Budget -->|是| Chat["开启一轮，按剩余时限请求模型"]
-    Chat --> Outcome{"请求结果"}
-    Outcome -->|出错| Retry{"可恢复且有重试额度？"}
+    Start["初始化本次调查和消息历史"] --> Steps{"还有模型轮数？"}
+    Steps -->|否| Stop["返回 max_steps，保留历史和统计"]
+    Steps -->|是| Round["开始一轮，模型轮数加一"]
+    Round --> Chat["发送请求，记录实际请求次数"]
+    Chat --> Outcome{"请求成功？"}
+    Outcome -->|否| Retry{"可恢复且还有重试次数？"}
     Retry -->|否| Error["抛出脱敏的模型异常"]
-    Retry -->|是| Wait["按剩余时间限制退避等待"]
-    Wait --> Time{"仍有时间？"}
-    Time -->|否| Stop
-    Time -->|是| Again["同一轮重发原历史，重新限制超时"]
-    Again --> Outcome
-    Outcome -->|收到回复| Save["追加 assistant，累计已报告用量"]
+    Retry -->|是| Wait["指数退避，同一轮重发原历史"]
+    Wait --> Chat
+    Outcome -->|是| Save["追加 assistant，累计已报告的 Token"]
     Save --> Calls{"有工具请求？"}
-    Calls -->|否| Answer{"收到回答时未超时？"}
-    Answer -->|是| Final["返回最终回答，停止原因为 final_answer"]
-    Answer -->|否| Stop
-    Calls -->|是| Next["取下一条请求，检查共享预算并记录请求数"]
-    Next --> Allowed{"有时间、Token 和工具额度？"}
-    Allowed -->|否| Block["生成 budget_exceeded"]
-    Allowed -->|是| Tool["查找、校验、判重，允许时串行执行并检查超时"]
-    Block --> Append["按原 tool_call_id 追加 tool 成功或错误结果"]
-    Tool --> Append
+    Calls -->|否| Final["返回 final_answer 和统计"]
+    Calls -->|是| Next["按顺序取一条请求并计数"]
+    Next --> Check{"工具存在、参数有效且未超出连续重复次数？"}
+    Check -->|否| Failure["生成结构化错误"]
+    Check -->|是| Tool["记录执行次数，按该工具的时限调用"]
+    Tool --> Result["保留成功结果或转换错误，丢弃超时结果"]
+    Result --> Append["按原 tool_call_id 追加 tool 消息"]
+    Failure --> Append
     Append --> More{"本轮还有请求？"}
     More -->|是| Next
-    More -->|否| Budget
+    More -->|否| Steps
 ```
 
-## 执行预算与恢复
+## 执行控制与统计
 
-### 预算生效时机
+### 轮数和重试
 
-| 限制 | 默认值 | 检查与停止行为 |
-| --- | --- | --- |
-| `max_steps` | 10 | 新一轮之前检查。最后一轮仍能按其他预算处理工具，若未获得回答则返回 `max_steps`。 |
-| `max_tool_calls` | 30 | 每个工具请求占用一个处理名额，包含未知工具、参数错误和被判重的请求。用完即停止新调度，返回 `max_tool_calls`。 |
-| `max_total_tokens` | 不限 | 每次收到回复后按已报告的 `total_tokens` 检查。达到或超过阈值时，按时生成的有效终答保留为 `final_answer`，否则返回 `max_tokens`。 |
-| `timeout_seconds` | 120 秒 | 调查开始时用单调时钟确定截止时间。到达截止时间返回 `timeout`。迟到的助手消息及用量仍记入历史和统计，回答不作为终答。 |
-| `tool_timeout_seconds` | 30 秒 | 单次工具执行最多使用该时限和调查剩余秒数中的较小值。单次超时回填 `tool_timeout`，总时限还有余量时可继续。 |
+只有 `max_steps` 限制调查轮数，默认 10。每轮模型可以请求多个工具，即使最后一轮也要为每个请求回填一条结果。没有工具请求时返回 `final_answer`。若最后一轮仍有工具请求，全部处理完后返回 `max_steps`，`final_answer` 字段为 `None`。模型异常和用户中断沿异常路径处理。
 
-同一批必须为每个 `tool_call_id` 回填一条结果。达到总时限、Token 阈值或工具额度后，剩余请求全部回填 `budget_exceeded`，不再执行工具或请求模型。例如模型请求三个有效工具且只剩两个名额时，三个请求全部计数，前两个进入执行，第三条收到错误。多项同时耗尽时依次优先报告总时限、Token 阈值、工具请求上限和轮数上限。
+`LLM_TIMEOUT_SECONDS` 只控制模型请求的网络超时，默认 30 秒，每次请求独立使用。`LLM_MAX_RETRIES` 控制每轮额外重试次数，默认 2 次，0 表示关闭。SDK 自动重试保持关闭。
+
+- 连接失败、超时（包括 HTTP 408 和 504）、临时 429、500、502、503 可以重试。适配层根据错误码、错误类型及常见的额度不足提示区分临时限流和额度耗尽。
+- 认证失败、配置错误、协议错误、额度耗尽和永久请求错误直接抛出。重试用完时抛出最后一次模型异常。
+- 退避从 1 秒开始，每次翻倍。重试沿用同一轮历史和工具描述，助手消息只追加一次，已执行的工具不会重放。
+
+### 工具执行与超时
+
+[tools/base.py](../microsre/tools/base.py) 将模型可见的参数与本地执行时限分开。装配时拒绝同名工具，用 `resolve_tool_timeout()` 解析类或实例的 `timeout_seconds` 属性。缺省时取 `DEFAULT_TOOL_TIMEOUT_SECONDS`（30 秒），显式值必须是有限正数，布尔值也会被拒绝。若参数定义把该属性暴露为业务字段，装配即报错。模型传入未声明的超时字段只会收到 `invalid_arguments`。
+
+工具参数先通过 Pydantic 严格校验并补齐默认值，再按工具名和键排序后的 JSON 比较，忽略调用 ID。连续执行三次相同查询后，后续重复请求收到 `duplicate_call`。实际执行其他工具或换用另一组参数会重新计数。失败和超时也属于实际执行。
+
+- `TimeoutAwareTool` 通过 `execute_with_timeout(arguments, timeout_seconds=...)` 接收本工具的时限，将其传给底层 I/O。普通工具只需实现 `execute(arguments)`。
+- `execute_tool()` 使用单调时钟记录单次执行耗时。工具抛出 `TimeoutError` 或返回、报错时已达到时限，均回填 `tool_timeout`，丢弃迟到的数据，继续执行后续请求。
+- 同步函数阻塞期间无法强制中断。执行前后计时只能在控制权交还后识别超时。没有后台线程替代底层 I/O 超时，也没有整次调查的总时限。
 
 ### 统计口径
 
-`AgentResult` 继续提供 `model_call_count` 和 `tool_call_count`。`result.stats` 提供完整统计。
+`AgentResult` 保留模型轮数和工具请求数，`result.stats` 提供完整统计。工具请求次数、Token 消耗和调查耗时只用于观测。
 
 | 字段 | 统计方式 |
 | --- | --- |
-| `model_call_count`、`model_request_count`、`retry_count` | 首次尝试开启一轮。每次实际请求都计入请求数，含已发出的重试。仅安排了等待但未重发时不计重试。 |
-| `tool_call_count`、`tool_execution_count` | 前者记录收到的全部工具请求，包括超出额度的部分。后者只在通过校验和判重后、进入工具实现时计数，包含执行失败和超时。 |
-| `usage`、`usage_complete` | 只从助手消息的 `TokenUsage` 累计实际报告的 `prompt_tokens`、`completion_tokens`、`total_tokens`，各字段独立累加。未报告过的字段为 `None`，真实零值保留。任一请求失败或缺报时标记统计不完整。 |
-| `elapsed_seconds` | 从 `run` 开始到返回调查结果的单调时钟差，包括模型调用、退避和工具处理，不含 CLI 初始化与排版。 |
+| `model_call_count`、`model_request_count`、`retry_count` | 每轮首次请求计一轮。实际请求数包含初次请求和已发出的重试。 |
+| `tool_call_count`、`tool_execution_count` | 前者包括所有请求。后者只统计通过查找、校验和判重后进入工具实现的次数。 |
+| `usage`、`usage_complete` | 分别累计已报告的输入、输出和总 Token。未报告过的字段为 `None`，真实零值保留。任一请求失败或缺报时标记统计不完整。 |
+| `elapsed_seconds` | 从 `run()` 开始到返回结果的单调时钟差，包含模型调用、退避和工具处理，不含 CLI 初始化与排版。 |
 
-Token 预算只能在响应后检查。单次请求可能使累计量超过阈值，缺报时也无法估算真实总量。适配层从同一 HTTP 响应的原始 JSON 校验非负整数，防止 SDK 把布尔值或数字字符串转换为用量。下一轮发给模型的历史不包含 `usage`。
+适配层从同一 HTTP 响应的原始 JSON 校验非负整数，避免 SDK 把布尔值或数字字符串转换为用量。下一轮历史不发送 `usage`。
 
-### 重试、判重和超时
-
-- 调度层只重试当前轮的模型请求。连接失败、超时（包括 HTTP 408、504）、临时 429，以及 500、502、503 可以重试。认证失败、配置或协议错误、明确的额度耗尽和永久请求错误直接抛出。优先按服务的错误码和类型判断 429，也识别常见的余额不足提示。
-- `max_retries` 默认每轮额外重试 2 次，设为 0 关闭。退避从 1 秒开始逐次翻倍，等待不超过调查剩余时间。每次重发前重新检查时限，重试耗尽且调查仍有时间时抛出最后的模型异常。已完成的工具不会因模型重试而重放。
-- 工具参数先通过 Pydantic 校验并补齐默认值，再按工具名和键排序后的 JSON 比较，忽略调用 ID。如果已连续执行三次相同请求，后续重复请求回填 `duplicate_call`，提示调整条件。执行另一种工具或另一组有效参数后重新计数。
-- 模型每次请求取 `LLM_TIMEOUT_SECONDS` 与调查剩余时间的较小值。SDK 的网络超时和同步工具都不能保证在截止时刻强制返回。[TimeoutAwareTool](../src/microsre/tools/base.py) 可以通过 `execute_with_timeout` 把秒数传给底层 I/O。普通工具仍调用 `execute`，返回后才可识别超时，迟到的结果不作为证据。没有后台线程强行中断阻塞函数。
-- [离线测试](../tests/test_execution.py)注入 `FakeClock` 及其等待函数，验证预算边界、结果配对和跨调查隔离。SDK 联调使用模拟传输，检查重试时的消息内容和 HTTP 超时。
+[离线测试](../tests/test_execution.py)用 `FakeClock` 验证轮数、超时、配对与状态隔离，模拟传输测试核对重试时的消息历史和 HTTP 超时。
 
 ```powershell
 python -m pytest -v tests/test_execution.py
-python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http_history_and_uses_remaining_budget
+python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http_history_and_configured_timeout
 ```
 
 ## OpenAI 兼容客户端与 Function Calling
 
-[OpenAICompatibleClient](../src/microsre/llm/openai_compatible.py) 实现 `LLMClient.chat`。用 `AgentLoop(llm=client)` 进行文本问答，用 `AgentLoop(llm=client, tools=[tool])` 提供工具。Function Calling 允许模型提出结构化调用请求，工具的查找、参数校验和串行执行仍由 `AgentLoop` 负责。
+[OpenAICompatibleClient](../microsre/llm/openai_compatible.py) 实现 `LLMClient.chat`。用 `AgentLoop(llm=client)` 进行文本问答，用 `AgentLoop(llm=client, tools=[tool])` 提供工具。Function Calling 允许模型提出结构化调用请求，工具的查找、参数校验和串行执行仍由 `AgentLoop` 负责。
 
-构造客户端时，[配置模块](../src/microsre/config.py)才从工作目录的 `.env` 读取四个模型配置项。`LLMSettings` 禁用变量插值，系统变量无法覆盖或补齐字段。密钥用 `SecretStr` 保存，仅在初始化 SDK 时提取。导入模块、查看 CLI 帮助和版本、直接使用 `FakeLLM` 均不加载模型配置。
+构造客户端时可以复用已校验的 `LLMSettings`，省略时才调用 `load_llm_settings()`。密钥用 `SecretStr` 保存，仅在初始化 SDK 时提取。导入模块、查看 CLI 帮助和版本、直接使用 `FakeLLM` 均无需模型配置。
 
-客户端在 `chat` 中调用[协议转换模块](../src/microsre/llm/openai_protocol.py)构造请求并解析回复。每次请求复用同步 SDK 实例调用一次 `chat.completions.with_raw_response.create`，对同一响应调用 `parse()` 获取助手消息。`stream=False` 关闭流式输出，`max_retries=0` 关闭 SDK 重试。退出 `with` 时关闭连接池。
+客户端在 `chat` 中调用[协议转换模块](../microsre/llm/openai_protocol.py)构造请求并解析回复。每次请求复用同步 SDK 实例调用一次 `chat.completions.with_raw_response.create`，对同一响应调用 `parse()` 获取助手消息。`stream=False` 关闭流式输出，`max_retries=0` 关闭 SDK 重试。退出 `with` 时关闭连接池。
 
 | 数据 | Chat Completions 与内部消息的转换 |
 | --- | --- |
@@ -108,9 +108,9 @@ python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http
 | 助手回复 | 同时保留文本和按顺序返回的全部 `tool_calls`。将每个调用的 `id` 存入 `ToolCall.tool_call_id`，将 `function.arguments` 从 JSON 字符串解析为对象。没有工具请求时必须提供非空文本。 |
 | 下一轮历史 | 保留 `system`、`user` 和 `assistant` 消息，重新将工具参数编码为 JSON 字符串。每条 `tool` 消息用 `tool_call_id` 关联原请求，`content` 是完整 `ToolResult` 的 JSON 字符串。发送前按标识检查每个请求与结果是否一一配对。 |
 
-[模型异常](../src/microsre/llm/exceptions.py)统一继承 `LLMError`，涵盖配置、认证、连接、超时、限流、服务和协议错误。旧版 `function_call` 触发 `LLMUnsupportedToolError`。响应结构无效、参数无法解析为 JSON 对象、同轮调用 ID 重复，或服务标明工具调用被截断或过滤时，适配层抛出 `LLMInvalidResponseError`，整批工具都不会执行。
+[模型异常](../microsre/llm/exceptions.py)统一继承 `LLMError`，涵盖配置、认证、连接、超时、限流、服务和协议错误。旧版 `function_call` 触发 `LLMUnsupportedToolError`。响应结构无效、参数无法解析为 JSON 对象、同轮调用 ID 重复，或服务标明工具调用被截断或过滤时，适配层抛出 `LLMInvalidResponseError`，整批工具都不会执行。
 
-上述错误直接交给调用方，不转发原始请求头、响应正文或 SDK 异常文本。若参数已是对象但不符合具体工具的约束，循环会回填 `invalid_arguments`，模型可以在下一轮调整参数。
+上述协议错误直接交给调用方，不转发原始请求头、响应正文或 SDK 异常文本。若参数已是对象但不符合具体工具的约束，循环会回填 `invalid_arguments`，模型可以在下一轮调整参数。
 
 ## 模型与工具交互时序
 

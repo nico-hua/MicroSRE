@@ -7,16 +7,16 @@ import sys
 import traceback
 from collections.abc import Callable
 from copy import deepcopy
+from importlib import import_module
 from pathlib import Path
 
 import httpx
 import pytest
 from typer.testing import CliRunner
 
-from microsre import cli
-from microsre.agent.budget import ExecutionLimits
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
+from microsre.config import LLMSettings, load_llm_settings
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
     LLMConfigurationError,
@@ -136,31 +136,20 @@ def test_dotenv_options_and_history_conversion(
     }
 
 
-def test_request_timeout_is_capped_and_does_not_persist(tmp_path: Path) -> None:
-    """每次只缩短本轮 HTTP 超时，复用客户端时仍使用配置的上限。"""
-    with (tmp_path / ".env").open("a", encoding="utf-8") as file:
+def test_explicit_settings_avoid_reloading_dotenv(tmp_path: Path) -> None:
+    """调用方已读取配置时，客户端复用该配置，后续文件变动不影响请求。"""
+    dotenv = tmp_path / ".env"
+    with dotenv.open("a", encoding="utf-8") as file:
         file.write("LLM_TIMEOUT_SECONDS=4.5\n")
+    settings = load_llm_settings()
+    dotenv.write_text("LLM_TIMEOUT_SECONDS=0\n", encoding="utf-8")
     api = MockAPI(completion({"role": "assistant", "content": "OK"}))
-    with OpenAICompatibleClient(transport=api.transport) as client:
-        client.chat([QUESTION], timeout_seconds=0.25)
-        client.chat([QUESTION], timeout_seconds=10)
+    with OpenAICompatibleClient(settings=settings, transport=api.transport) as client:
         client.chat([QUESTION])
 
-    assert [set(request.extensions["timeout"].values()) for request in api.requests] == [
-        {0.25},
-        {4.5},
-        {4.5},
-    ]
-
-
-@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
-def test_invalid_timeout_is_rejected_before_sending(timeout: float) -> None:
-    """耗尽或非法的时间预算不能触发真实请求。"""
-    api = MockAPI(httpx.Response(500))
-    with OpenAICompatibleClient(transport=api.transport) as client:
-        with pytest.raises(LLMError):
-            client.chat([QUESTION], timeout_seconds=timeout)
-    assert not api.requests
+    (request,) = api.requests
+    assert set(request.extensions["timeout"].values()) == {4.5}
+    assert json.loads(request.content)["model"] == "test-model"
 
 
 @pytest.mark.parametrize(
@@ -384,8 +373,11 @@ def test_tool_response_usage_stays_out_of_replayed_history() -> None:
     assert assistant == {"role": "assistant", "content": None, "tool_calls": [call]}
 
 
-def test_agent_retry_keeps_http_history_and_uses_remaining_budget() -> None:
-    """场景中第二轮先限流再遇到服务故障，只重发模型请求，且逐次缩短超时。"""
+def test_agent_retry_keeps_http_history_and_configured_timeout(tmp_path: Path) -> None:
+    """第二轮先限流再遇到服务故障，重发请求保留历史和相同的单次超时。"""
+    with (tmp_path / ".env").open("a", encoding="utf-8") as file:
+        file.write("LLM_TIMEOUT_SECONDS=0.5\nLLM_MAX_RETRIES=2\n")
+    settings = load_llm_settings()
     clock = FakeClock()
     call = function_call("order-1", '{"service":"order"}')
     responses = iter(
@@ -405,14 +397,18 @@ def test_agent_retry_keeps_http_history_and_uses_remaining_budget() -> None:
     )
     api = MockAPI(lambda request: next(responses))
     tool = FakeTool({"order": "503"})
-    limits = ExecutionLimits(timeout_seconds=5, max_steps=2, max_total_tokens=25)
-    with OpenAICompatibleClient(transport=api.transport) as client:
-        result = AgentLoop(client, [tool], limits=limits, clock=clock, sleep=clock.sleep).run(
-            "调查"
-        )
+    with OpenAICompatibleClient(settings=settings, transport=api.transport) as client:
+        result = AgentLoop(
+            client,
+            [tool],
+            max_steps=2,
+            max_retries=settings.max_retries,
+            clock=clock,
+            sleep=clock.sleep,
+        ).run("调查")
     first, second, third, fourth = api.requests
     assert first.content != second.content == third.content == fourth.content
-    assert [set(req.extensions["timeout"].values()) for req in api.requests] == [{5}, {5}, {4}, {2}]
+    assert all(set(req.extensions["timeout"].values()) == {0.5} for req in api.requests)
     assert result.stats.model_request_count == 4 and result.stats.retry_count == 2
     assert len(tool.calls) == result.stats.tool_execution_count == 1
     assert result.stats.usage.total_tokens == 25 and not result.stats.usage_complete
@@ -505,9 +501,13 @@ def test_cli_demo_investigates_payment_via_sdk(monkeypatch: pytest.MonkeyPatch) 
         return completion({"role": "assistant", "content": diagnosis if matched else "证据不足。"})
 
     api = MockAPI(investigate)
-    monkeypatch.setattr(
-        cli, "OpenAICompatibleClient", lambda: OpenAICompatibleClient(transport=api.transport)
-    )
+    cli = import_module("microsre.cli.app")
+
+    def offline_client(*, settings: LLMSettings) -> OpenAICompatibleClient:
+        """沿用 CLI 传入的配置，仅将 HTTP 传输切到本地模拟服务。"""
+        return OpenAICompatibleClient(settings=settings, transport=api.transport)
+
+    monkeypatch.setattr(cli, "OpenAICompatibleClient", offline_client)
     args = ["ask", question, "--demo", "--verbose", "--max-steps", "5"]
     result = CliRunner().invoke(cli.app, args)
 

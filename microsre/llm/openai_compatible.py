@@ -2,7 +2,6 @@
 
 from collections.abc import Sequence
 from json import JSONDecodeError
-from math import isfinite
 from typing import Self
 
 import httpx
@@ -10,11 +9,10 @@ import openai
 from pydantic import ValidationError
 
 from microsre.agent.messages import Message
-from microsre.config import load_llm_settings
+from microsre.config import LLMSettings, load_llm_settings
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
     LLMConnectionError,
-    LLMError,
     LLMInvalidResponseError,
     LLMRateLimitError,
     LLMServiceError,
@@ -60,15 +58,21 @@ def _quota_exhausted(error: openai.RateLimitError) -> bool:
 class OpenAICompatibleClient:
     """复用一个同步 SDK 客户端，对外只接收和返回 MicroSRE 消息。"""
 
-    def __init__(self, *, transport: httpx.BaseTransport | None = None) -> None:
-        """从 .env 创建客户端。测试时可注入模拟传输层。"""
-        settings = load_llm_settings()
+    def __init__(
+        self,
+        *,
+        settings: LLMSettings | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        """复用调用方传入的配置，未提供时读取当前目录的 .env。"""
+        if settings is None:
+            settings = load_llm_settings()
         self._model = settings.model
-        self._timeout_seconds = settings.timeout_seconds
         self._client = openai.OpenAI(
             api_key=settings.api_key.get_secret_value(),
             base_url=str(settings.base_url),
             timeout=settings.timeout_seconds,
+            # 重试由 AgentLoop 统一调度，避免 SDK 额外请求影响次数和用量统计。
             max_retries=0,
             http_client=httpx.Client(transport=transport, trust_env=False),
         )
@@ -88,19 +92,8 @@ class OpenAICompatibleClient:
         """关闭 SDK 持有的 HTTP 连接池。"""
         self._client.close()
 
-    def chat(
-        self,
-        messages: Sequence[Message],
-        tools: Sequence[ToolDefinition] = (),
-        *,
-        timeout_seconds: float | None = None,
-    ) -> Message:
-        """发送一次非流式请求，按剩余秒数缩短本次超时，不改变客户端默认值。"""
-        timeout = self._timeout_seconds
-        if timeout_seconds is not None:
-            if not isfinite(timeout_seconds) or timeout_seconds <= 0:
-                raise LLMError("模型请求的剩余时间必须为有限正数")
-            timeout = min(timeout, timeout_seconds)
+    def chat(self, messages: Sequence[Message], tools: Sequence[ToolDefinition] = ()) -> Message:
+        """按客户端配置的单次请求超时发送非流式请求，返回助手消息及用量。"""
         payload = message_parameters(messages)
         # SDK 异常可能包含请求和服务端原文，只向调用方提供脱敏后的错误分类。
         try:
@@ -108,7 +101,6 @@ class OpenAICompatibleClient:
                 model=self._model,
                 messages=payload,
                 stream=False,
-                timeout=timeout,
                 # 不带工具时省略这两个字段，保持原有纯文本请求格式。
                 tools=tool_parameters(tools) if tools else openai.omit,
                 tool_choice="auto" if tools else openai.omit,

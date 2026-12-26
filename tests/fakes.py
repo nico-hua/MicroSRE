@@ -21,19 +21,15 @@ class FakeLLM:
         self.replies = iter(replies)
         self.histories: list[list[Message]] = []
         self.tools: list[list[ToolDefinition]] = []
-        self.timeouts: list[float | None] = []
 
     def chat(
         self,
         messages: Sequence[Message],
         tools: Sequence[ToolDefinition],
-        *,
-        timeout_seconds: float | None = None,
     ) -> Message:
         """在返回回复前记录输入，避免后续追加消息影响早期断言。"""
         self.histories.append(deepcopy(list(messages)))
         self.tools.append(deepcopy(list(tools)))
-        self.timeouts.append(timeout_seconds)
         reply = next(self.replies, None)
         if reply is None:
             raise AssertionError("发生了预期之外的模型调用")

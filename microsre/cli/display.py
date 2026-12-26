@@ -1,4 +1,4 @@
-"""安全展示最终回答和已完成调查的调用记录。"""
+"""在命令行展示最终回答、脱敏调用记录和执行统计。"""
 
 import re
 from typing import get_args
@@ -9,7 +9,37 @@ from rich.table import Table
 from rich.text import Text
 
 from microsre.agent.messages import AgentResult, ToolCall, ToolResult
+from microsre.config import CONFIG_KEYS
+from microsre.llm.exceptions import (
+    LLMAuthenticationError,
+    LLMConfigurationError,
+    LLMConnectionError,
+    LLMError,
+    LLMInvalidResponseError,
+    LLMRateLimitError,
+    LLMServiceError,
+    LLMTimeoutError,
+    LLMUnsupportedToolError,
+)
 from microsre.tools.demo import ServiceName
+
+
+def format_model_error(error: LLMError) -> str:
+    """将异常类型映射为安全提示，避免回显服务响应或其他敏感内容。"""
+    if isinstance(error, LLMConfigurationError):
+        keys = "、".join(key for key in CONFIG_KEYS if key in str(error))
+        if keys:
+            return f"配置错误，请检查当前目录 .env 中的 {keys}。"
+        return "配置错误，请检查当前目录的 .env 文件。"
+    return {
+        LLMAuthenticationError: "模型认证失败，请检查密钥和访问权限。",
+        LLMConnectionError: "无法连接模型服务，请检查服务地址和网络。",
+        LLMTimeoutError: "模型请求超时，请检查服务状态或调整 LLM_TIMEOUT_SECONDS。",
+        LLMRateLimitError: "模型服务限流或额度不足，请稍后再试或检查额度。",
+        LLMServiceError: "模型服务请求失败，请检查模型名称与服务状态。",
+        LLMInvalidResponseError: "模型响应无效，请检查服务的协议兼容性。",
+        LLMUnsupportedToolError: "模型返回了不支持的工具调用协议。",
+    }.get(type(error), "模型调用失败，请检查服务配置。")
 
 
 def format_answer(answer: str) -> str:

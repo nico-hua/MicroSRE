@@ -4,7 +4,17 @@ import pytest
 
 from microsre.agent.messages import AgentResult, Message, ToolCall, ToolResult
 from microsre.agent.stats import ExecutionStats, TokenUsage
-from microsre.display import format_answer, show_trace
+from microsre.cli.display import format_answer, format_model_error, show_trace
+from microsre.llm.exceptions import LLMConfigurationError, LLMConnectionError
+
+
+def test_model_errors_only_display_known_configuration_keys() -> None:
+    """配置错误仅显示已知字段名，其他错误只显示预设提示。"""
+    detail = "LLM_MODEL=private-marker"
+    config_error = format_model_error(LLMConfigurationError(detail))
+    assert "LLM_MODEL" in config_error and "private-marker" not in config_error
+    connection_error = format_model_error(LLMConnectionError(detail))
+    assert "连接" in connection_error and "private-marker" not in connection_error
 
 
 def test_trace_pairs_by_id_within_each_round(capsys: pytest.CaptureFixture[str]) -> None:

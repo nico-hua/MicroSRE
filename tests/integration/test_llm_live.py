@@ -3,6 +3,7 @@
 import pytest
 
 from microsre.agent.loop import AgentLoop
+from microsre.config import load_llm_settings
 from microsre.llm.openai_compatible import OpenAICompatibleClient
 from tests.fakes import FakeTool
 
@@ -12,8 +13,10 @@ def test_live_text_answer(pytestconfig: pytest.Config) -> None:
     if not pytestconfig.getoption("--run-llm-live"):
         pytest.skip("未启用 --run-llm-live")
 
-    with OpenAICompatibleClient() as client:
-        result = AgentLoop(llm=client).run("请用一句话介绍微服务架构。")
+    settings = load_llm_settings()
+    with OpenAICompatibleClient(settings=settings) as client:
+        agent = AgentLoop(llm=client, max_retries=settings.max_retries)
+        result = agent.run("请用一句话介绍微服务架构。")
 
     assert result.stop_reason == "final_answer"
     assert result.final_answer and result.final_answer.strip()
@@ -27,8 +30,10 @@ def test_live_function_calling(pytestconfig: pytest.Config) -> None:
 
     log = "Redis connection refused"
     tool = FakeTool({"payment": log})
-    with OpenAICompatibleClient() as client:
-        result = AgentLoop(llm=client, tools=[tool], max_steps=2).run(
+    settings = load_llm_settings()
+    with OpenAICompatibleClient(settings=settings) as client:
+        agent = AgentLoop(llm=client, tools=[tool], max_steps=2, max_retries=settings.max_retries)
+        result = agent.run(
             "请先调用一次 query_logs，参数 service 为 payment。"
             "收到结果后直接回答，原样引用日志并简述支付服务遇到的问题。"
         )

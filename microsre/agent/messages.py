@@ -6,12 +6,11 @@ from pydantic import BaseModel, Field, JsonValue, model_validator
 
 from microsre.agent.stats import ExecutionStats, TokenUsage
 
-StopReason = Literal["final_answer", "max_steps", "max_tool_calls", "max_tokens", "timeout"]
+StopReason = Literal["final_answer", "max_steps"]
 ToolErrorCode = Literal[
     "unknown_tool",
     "invalid_arguments",
     "execution_error",
-    "budget_exceeded",
     "duplicate_call",
     "tool_timeout",
 ]
