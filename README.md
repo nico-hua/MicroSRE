@@ -174,11 +174,21 @@ python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_las
 
 ## 微服务实验环境
 
-[lab/](lab/) 用 Docker Compose 启动 Gateway、Order、Payment、PostgreSQL 和 Redis。可以结账、查单、重放请求，用 Prometheus 观察错误率与延迟，再通过 OpenTelemetry Collector 和 Tempo 追踪一笔请求经过的服务与存储操作。Payment 只模拟支付，不扣款。**Agent 尚未接入实验环境**，启停容器不会改变内置样本。
+[lab/](lab/) 用 Docker Compose 启动 Gateway、Order、Payment、PostgreSQL 和 Redis。可以结账、查单、重放请求，在 Grafana 中对照 Prometheus 指标、Loki 业务日志和 Tempo 调用链，定位单笔请求失败的环节。Payment 只模拟支付，不扣款。**Agent 尚未接入实验环境**，启停容器不会改变内置样本。
 
 在仓库根目录打开 PowerShell，启动 Docker，使用支持 `--wait` 的 Docker Compose。第一次运行时用 Python 在已忽略的 `lab/.env` 中生成随机数据库密码。后续沿用该文件，不要提交、展示或覆盖它。
 
-Gateway、Prometheus 和 Tempo 查询接口只绑定 `127.0.0.1`，默认端口依次为 18080、9090 和 3200。如有冲突，启动前可在当前窗口设置 `$env:LAB_GATEWAY_PORT`、`$env:LAB_PROMETHEUS_PORT` 或 `$env:LAB_TEMPO_PORT`。Compose 默认启用追踪，可在启动前设置 `$env:LAB_TRACING_ENABLED = 'false'` 关闭应用追踪。
+下列端口只绑定 `127.0.0.1`。如有冲突，在启动前设置对应的环境变量，并替换下文链接中的端口。Grafana 允许匿名查看和查询，仅限本机实验使用。
+
+| 服务 | 默认端口 | 环境变量 |
+| --- | ---: | --- |
+| Gateway | 18080 | `LAB_GATEWAY_PORT` |
+| Grafana | 3000 | `LAB_GRAFANA_PORT` |
+| Prometheus | 9090 | `LAB_PROMETHEUS_PORT` |
+| Loki | 3100 | `LAB_LOKI_PORT` |
+| Tempo | 3200 | `LAB_TEMPO_PORT` |
+
+Compose 默认通过 OpenTelemetry Collector 导出业务日志和调用链。启动前可分别设置 `$env:LAB_LOGS_ENABLED = 'false'` 或 `$env:LAB_TRACING_ENABLED = 'false'` 关闭对应导出。关闭追踪后仍能按 `request_id` 关联日志。关闭日志导出后仍保留容器标准输出。
 
 ```powershell
 if (-not (Test-Path -LiteralPath lab/.env)) {
@@ -203,6 +213,8 @@ Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
 
 结账和查单都应返回 `paid`。保持 `$checkout` 不变，再执行 `Invoke-RestMethod @checkout` 应得到相同的订单号和支付号。继续在同一窗口[验证重复支付与冲突](docs/LAB.md#验证重复支付与冲突)或[复现依赖故障](docs/LAB.md#按请求标识定位故障)。
 
+打开 [MicroSRE Overview](http://127.0.0.1:3000/d/microsre-overview/microsre-overview)，按服务对照 QPS、5xx 比例、P95 延迟和依赖错误。正常请求可在 [Explore](http://127.0.0.1:3000/explore) 中选择 Loki，用 [LogQL 示例](docs/LAB.md#logql-示例)查找。发生错误时，展开仪表盘底部的日志，点击「查看调用链」，再从目标 Span 回查同一服务的日志。详见 [Grafana 关联查询](docs/LAB.md#grafana-关联查询)。
+
 Prometheus 每 5 秒抓取三个应用的 `/metrics`。在[目标页](http://127.0.0.1:9090/targets)确认三个目标均为 `UP`，再到[查询页](http://127.0.0.1:9090/query)执行[监控示例](docs/LAB.md#prometheus-监控)。若已改端口，请替换链接中的 9090。`UP` 只说明能抓取指标，依赖故障时仍要查看业务错误率。
 
 启用追踪后，从 Gateway 结账日志复制 `trace_id`，通过 Tempo 的 `GET /api/traces/{trace_id}` 回查调用树。首次启动请先等 [Tempo 就绪](http://127.0.0.1:3200/ready)，批量导出也需要几秒。可直接使用[PowerShell 查询示例](docs/LAB.md#从日志查询-tempo)查看每一跳的父节点、耗时和错误类型。
@@ -213,7 +225,7 @@ Prometheus 每 5 秒抓取三个应用的 `/metrics`。在[目标页](http://127
 python -m lab.traffic --port $port --rps 5 --duration 60
 ```
 
-实验结束后执行以下命令。PostgreSQL 订单、Prometheus 指标和 Tempo 追踪数据分别保留在独立命名卷中，Redis 的临时回执会丢失。
+实验结束后执行以下命令。PostgreSQL 订单、Prometheus 指标、Loki 日志和 Tempo 追踪数据分别保留在独立命名卷中。日志和追踪的保留期均为 24 小时。Redis 的临时回执会丢失。
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml down

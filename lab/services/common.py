@@ -1,10 +1,7 @@
 """复用服务生命周期、请求日志和两跳 HTTP 调用的错误处理。"""
 
-import json
-import logging
 import os
 import re
-import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
@@ -15,10 +12,11 @@ from uuid import UUID, uuid4
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+from opentelemetry.trace import INVALID_SPAN, Span
 from pydantic import AnyHttpUrl, ValidationError
 from starlette.middleware.base import RequestResponseEndpoint
 
-from lab.services import tracing
+from lab.services import logs, tracing
 from lab.services.metrics import ServiceMetrics
 from lab.services.models import (
     CheckoutRequest,
@@ -30,11 +28,6 @@ from lab.services.models import (
     PaymentResult,
     ReceiptStore,
 )
-
-logger = logging.getLogger("lab.requests")
-logger.setLevel(logging.INFO)
-if not logger.handlers:
-    logger.addHandler(logging.StreamHandler(sys.stdout))
 
 
 def _base_url(service: str) -> str:
@@ -74,11 +67,13 @@ def create_service(
             if storage_factory is not None:
                 app.state.store = await stack.enter_async_context(storage_factory())
             await stack.enter_async_context(tracing.open_tracing(app))
+            await stack.enter_async_context(logs.open_logs(app))
             yield
 
     app = FastAPI(title=name, lifespan=lifespan)
     app.state.downstream = downstream
     app.state.tracer_provider = None
+    app.state.logger_provider = None
     metrics = ServiceMetrics(name)
     app.add_api_route("/metrics", metrics.scrape, methods=["GET"], include_in_schema=False)
 
@@ -104,6 +99,7 @@ def create_service(
         request.state.diagnostics = {}
         status = 500
         route = metrics.begin_request(request)
+        span: Span = INVALID_SPAN
         try:
             with tracing.server_span(request, route) as span:
                 try:
@@ -120,6 +116,7 @@ def create_service(
             elapsed = perf_counter() - started
             if route is not None:
                 metrics.finish_request(request.method, route, status, elapsed)
+                request.state.diagnostics["route"] = route
             record = {
                 "timestamp": datetime.now(UTC).isoformat(),
                 "service": name,
@@ -130,7 +127,7 @@ def create_service(
                 "duration_ms": round(elapsed * 1000, 3),
                 **request.state.diagnostics,
             }
-            logger.info(json.dumps(record, ensure_ascii=False))
+            logs.write_request(app, record, span)
 
     @app.get("/health")
     async def health() -> Health:

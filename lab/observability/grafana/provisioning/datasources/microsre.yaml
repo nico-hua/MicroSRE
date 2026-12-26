@@ -1,0 +1,45 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 5s
+
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    editable: false
+    jsonData:
+      derivedFields:
+        - name: TraceID
+          matcherRegex: '"trace_id"\s*:\s*"([0-9a-f]{32})"'
+          datasourceUid: tempo
+          # 第二个 $ 保留 Grafana 运行时变量，防止在加载配置时展开。
+          url: '$${__value.raw}'
+          urlDisplayLabel: 查看调用链
+
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    editable: false
+    jsonData:
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: -5s
+        spanEndTimeShift: 5s
+        tags:
+          - key: service.name
+            value: service_name
+        # 同服务的 CLIENT Span 也应能查到这次请求唯一的 SERVER 日志。
+        filterByTraceID: true
+        filterBySpanID: false

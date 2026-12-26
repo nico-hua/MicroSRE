@@ -17,6 +17,12 @@ def tracing_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LAB_TRACING_ENABLED", "false")
 
 
+@pytest.fixture(autouse=True)
+def logs_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """默认只写本地日志，禁止宿主机环境意外启用 OTLP 日志请求。"""
+    monkeypatch.setenv("LAB_LOGS_ENABLED", "false")
+
+
 @pytest_asyncio.fixture
 async def lab(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Lab]:
     """使用各服务自己的生命周期和 HTTP 客户端，仅替换网络传输层。"""

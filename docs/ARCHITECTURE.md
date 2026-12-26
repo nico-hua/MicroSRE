@@ -247,26 +247,36 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 
 [微服务实验环境](LAB.md)位于独立的 [lab/](../lab/) 目录。Gateway 把结账和查单请求转给 Order。结账时 Order 先将订单写入 PostgreSQL，再通过 HTTP 请求 Payment 模拟支付。查单只读 PostgreSQL。三个 FastAPI 服务使用 `X-Request-ID` 关联每一跳的 JSON 日志。
 
-Gateway、[Prometheus](LAB.md#prometheus-监控) 和 [Tempo 查询接口](LAB.md#分布式追踪)仅在宿主机回环地址发布端口。Prometheus 每 5 秒抓取三个应用的 `/metrics`。应用中间件按路由模板统计业务请求，存储异常只在直接访问依赖的服务计数。
+Gateway、Prometheus、Tempo、Loki 和 Grafana 仅在宿主机回环地址发布端口。PostgreSQL 和 Redis 仍分别位于独立内部网络，监控组件无需访问数据库。
 
 Order 按可选的 `Idempotency-Key` 复用订单，Payment 用 Redis 按订单号临时去重。两者之间没有分布式事务。支付结果未知时订单保留 `pending`，允许同键手动重试。Redis 记录过期或丢失后，无法保证重试得到原支付号。详见[结账与重试](LAB.md#一次结账如何完成)。
 
-### 追踪数据流
+### 可观测性数据流
 
 ```mermaid
 flowchart LR
-    G[Gateway] -->|traceparent| O[Order]
-    O -->|traceparent| P[Payment]
-    G -.->|OTLP HTTP| C[OpenTelemetry Collector]
-    O -.->|OTLP HTTP| C
-    P -.->|OTLP HTTP| C
-    C -->|OTLP gRPC| T[Tempo]
-    T --> V[(tempodata)]
-    Q[宿主机] -->|按 trace_id 查询| T
+    subgraph Apps[实验服务]
+        G[Gateway] -->|traceparent| O[Order]
+        O -->|traceparent| P[Payment]
+    end
+    Apps -->|JSON 请求日志| S[stdout]
+    Apps -->|OTLP HTTP| C[OpenTelemetry Collector]
+    C -->|logs · OTLP HTTP| L[(Loki)]
+    C -->|traces · OTLP gRPC| T[(Tempo)]
+    M[(Prometheus)] -->|每 5 秒抓取 /metrics| Apps
+    D[Grafana] -->|PromQL| M
+    D -->|LogQL| L
+    D -->|trace_id| T
 ```
 
-每个 FastAPI 应用在生命周期内独立管理 [OpenTelemetry SDK](../lab/services/tracing.py)，用 `service.name` 区分服务。业务路由的入站请求创建 SERVER Span，下游 HTTP 和存储操作按实际执行路径创建 CLIENT Span。HTTP 客户端把当前 CLIENT 的上下文注入 `traceparent`，下游从请求头恢复父子关系。并发请求在各自的上下文中执行。
+三个应用共用[请求中间件](../lab/services/common.py)。它在请求开始时匹配业务路由模板，结束时复用状态码和本跳耗时。健康检查、指标抓取和未匹配请求保留 stdout 日志，不进入业务指标、日志导出或追踪。
 
-`BatchSpanProcessor` 在后台导出，Collector 用有界队列向单体 Tempo 批量转发。OTLP 接收端口仅在 Compose 内部可达。追踪后端故障可能造成缺失的 Span，业务和 Prometheus 抓取可独立运行。先用指标确定异常接口和时段，再用[请求日志](LAB.md#按请求标识定位故障)中的 `trace_id` 回查调用树。
+- [指标](LAB.md#prometheus-监控)以服务和路由模板为统计维度。只有直接捕获存储异常的服务才记录依赖错误。请求标识和追踪标识不进入指标标签。
+- [追踪](../lab/services/tracing.py)为业务入站请求创建 SERVER Span，为实际发生的下游 HTTP 和存储操作创建 CLIENT Span。HTTP 客户端把当前 CLIENT 的上下文注入 `traceparent`，下游从请求头恢复父子关系。并发请求在各自的上下文中执行。
+- [日志](../lab/services/logs.py)复用写到 stdout 的同一条 JSON。此时 SERVER Span 已结束，导出时显式关联本跳 SERVER 上下文，使 OTLP 和日志正文中的 `trace_id`、`span_id` 一致。Loki 仅将资源属性 `service.name` 映射为索引标签 `service_name`，按请求或订单查询时再解析 JSON。
+
+每个应用在 `lifespan` 中独立管理 `LoggerProvider` 和 `TracerProvider`。两种信号可分别关闭，各自后台批量导出。Collector 在内部网络接收 OTLP，用独立的发送队列和有限重试分别转发到 Loki 和 Tempo。故障持续时可能丢失记录，业务处理和 Prometheus 抓取仍可独立运行。
+
+[Grafana](LAB.md#grafana-关联查询) 直接查询三个后端。先用指标确定服务、接口和异常时段，再从该时段的错误日志按 `trace_id` 跳到 Tempo。选中 Span 后，可按服务名和同一 `trace_id` 回查 Loki 中的本跳请求日志。
 
 实验服务与 Agent 互不导入。内置工具继续读取固定样本，样本中的 Redis 连接错误与实验容器状态无关。

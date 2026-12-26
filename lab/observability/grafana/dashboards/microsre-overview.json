@@ -1,0 +1,152 @@
+{
+  "uid": "microsre-overview",
+  "title": "MicroSRE Overview",
+  "description": "先检查抓取状态，按服务对照最近 30 秒内的请求和直接依赖错误，再从失败日志打开调用链。",
+  "schemaVersion": 41,
+  "editable": false,
+  "time": { "from": "now-15m", "to": "now" },
+  "refresh": "10s",
+  "templating": {
+    "list": [
+      {
+        "name": "service",
+        "label": "服务",
+        "type": "custom",
+        "query": "gateway,order,payment",
+        "multi": true,
+        "includeAll": true,
+        "allValue": "gateway|order|payment",
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "服务抓取状态",
+      "description": "只表示最近一次 /metrics 抓取结果。即使抓取正常，业务请求也可能失败。",
+      "type": "stat",
+      "gridPos": { "x": 0, "y": 0, "w": 24, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"microsre\", instance=~\"(${service:regex}):8000\"}",
+          "instant": true,
+          "range": false,
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "抓取失败", "color": "red" },
+                "1": { "text": "抓取正常", "color": "green" }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": { "graphMode": "none", "textMode": "value_and_name", "colorMode": "background" }
+    },
+    {
+      "id": 2,
+      "title": "各接口 QPS",
+      "description": "统计每秒完成的请求数。与客户端流量对照时只选 gateway，避免跨服务重复计数。",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service, method, route) (rate(microsre_http_requests_total{service=~\"${service:regex}\"}[30s]))",
+          "legendFormat": "{{service}} · {{method}} {{route}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps", "min": 0 }, "overrides": [] },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 3,
+      "title": "HTTP 5xx 错误率",
+      "description": "只显示有请求的接口。没有 5xx 序列时按 0% 显示，首次出现的错误可能还没有足够样本计算速率。",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * (\n  sum by (service, method, route) (rate(microsre_http_requests_total{service=~\"${service:regex}\", status_code=~\"5..\"}[30s]))\n  or 0 * sum by (service, method, route) (rate(microsre_http_requests_total{service=~\"${service:regex}\"}[30s]))\n) / (sum by (service, method, route) (rate(microsre_http_requests_total{service=~\"${service:regex}\"}[30s])) > 0)",
+          "legendFormat": "{{service}} · {{method}} {{route}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100 }, "overrides": [] },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 4,
+      "title": "P95 请求延迟",
+      "description": "按各接口的服务端直方图估算，包含失败请求。没有请求时留空。",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95,\n  sum by (service, method, route, le) (rate(microsre_http_request_duration_seconds_bucket{service=~\"${service:regex}\"}[30s]))\n) and (sum by (service, method, route) (rate(microsre_http_request_duration_seconds_count{service=~\"${service:regex}\"}[30s])) > 0)",
+          "legendFormat": "{{service}} · {{method}} {{route}}"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s", "min": 0 }, "overrides": [] },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 5,
+      "title": "PostgreSQL 与 Redis 依赖错误频率",
+      "description": "只计直接依赖的超时与不可用。Order 和 Payment 有请求但无错误序列时补零。Gateway 没有直接存储依赖。",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(microsre_dependency_errors_total{service=\"order\", dependency=\"postgresql\"}[30s])) or vector(0))\nand (sum(rate(microsre_http_requests_total{service=\"order\", service=~\"${service:regex}\"}[30s])) > 0)",
+          "legendFormat": "order · PostgreSQL"
+        },
+        {
+          "refId": "B",
+          "expr": "(sum(rate(microsre_dependency_errors_total{service=\"payment\", dependency=\"redis\"}[30s])) or vector(0))\nand (sum(rate(microsre_http_requests_total{service=\"payment\", service=~\"${service:regex}\"}[30s])) > 0)",
+          "legendFormat": "payment · Redis"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "suffix:次/秒", "min": 0 }, "overrides": [] },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 6,
+      "title": "最近业务错误日志",
+      "description": "显示 HTTP 4xx 和 5xx。展开一行，点击 TraceID 旁的「查看调用链」，按各跳 error_code 区分直接依赖异常和下游错误传播。",
+      "type": "logs",
+      "gridPos": { "x": 0, "y": 20, "w": 24, "h": 11 },
+      "datasource": { "type": "loki", "uid": "loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service_name=~\"${service:regex}\"} | json status_code=\"status_code\" | status_code >= 400 | __error__=\"\"",
+          "queryType": "range",
+          "maxLines": 100
+        }
+      ],
+      "options": {
+        "enableLogDetails": true,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      }
+    }
+  ]
+}

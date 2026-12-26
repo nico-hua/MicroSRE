@@ -7,8 +7,9 @@
 - Phase 3.3 新增[本机流量工具](LAB.md#本机流量工具)，支持限速、并发控制和分接口统计。
 - Phase 3.4 接入 [Prometheus](LAB.md#prometheus-监控)。Redis 停启演练中结账 5xx 比例为 0% → 100% → 0%，查单正常，三个抓取目标始终可用。
 - Phase 3.5 接入 [OpenTelemetry 和 Tempo](LAB.md#分布式追踪)。根据日志回查结账链，正常和恢复后均为 8 个 Span，Redis 超时链有 7 个，未发生订单回写。
-- 5 RPS 演练中验证 Collector 停机时业务和指标正常。另停 Tempo 验证 50 次请求全部成功。
-- Agent 432 项和实验环境 131 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
+- Phase 3.6 接入 [Loki 和 Grafana](LAB.md#grafana-关联查询)。实测结账三跳、查单两跳，完成错误日志与 Tempo 调用链的双向跳转。
+- 5 RPS 演练中，Loki 和 Grafana 同时停机时业务、指标、追踪正常。单独停止 Collector 时业务和指标正常。另停 Tempo 验证 50 次请求全部成功。
+- Agent 432 项和实验环境 137 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
 
 ## 2026-12-26
 

@@ -11,6 +11,18 @@ processors:
     send_batch_max_size: 512
 
 exporters:
+  otlphttp/loki:
+    endpoint: http://loki:3100/otlp
+    timeout: 3s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 128
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 5s
+      max_elapsed_time: 30s
   otlp/tempo:
     endpoint: tempo:4317
     tls:
@@ -28,6 +40,10 @@ exporters:
 
 service:
   pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/loki]
     traces:
       receivers: [otlp]
       processors: [batch]

@@ -1,6 +1,6 @@
 # 微服务实验环境设计
 
-结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。用[本机流量工具](#本机流量工具)产生请求，在 [Prometheus](#prometheus-监控) 中观察错误率和延迟，再用[分布式追踪](#分布式追踪)定位单笔结账失败的环节。Payment 不扣款，实验无需模型。实验服务与 Agent 互不导入，容器故障不会改变 Agent 的[内置样本](../microsre/tools/builtin/data.py)。
+结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。用[本机流量工具](#本机流量工具)产生请求，在 [Grafana](#grafana-关联查询) 中从 Prometheus 的错误率和延迟找到异常时段，再从 Loki 的错误日志进入 Tempo，定位单笔结账失败的环节。Payment 不扣款，实验无需模型。实验服务与 Agent 互不导入，容器故障不会改变 Agent 的[内置样本](../microsre/tools/builtin/data.py)。
 
 ## 启动与数据保留
 
@@ -10,11 +10,20 @@
 - [Compose](../lab/compose.yaml) 在空的 `pgdata` 命名卷上初始化 PostgreSQL，并执行 [orders.sql](../lab/sql/orders.sql)。重启或重建容器会复用已有数据，修改 SQL 或密码文件不会自动修改现有数据库。
 - Prometheus 在独立的 `promdata` 命名卷中保存抓取历史。应用进程重启会重置自身计数器，Prometheus 中的历史样本仍在。
 - Tempo 使用独立的 `tempodata` 命名卷保存追踪数据，块保留期为 24 小时。过期数据由后台任务清理。
+- Loki 在 `lokidata` 命名卷中保存日志，保留期为 24 小时。Compactor 在后台清理过期数据，磁盘空间不会立即释放。
 - Redis 关闭快照和追加日志，数据只驻留内存。停止 Redis 会丢失所有临时回执，以下故障实验只应在本地实验环境执行。
 
 ## 服务拓扑与部署
 
-三个应用共用 [Dockerfile](../lab/Dockerfile) 和[实验依赖](../lab/requirements.txt)，由 Uvicorn 加载各模块的 `app`，在容器内监听 8000。Gateway、Prometheus 和 Tempo 查询接口仅绑定宿主机 `127.0.0.1`，默认端口依次为 18080、9090 和 3200。可在启动前分别设置 `LAB_GATEWAY_PORT`、`LAB_PROMETHEUS_PORT` 和 `LAB_TEMPO_PORT`。
+三个应用共用 [Dockerfile](../lab/Dockerfile) 和[实验依赖](../lab/requirements.txt)，由 Uvicorn 加载各模块的 `app`，在容器内监听 8000。对外端口仅绑定宿主机 `127.0.0.1`。如有冲突，在启动 Compose 前设置对应变量，容器之间的地址保持不变。
+
+| 本机入口 | 默认端口 | 端口变量 |
+| --- | ---: | --- |
+| Gateway | 18080 | `LAB_GATEWAY_PORT` |
+| [Prometheus](http://127.0.0.1:9090/query) | 9090 | `LAB_PROMETHEUS_PORT` |
+| [Tempo 就绪检查](http://127.0.0.1:3200/ready) | 3200 | `LAB_TEMPO_PORT` |
+| [Loki 就绪检查](http://127.0.0.1:3100/ready) | 3100 | `LAB_LOKI_PORT` |
+| [Grafana 概览](http://127.0.0.1:3000/d/microsre-overview/microsre-overview) | 3000 | `LAB_GRAFANA_PORT` |
 
 | 服务 | 接口或地址 | 职责 |
 | --- | --- | --- |
@@ -24,10 +33,12 @@
 | PostgreSQL | `postgres:5432`，镜像 `postgres:17.12-bookworm` | 在内部网络 `orders` 为 Order 保存订单 |
 | Redis | `redis:6379`，镜像 `redis:7.4-alpine` | 在内部网络 `payments` 为 Payment 缓存回执 |
 | Prometheus | `prometheus:9090`，镜像 `prom/prometheus:v3.5.1` | 在默认网络抓取三个应用的 `/metrics`，不接入 `orders` 或 `payments` 网络 |
-| [OpenTelemetry Collector](../lab/observability/otel-collector/config.yaml) | `otel-collector:4318`，镜像 `otel/opentelemetry-collector:0.137.0` | 接收应用导出的 OTLP/HTTP 数据，批量转发给 Tempo |
+| [OpenTelemetry Collector](../lab/observability/otel-collector/config.yaml) | `otel-collector:4318`，镜像 `otel/opentelemetry-collector:0.137.0` | 接收 OTLP/HTTP，分别转发追踪到 Tempo、业务日志到 Loki |
 | [Tempo](../lab/observability/tempo/tempo.yaml) | `tempo:4317` 接收 OTLP/gRPC，`tempo:3200` 提供查询 | 镜像 `grafana/tempo:2.9.0`，单体运行，使用本地存储 |
+| [Loki](../lab/observability/loki/loki.yaml) | `loki:3100`，镜像 `grafana/loki:3.5.7` | 单体运行，通过 OTLP/HTTP 接收业务日志，支持 LogQL 查询 |
+| [Grafana](../lab/observability/grafana/) | `grafana:3000`，镜像 `grafana/grafana:12.3.1` | 自动加载三个数据源和 MicroSRE Overview 仪表盘 |
 
-应用启动时等待直接业务依赖健康，无需等待追踪后端。运行中，应用的 `GET /health` 只检查本进程能否响应。即使支付或查单失败，Gateway 仍可返回 `{"service":"gateway","status":"ok"}`。
+应用启动时等待直接业务依赖健康，无需等待监控、日志、追踪或展示组件。运行中，应用的 `GET /health` 只检查本进程能否响应。即使支付或查单失败，Gateway 仍可返回 `{"service":"gateway","status":"ok"}`。
 
 ## 一次结账如何完成
 
@@ -130,7 +141,7 @@ docker compose --env-file lab/.env -f lab/compose.yaml exec -T redis redis-cli T
 
 每次 HTTP 请求使用独立的 `X-Request-ID`，用于关联各跳日志。可传 1 至 128 个英文字母、数字或 `._:-` 字符。缺失或无效时生成 UUID。各服务向下转发并在响应头回传。重试时可改变请求标识，同时保持幂等键不变。
 
-每次请求结束都输出 JSON 日志。按 `request_id` 对照 `timestamp`（UTC）、`service`、`method`、`path`、`status_code` 和 `duration_ms`。上游耗时已包含等待下游的时间。通过 `downstream` 和 `downstream_status` 追踪 HTTP 调用，再看 `dependency` 和 `error_code` 识别依赖故障。用 `order_id` 关联同一订单的不同尝试，避免将幂等键写入日志。
+每次请求结束都输出 JSON 日志。按 `request_id` 对照 `timestamp`（UTC）、`service`、`method`、`path`、`status_code` 和 `duration_ms`。业务请求还记录与指标一致的 `route` 模板。上游耗时已包含等待下游的时间。通过 `downstream` 和 `downstream_status` 追踪 HTTP 调用，再看 `dependency` 和 `error_code` 识别依赖故障。用 `order_id` 关联同一订单的不同尝试，避免将幂等键写入日志。
 
 启用追踪后，同一调用链各跳的业务日志共享 `trace_id`，每跳的 `span_id` 对应本服务接收请求的 SERVER Span。用 `request_id` 筛选日志，用 `trace_id` [查询 Tempo](#分布式追踪)。两个追踪标识都不作为 Prometheus 标签。
 
@@ -195,7 +206,7 @@ Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
 docker compose --env-file lab/.env -f lab/compose.yaml down
 ```
 
-上述命令移除容器和网络，保留 `pgdata`、`promdata` 和 `tempodata`。不要加 `-v`，它会删除实验订单、监控历史和追踪数据。要验证持久化，在同一窗口重新启动并查原订单。
+上述命令移除容器和网络，保留 `pgdata`、`promdata`、`tempodata` 和 `lokidata`。不要加 `-v`，它会删除实验订单、监控历史、追踪和日志数据。要验证持久化，在同一窗口重新启动并查原订单。
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml up -d --wait
@@ -207,7 +218,7 @@ docker compose --env-file lab/.env -f lab/compose.yaml down
 
 按 [README](../README.md#微服务实验环境) 启动后，Compose 默认开启追踪。要关闭应用埋点，设置 `$env:LAB_TRACING_ENABLED = 'false'` 并重新执行启动命令。恢复时改为 `'true'` 后再次启动。直接运行 Python 服务时，未设置开关则关闭追踪。
 
-一次请求及其子调用组成一条 Trace，每个 Span 记录其中一次操作。OTLP（OpenTelemetry 协议）接收端口只在 Compose 内部使用。[追踪数据流](ARCHITECTURE.md#追踪数据流)分两跳。
+一次请求及其子调用组成一条 Trace，每个 Span 记录其中一次操作。OTLP（OpenTelemetry 协议）接收端口只在 Compose 内部使用。[可观测性数据流](ARCHITECTURE.md#可观测性数据流)中的追踪导出分两跳。
 
 1. 各服务的 [OpenTelemetry SDK](../lab/services/tracing.py) 默认全量采样。`BatchSpanProcessor` 最多缓存 2048 条 Span，每秒或满 256 条时在后台导出，退出时刷新队列。Compose 将 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 设为 `http://otel-collector:4318/v1/traces`。
 2. Collector 每秒或满 256 条触发转发，单批上限 512 条，发送队列容量为 128 批。Tempo 不可用时，单批重试时间上限为 30 秒。队列满或重试耗尽时可能丢失追踪数据，业务请求无需等待导出。
@@ -279,6 +290,60 @@ Get-LabTrace $traceId | Format-Table -AutoSize -Wrap
 按 `Parent` 与 `Id` 配对，每条业务日志的 `span_id` 应与对应服务的 SERVER 标识一致。查单时，Gateway 的入站和出站节点都叫 `GET /orders/{order_id}`，可通过 `Kind` 区分 SERVER 和 CLIENT。`Ms` 为该操作的起止时间差，父节点耗时已包含等待子调用的时间。
 
 新请求可能暂时返回 404 或缺少部分 Span，等待几秒后用同一 `trace_id` 重查。持续缺失时检查开关及 Collector、Tempo 的运行状态，单凭缺失的 Span 无法判断该操作是否执行。
+
+## Loki 业务日志
+
+Compose 默认开启日志导出。启动前设置 `$env:LAB_LOGS_ENABLED = 'false'` 并重新执行启动命令可单独关闭导出，恢复时改为 `'true'`。直接运行 Python 服务时默认关闭导出。该开关与 `LAB_TRACING_ENABLED` 独立，关闭追踪后仍能按 `request_id` 查日志，但新请求没有可跳转的追踪标识。
+
+[日志模块](../lab/services/logs.py)将一条请求记录序列化一次，所有请求都写 stdout。只有命中业务路由的请求才把同一条 JSON 交给 OpenTelemetry，包括校验失败和服务异常。导出时将 5xx 标为 `ERROR`，4xx 标为 `WARN`，其余响应标为 `INFO`。`/health`、`/metrics`、文档页和未匹配请求只留在本地。日志不记录请求正文、查询串、凭据、幂等键和原始异常。
+
+应用独立管理 `LoggerProvider`，后台队列最多容纳 2048 条日志，每秒或满 256 条触发批量导出，退出时刷新并释放资源。SDK 通过 `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` 向 `http://otel-collector:4318/v1/logs` 发送，超时为 2 秒。Collector 的 `logs` 管道通过 OTLP/HTTP 写入 `http://loki:3100/otlp/v1/logs`，发送队列上限为 128 批，单次超时 3 秒，重试窗口 30 秒。持续故障可能导致日志丢失。
+
+### LogQL 示例
+
+在 [Grafana Explore](http://127.0.0.1:3000/explore) 选择 **Loki** 和 **Code**，选中覆盖请求的时间段，逐条运行以下查询。Loki 仅将资源属性 `service.name` 映射为索引标签 `service_name`。先按服务缩小范围，再解析 JSON 正文。请求标识、订单号、原始路径和追踪标识均不建索引。
+
+分别按路由模板筛选 Gateway 的结账和查单请求。
+
+```logql
+{service_name="gateway"} | json route="route" | route="/checkout"
+```
+
+```logql
+{service_name="gateway"} | json route="route" | route="/orders/{order_id}"
+```
+
+从其中一条日志复制 `request_id` 或 `trace_id`，替换下面引号中的占位值。将 JSON 中的 `trace_id` 提取为 `tid`，避免和 OTLP 结构化元数据同名。
+
+```logql
+{service_name=~"gateway|order|payment"} | json rid="request_id" | rid="替换为完整请求标识"
+```
+
+```logql
+{service_name=~"gateway|order|payment"} | json tid="trace_id" | tid="替换为32位追踪标识"
+```
+
+分别查 Payment 直接访问 Redis 的失败与上游服务的传播错误。
+
+```logql
+{service_name="payment"} | json dep="dependency", code="error_code" | dep="redis" | code=~"dependency_timeout|dependency_unavailable"
+```
+
+```logql
+{service_name=~"gateway|order"} | json code="error_code" | code=~"downstream_.+"
+```
+
+`dependency_timeout` 表示直接依赖超时，`dependency_unavailable` 表示访问依赖失败。`downstream_timeout` 可能是本跳 HTTP 超时，也可能是下游返回了 504。沿同一请求检查 `downstream_status`、下一跳日志和存储 Span。即使 Order 日志有 `dependency="postgresql"`，若错误码是 `downstream_error`，也不能据此判断 PostgreSQL 故障。
+
+## Grafana 关联查询
+
+打开 [MicroSRE Overview](http://127.0.0.1:3000/d/microsre-overview/microsre-overview)。本机实验允许匿名查看，请勿对外转发端口。Grafana 启动时从 [Provisioning](../lab/observability/grafana/provisioning/) 加载数据源和[仪表盘](../lab/observability/grafana/dashboards/microsre-overview.json)。数据源 UID 分别为 `prometheus`、`loki` 和 `tempo`，均通过 Compose 内部地址查询。
+
+1. **从指标定位时段**。仪表盘默认显示最近 15 分钟，每 10 秒刷新。在「服务」选择 `gateway`，先看抓取状态与各接口 QPS，再对照 HTTP 5xx 错误率和 P95 延迟。切回全部服务检查 PostgreSQL 与 Redis 的错误频率。速率使用 [30 秒窗口](#近-30-秒的-promql)，没有流量时错误率和分位数留空。
+2. **从日志进入调用链**。在异常时段展开「最近业务错误日志」中的一条记录，点击 `TraceID` 的「查看调用链」。该面板最多显示最近 100 条 4xx 和 5xx。需要查看成功请求时用上面的 [LogQL](#logql-示例)。Loki 的 Derived Fields 从 JSON 提取 `trace_id`，在 Tempo 打开同一条 Trace。
+3. **从调用链回查日志**。在 Tempo 展开 Payment 的 SERVER Span，点击关联日志入口。Trace to Logs 把 `service.name` 映射为 `service_name`，按该服务和同一 `trace_id` 查询 Loki，查询窗口在 Span 两端各扩展 5 秒。核对 JSON 中的 `span_id` 与本跳 SERVER 一致。CLIENT Span 也能查本服务的请求日志，因此链接不按 CLIENT 的 `span_id` 过滤。
+
+若看不到数据，先检查 Loki 和 Tempo 的 `/ready`，确认时间范围及两个导出开关，再等几秒重查。业务成功且没有 4xx 或 5xx 时，错误日志面板为空是预期行为。
 
 ## Prometheus 监控
 
@@ -421,13 +486,18 @@ $project = 'microsre-traffic-' + [guid]::NewGuid().ToString('N')
 $env:LAB_GATEWAY_PORT = '18082'
 $env:LAB_PROMETHEUS_PORT = '19090'
 $env:LAB_TEMPO_PORT = '13200'
+$env:LAB_LOKI_PORT = '13100'
+$env:LAB_GRAFANA_PORT = '13000'
 $env:LAB_TRACING_ENABLED = 'true'
+$env:LAB_LOGS_ENABLED = 'true'
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project up --build -d --wait
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
 Invoke-RestMethod -Uri "http://127.0.0.1:$env:LAB_TEMPO_PORT/ready"
+Invoke-RestMethod -Uri "http://127.0.0.1:$env:LAB_LOKI_PORT/ready"
+Invoke-RestMethod -Uri "http://127.0.0.1:$env:LAB_GRAFANA_PORT/api/health"
 ```
 
-如果 `/ready` 在启动时暂时返回 503，稍等几秒再执行最后一行。确认 Tempo 就绪且[本次实验的抓取目标页](http://127.0.0.1:19090/targets)显示三个目标都已成功抓取后，在窗口 B 发出持续流量，全程保持运行。
+如果 `/ready` 在启动时暂时返回 503，稍等几秒再检查。确认 Tempo、Loki、Grafana 就绪且[本次实验的抓取目标页](http://127.0.0.1:19090/targets)显示三个目标都已成功抓取后，在窗口 B 发出持续流量，全程保持运行。
 
 ```powershell
 python -m lab.traffic --port 18082 --duration 0 --rps 5 --query-ratio 0.2
@@ -449,6 +519,15 @@ function Show-LabCheckoutTrace {
 Show-LabCheckoutTrace
 ```
 
+在[本次实验的 Grafana](http://127.0.0.1:13000/d/microsre-overview/microsre-overview) 中按[关联查询步骤](#grafana-关联查询)操作。使用[本次实验的 Explore](http://127.0.0.1:13000/explore) 运行 [LogQL](#logql-示例)，按上一步的 `request_id` 和 `trace_id` 分别查询，核对两次结果是否相同。再选择一笔成功查单，用它自己的标识重查。
+
+| 请求 | Loki 业务日志 | Tempo 调用树 |
+| --- | --- | --- |
+| 新订单结账成功 | Gateway、Order、Payment 各 1 条 | 8 个 Span，含 `redis SET` 和 `postgresql finish` |
+| 成功查单 | Gateway、Order 各 1 条 | 4 个 Span，存储操作只有 `postgresql get` |
+
+日志条数对应 SERVER 数量。核对每条日志的服务名、`span_id` 与调用树中的对应节点，避免按时间近似配对。
+
 停止 Redis，等待 45 秒后重复查询指标和调用链。`redis SET` 的 `Error` 应显示 `dependency_timeout` 或 `dependency_unavailable`。沿 `Parent` 向上查看错误传播。例如，Redis 超时时，Payment 返回 504，Order 和 Gateway 的 SERVER Span 标记 `downstream_timeout`。支付结果未知时不会执行 `postgresql finish`。
 
 ```powershell
@@ -457,7 +536,7 @@ Start-Sleep -Seconds 45
 Show-LabCheckoutTrace
 ```
 
-每个请求使用 `X-Request-ID: traffic-<run_id>-<序号>`，其中 `run_id` 见窗口 B 的启动输出。复制上一步失败结账的完整 `request_id`，在窗口 A 核对三跳的日志和 Span。恢复 Redis 后选择一笔新结账，确认 `redis SET` 成功且 `postgresql finish` 重新出现。
+每个请求使用 `X-Request-ID: traffic-<run_id>-<序号>`，其中 `run_id` 见窗口 B 的启动输出。复制上一步失败结账的完整 `request_id`，用 Loki 核对三跳错误码，在 Grafana 从 Payment 错误日志打开调用链，再从该服务的 Span 回查原日志。窗口 A 中可用 stdout 交叉核对。恢复 Redis 后选择一笔新结账，确认 `redis SET` 成功且 `postgresql finish` 重新出现。
 
 ```powershell
 $requestId = Read-Host '输入失败结账的完整 request_id'
@@ -479,6 +558,22 @@ Show-LabCheckoutTrace
 
 查单只读 PostgreSQL。对照 Payment 的 `dependency`、`error_code` 和 Gateway 的 502 或 504，按[错误映射](#连接超时与错误映射)判断结账失败的来源。停机期间留下的 `pending` 订单不会自动重试。
 
+### 验证 Loki 和 Grafana 停机
+
+沿用独立项目并保持流量运行。先确认 Redis 已恢复，在窗口 A 同时停止 Loki 和 Grafana。此时从 Gateway 的 stdout 获取新请求的追踪标识，直接查询 Tempo。
+
+```powershell
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project stop loki grafana
+Start-Sleep -Seconds 45
+Show-LabCheckoutTrace
+```
+
+确认窗口 B 仍能成功结账和查单，Tempo 中的新结账调用树完整。在 [Prometheus](http://127.0.0.1:19090/query) 核对三个 `up` 均为 1、Gateway 两个接口均有流量且没有 5xx。恢复后等待两个后端就绪，再按新请求检查日志和双向跳转。停机时间超过重试窗口时，部分日志可能无法补回。
+
+```powershell
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project start loki grafana
+```
+
 ### 验证 Collector 停机
 
 沿用上一步的独立项目，保持流量运行。窗口 A 仅停止 Collector，等待一个稳定窗口。
@@ -488,7 +583,7 @@ docker compose --env-file lab/.env -f lab/compose.yaml -p $project stop otel-col
 Start-Sleep -Seconds 45
 ```
 
-确认窗口 B 中结账和查单都在成功完成。在本次实验的 Prometheus 查询页核对三个 `up` 均为 1、两个 Gateway 接口的 QPS 大于 0 且 5xx 比例为 0%。即使此时业务日志仍带有追踪标识，Tempo 也可能缺少这些请求。恢复 Collector 后，按新请求的标识检查追踪恢复。
+确认窗口 B 中结账和查单都在成功完成。在本次实验的 Prometheus 查询页核对三个 `up` 均为 1、两个 Gateway 接口的 QPS 大于 0 且 5xx 比例为 0%。此时 stdout 仍记录带追踪标识的请求，Loki 和 Tempo 都可能缺少数据。恢复 Collector 后，按新请求的标识检查日志和追踪恢复。
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project start otel-collector
@@ -496,7 +591,7 @@ Start-Sleep -Seconds 10
 Show-LabCheckoutTrace
 ```
 
-在窗口 B 按 `Ctrl+C` 查看汇总。最后在窗口 A 关闭本次独立项目，以下命令保留其订单、监控和追踪数据卷。
+在窗口 B 按 `Ctrl+C` 查看汇总。最后在窗口 A 关闭本次独立项目，以下命令保留其订单、监控、日志和追踪数据卷。
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project down
@@ -507,6 +602,7 @@ docker compose --env-file lab/.env -f lab/compose.yaml -p $project down
 按[本地测试说明](../README.md#单独验证实验服务)准备依赖，在仓库根目录运行 `python -m pytest -v lab/tests` 和 `python -m mypy lab`。无需 Docker 或真实凭据。
 
 - [服务链路](../lab/tests/test_services.py)和[日志测试](../lab/tests/test_request_logs.py)在进程内调用 FastAPI 应用。
+- [日志导出测试](../lab/tests/test_logs.py)使用内存导出器核对业务过滤、跨服务的追踪标识、敏感信息、独立开关和资源释放，无需启动 Collector 或 Loki。
 - [指标测试](../lab/tests/test_metrics.py)直接读取各应用的 `/metrics`，验证计数、耗时、在途请求、标签和独立注册表，无需启动 Prometheus。
 - [追踪测试](../lab/tests/test_tracing.py)使用内存导出器核对出站 `traceparent`、父子关系、错误标记和日志关联，无需启动 Collector 或 Tempo。
 - [幂等测试](../lab/tests/test_idempotency.py)覆盖并发请求、明确失败和支付成功但订单回写失败后的手动重试。
