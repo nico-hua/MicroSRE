@@ -4,18 +4,17 @@ import time
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 
-from pydantic import ValidationError
-
-from microsre.agent.messages import AgentResult, Message, ToolCall, ToolErrorCode, ToolResult
-from microsre.agent.stats import ConsecutiveCalls, ExecutionStats
+from microsre.agent.messages import AgentResult, Message
+from microsre.agent.stats import ExecutionStats
 from microsre.llm.base import LLMClient
 from microsre.llm.exceptions import LLMError
-from microsre.tools.base import Tool, execute_tool
+from microsre.tools.base import Tool
+from microsre.tools.executor import ToolExecutor
 from microsre.tools.registry import ToolRegistry
 
 
 class AgentLoop:
-    """复用模型和工具，每次调查独立管理消息、统计和连续调用记录。"""
+    """协调模型请求、工具调用和消息回填，按轮推进调查。"""
 
     def __init__(
         self,
@@ -45,7 +44,8 @@ class AgentLoop:
         """运行一次调查，最后一轮也完整回填所有工具结果。"""
         started = self._clock()
         stats = ExecutionStats()
-        consecutive = ConsecutiveCalls()
+        # 每次调查复用注册中心，执行器只在本次调查的各轮之间共享。
+        executor = ToolExecutor(self._registry, stats, clock=self._clock)
         messages: list[Message] = []
         if self._system_prompt is not None:
             messages.append(Message(role="system", content=self._system_prompt))
@@ -64,14 +64,7 @@ class AgentLoop:
                 break
 
             for call in assistant.tool_calls:
-                stats.tool_call_count += 1
-                try:
-                    result = self._execute_tool(call, stats, consecutive)
-                except Exception as exc:
-                    # 隔离工具及其校验器的故障，不把原始异常中的敏感值交给模型。
-                    result = _failure(
-                        call, "execution_error", f"工具执行失败（{type(exc).__name__}）"
-                    )
+                result = executor.execute(call)
                 messages.append(Message(role="tool", tool_result=result))
 
         stats.elapsed_seconds = self._clock() - started
@@ -106,39 +99,3 @@ class AgentLoop:
                 self._sleep(delay)
                 delay *= 2
                 attempt += 1
-
-    def _execute_tool(
-        self, call: ToolCall, stats: ExecutionStats, consecutive: ConsecutiveCalls
-    ) -> ToolResult:
-        """校验并补齐参数后判重，只在进入工具实现时增加执行次数。"""
-        entry = self._registry.get(call.name)
-        if entry is None:
-            return _failure(call, "unknown_tool", f"未找到工具 {call.name}")
-        try:
-            params = entry.tool.parameters.model_validate(
-                deepcopy(call.arguments), strict=True, extra="forbid"
-            )
-        except ValidationError as exc:
-            issues = [
-                f"{'.'.join(map(str, issue['loc'])) or 'arguments'} ({issue['type']})"
-                for issue in exc.errors(include_input=False)
-            ]
-            return _failure(call, "invalid_arguments", "参数错误：" + "、".join(issues))
-
-        arguments = params.model_dump()
-        if consecutive.is_duplicate(call.name, params):
-            return _failure(call, "duplicate_call", "相同工具和参数已连续执行三次，请调整查询条件")
-
-        stats.tool_execution_count += 1
-        try:
-            output = execute_tool(entry.tool, arguments, entry.timeout_seconds, self._clock)
-        except TimeoutError:
-            return _failure(call, "tool_timeout", "工具执行超时")
-        return ToolResult(tool_call_id=call.tool_call_id, status="success", result=output)
-
-
-def _failure(call: ToolCall, code: ToolErrorCode, message: str) -> ToolResult:
-    """为未执行和执行失败的请求统一保留原始调用标识。"""
-    return ToolResult(
-        tool_call_id=call.tool_call_id, status="error", error_code=code, error=message
-    )

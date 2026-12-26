@@ -99,7 +99,7 @@ def _finite_float(value: str) -> float:
 
 
 def _parse_call(call: object) -> ToolCall:
-    """只校验 function 协议，具体业务字段由 AgentLoop 按工具定义校验。"""
+    """只校验 function 协议，具体业务字段由 ToolExecutor 按工具定义校验。"""
     call_id = getattr(call, "id", None)
     function = getattr(call, "function", None)
     name = getattr(function, "name", None)

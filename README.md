@@ -110,7 +110,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_demo_investigates_
 
 第一轮，模拟模型请求 `query_logs` 查询 `payment` 服务。[演示工具](microsre/tools/demo.py)返回包含 `Redis connection refused` 的日志。第二轮，模拟模型从请求历史中读取与原 `tool_call_id` 匹配的日志，给出支付服务连接 Redis 被拒绝的诊断。更多数据和调用细节见[架构设计](docs/ARCHITECTURE.md)。
 
-在 Python 中，通过 `AgentLoop(llm=client, tools=[tool])` 注入符合 [Tool 接口](microsre/tools/base.py) 的本地工具。客户端设置 `tool_choice="auto"`，模型可以直接回答，也可以一次请求多个工具。`AgentLoop` 串行执行并将每项结果或结构化错误发回模型。工具返回内容会发送给配置的模型服务，请先脱敏。
+在 Python 中，通过 `AgentLoop(llm=client, tools=[tool])` 注入符合 [Tool 接口](microsre/tools/base.py) 的本地工具。客户端设置 `tool_choice="auto"`，模型可以直接回答，也可以一次请求多个工具。`AgentLoop` 按顺序将请求交给 [ToolExecutor](microsre/tools/executor.py)，再把每项结果或结构化错误写入消息历史。工具返回内容会发送给配置的模型服务，请先脱敏。
 
 客户端支持 `tool_calls`，旧版 `function_call` 会触发 `LLMUnsupportedToolError`。调用标识重复、参数无法解析为 JSON 对象等协议错误会触发 `LLMInvalidResponseError`。如果参数是合法对象但不符合工具要求，循环会回填 `invalid_arguments` 供模型修正。
 
@@ -130,7 +130,7 @@ python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_las
 | [config](microsre/config/) | 读取当前目录的 `.env`，校验轮数和模型设置 |
 | [agent](microsre/agent/) | 同步执行循环、消息、统计与系统提示词 |
 | [llm](microsre/llm/) | 模型接口、OpenAI 兼容客户端与协议转换 |
-| [tools](microsre/tools/) | 工具接口、单次执行超时和本地演示工具 |
+| [tools](microsre/tools/) | 工具注册、参数校验、判重、执行与超时处理，以及本地演示工具 |
 
 在仓库根目录运行离线测试并查看覆盖率。
 

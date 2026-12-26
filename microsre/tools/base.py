@@ -1,6 +1,5 @@
 """将模型可见的工具描述与本地执行接口分开。"""
 
-from collections.abc import Callable
 from sys import float_info
 from typing import Any, Protocol, TypedDict, runtime_checkable
 
@@ -18,7 +17,7 @@ class ToolDefinition(TypedDict):
 
 
 class Tool(Protocol):
-    """工具通过 Pydantic 模型声明输入参数，由执行循环负责校验。"""
+    """工具通过 Pydantic 模型声明输入参数，由 ToolExecutor 负责校验。"""
 
     name: str
     description: str
@@ -66,23 +65,3 @@ def describe_tool(tool: Tool) -> ToolDefinition:
         description=tool.description,
         parameters=schema | {"additionalProperties": False},
     )
-
-
-def execute_tool(
-    tool: Tool, arguments: dict[str, Any], timeout_seconds: float, clock: Callable[[], float]
-) -> JsonValue:
-    """按工具自身时限执行，迟到的返回值和异常均按 TimeoutError 处理。"""
-    started = clock()
-    try:
-        if isinstance(tool, TimeoutAwareTool):
-            output = tool.execute_with_timeout(arguments, timeout_seconds=timeout_seconds)
-        else:
-            output = tool.execute(arguments)
-    except Exception as exc:
-        if clock() - started >= timeout_seconds:
-            raise TimeoutError from exc
-        raise
-    # 普通同步函数只能在返回后检查耗时，不能靠后台线程强制中断。
-    if clock() - started >= timeout_seconds:
-        raise TimeoutError
-    return output
