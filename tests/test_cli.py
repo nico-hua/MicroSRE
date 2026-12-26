@@ -181,6 +181,47 @@ def test_ask_injects_prompt_without_tools(monkeypatch: pytest.MonkeyPatch) -> No
     client.__exit__.assert_called_once()
 
 
+def test_demo_tools_do_not_leak_into_the_next_ask(monkeypatch: pytest.MonkeyPatch) -> None:
+    """同进程先调查再普通问答，后者不创建演示工具集，也不继承工具或历史。"""
+    request = Message(
+        role="assistant",
+        tool_calls=[
+            ToolCall(
+                tool_call_id="probe", name="get_service_status", arguments={"service": "redis"}
+            )
+        ],
+    )
+    model = FakeLLM(
+        request,
+        Message(role="assistant", content="已检查 Redis。"),
+        Message(role="assistant", content="这是普通回答。"),
+    )
+    use_model(monkeypatch, model)
+    runner = CliRunner()
+    demo = runner.invoke(app, ["ask", "排查 Redis", "--demo"])
+    assert demo.exit_code == 0 and "模拟数据" in demo.stderr
+    assert [item["name"] for item in model.tools[0]] == [
+        "query_logs",
+        "query_metrics",
+        "get_service_status",
+    ]
+    assert model.tools[1] == model.tools[0]
+    result = model.histories[1][-1].tool_result
+    assert result and result.tool_call_id == "probe" and result.status == "success"
+
+    def unexpected_demo() -> None:
+        """普通问答连演示数据源也不应初始化。"""
+        pytest.fail("普通问答创建了演示工具集")
+
+    monkeypatch.setattr(cli, "DemoToolset", unexpected_demo)
+    plain = runner.invoke(app, ["ask", "什么是微服务？"])
+    assert plain.exit_code == 0 and plain.stdout.strip() == "这是普通回答。"
+    assert not plain.stderr and model.tools[2] == []
+    system, user = model.histories[2]
+    assert system.content and "模拟数据" not in system.content
+    assert user == Message(role="user", content="什么是微服务？")
+
+
 def test_demo_notice_is_independent_of_verbose(monkeypatch: pytest.MonkeyPatch) -> None:
     """模型直接回答时也提醒演示会调用真实模型，默认不输出执行统计。"""
     model = FakeLLM(Message(role="assistant", content="请补充异常发生时间。"))

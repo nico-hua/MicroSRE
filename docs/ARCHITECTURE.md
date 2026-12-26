@@ -8,14 +8,22 @@
 
 1. [config/loader.py](../microsre/config/loader.py) 按需读取当前工作目录的 `.env`，兼容 UTF-8 BOM。关闭变量插值，系统环境变量不能覆盖或补齐字段。
 2. [config/agent.py](../microsre/config/agent.py) 的 `resolve_max_steps()` 优先采用正整数 `--max-steps`，其次读取 `AGENT_MAX_STEPS`，均未指定时使用 10。命令行已指定轮数时不校验被覆盖的文件值。
-3. [config/llm.py](../microsre/config/llm.py) 的 `load_llm_settings()` 校验密钥、地址、模型名称、请求超时和重试次数。CLI 将配置交给 `OpenAICompatibleClient`，把轮数、重试次数、客户端和[系统提示词](../microsre/agent/prompts.py)传给 `AgentLoop`。普通问答不注册工具。`--demo` 额外注入三个只读演示工具。**演示数据来自本地，问答仍会请求真实模型，可能产生费用。**
+3. [config/llm.py](../microsre/config/llm.py) 的 `load_llm_settings()` 校验密钥、地址、模型名称、请求超时和重试次数。CLI 将配置交给 `OpenAICompatibleClient`，把轮数、重试次数、客户端和[系统提示词](../microsre/agent/prompts.py)传给 `AgentLoop`。普通问答不注册工具。只有 `ask --demo` 会调用 `collect_tools([DemoToolset()])`，向循环注入三个只读工具。**演示数据来自本地，问答仍会请求真实模型，可能产生费用。**
 4. `ask` 在上下文管理器内调用 `run(question)`，退出时释放连接。最终答案写入标准输出，演示提醒、调查记录和错误写入标准错误。轮数用完仍无终答时以退出码 3 结束，不展示中间回答。
 
 启用 `--verbose` 或 `-v` 时，[cli/display.py](../microsre/cli/display.py) 根据 `AgentResult` 按轮展示脱敏记录和统计。每轮独立按 `tool_call_id` 匹配请求与结果，避免跨轮复用标识时发生误配。
 
+## 工具集的组装
+
+[tools/toolset.py](../microsre/tools/toolset.py) 用 `Protocol` 定义 `Toolset` 接口。每个工具集提供名称 `name`、说明 `description` 和方法 `get_tools() -> Sequence[Tool]`。
+
+`collect_tools(toolsets)` 按传入顺序将各组展开成一个工具元组，保留组内顺序和原工具实例。同一次组装中，工具集名称不能为空白或重复，即使组内没有工具也要检查。组内和跨组的工具重名都由 `ToolRegistry` 在注册时检查。传给模型的工具定义不包含工具集的名称和说明。
+
+每个 [DemoToolset](../microsre/tools/demo/toolset.py) 实例创建一个 [DemoDataSource](../microsre/tools/demo/data.py)，供组内[三个工具](../microsre/tools/demo/tools.py)共享。重复调用 `get_tools()` 会返回原有工具，不同实例的工具和数据源彼此隔离。[microsre.tools.demo](../microsre/tools/demo/__init__.py) 保留 `ServiceName` 和 `create_demo_tools()`，后者每次调用都会创建独立的一组工具。相关用例见[工具集测试](../tests/test_toolset.py)。
+
 ## 演示调查的数据
 
-[演示工具](../microsre/tools/demo.py)把时钟固定在 `2026-01-01T12:00:00Z`，可查询 `gateway`、`order`、`payment` 和 `redis`。每个服务在 0、2、5、8、15 分钟前各有一组样本，最近 5 分钟的样本出现异常。
+演示时钟固定在 `2026-01-01T12:00:00Z`，可查询 `gateway`、`order`、`payment` 和 `redis`。每个服务在 0、2、5、8、15 分钟前各有一组样本，最近 5 分钟的样本出现异常。
 
 - `query_logs` 返回日志，`query_metrics` 返回错误率和 P95 耗时。两者先按 `window_minutes` 回溯 1 至 60 分钟（含起点），再按时间倒序取至多 `limit` 条（1 至 100）。两项参数都默认为 10。
 - `get_service_status` 只需服务名，返回固定演示时刻的状态和探测详情。

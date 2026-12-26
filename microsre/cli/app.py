@@ -11,7 +11,8 @@ from microsre.cli.display import format_answer, format_model_error, show_trace
 from microsre.config import load_llm_settings, resolve_max_steps
 from microsre.llm.exceptions import LLMConfigurationError, LLMError, LLMInvalidResponseError
 from microsre.llm.openai_compatible import OpenAICompatibleClient
-from microsre.tools.demo import create_demo_tools
+from microsre.tools.demo import DemoToolset
+from microsre.tools.toolset import collect_tools
 
 app = typer.Typer(add_completion=False, rich_markup_mode=None, pretty_exceptions_show_locals=False)
 
@@ -66,7 +67,7 @@ def ask(
     try:
         steps = resolve_max_steps(max_steps)
         settings = load_llm_settings()
-        tools = create_demo_tools() if demo else ()
+        tools = collect_tools([DemoToolset()]) if demo else ()
         if demo:
             typer.secho(
                 "演示模式使用本地模拟数据，仍会调用真实模型，可能产生费用。",
