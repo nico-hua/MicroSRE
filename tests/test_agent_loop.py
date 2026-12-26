@@ -7,8 +7,9 @@ from pydantic import JsonValue, field_validator
 
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
+from microsre.llm.exceptions import LLMTimeoutError
 from microsre.tools.base import ToolDefinition
-from tests.fakes import FakeLLM, FakeTool, LogQuery
+from tests.fakes import FakeClock, FakeLLM, FakeTool, LogQuery
 
 
 def log_call(call_id: str, service: str) -> ToolCall:
@@ -263,6 +264,34 @@ def test_broken_validator_does_not_abort_the_batch() -> None:
     assert broken.calls == []
     assert succeeded == log_message("y", "OK")
     assert result.tool_call_count == 2
+
+
+def test_tool_definitions_are_isolated_across_retries_and_rounds() -> None:
+    """客户端改写嵌套参数后，同轮重试和下一轮都应收到原始定义。"""
+
+    class MutatingLLM(FakeLLM):
+        """模拟会原地改写工具参数默认值的客户端。"""
+
+        def chat(self, messages: Sequence[Message], tools: Sequence[ToolDefinition]) -> Message:
+            """先记录输入快照，即使请求超时也改写本次收到的定义。"""
+            try:
+                return super().chat(messages, tools)
+            finally:
+                tools[0]["parameters"]["properties"]["limit"]["default"] = 1
+
+    clock = FakeClock()
+    tool = FakeTool({"payment": "OK"})
+    request = Message(role="assistant", tool_calls=[log_call("pay", "payment")])
+    llm = MutatingLLM(LLMTimeoutError(), request, Message(role="assistant", content="完成"))
+    result = AgentLoop(llm, [tool], max_steps=2, clock=clock, sleep=clock.sleep).run("排查支付")
+
+    initial, retry, followup = llm.tools
+    assert initial[0]["parameters"]["properties"]["limit"]["default"] == 10
+    assert retry == followup == initial
+    assert (result.model_call_count, result.stats.retry_count) == (2, 1)
+    assert tool.calls == [{"service": "payment", "limit": 10}]
+    assert llm.histories[-1][-1] == log_message("pay", "OK")
+    assert result.final_answer == "完成"
 
 
 def test_client_and_caller_cannot_mutate_another_run() -> None:

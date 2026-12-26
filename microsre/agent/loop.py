@@ -10,7 +10,8 @@ from microsre.agent.messages import AgentResult, Message, ToolCall, ToolErrorCod
 from microsre.agent.stats import ConsecutiveCalls, ExecutionStats
 from microsre.llm.base import LLMClient
 from microsre.llm.exceptions import LLMError
-from microsre.tools.base import Tool, describe_tool, execute_tool, resolve_tool_timeout
+from microsre.tools.base import Tool, execute_tool
+from microsre.tools.registry import ToolRegistry
 
 
 class AgentLoop:
@@ -38,14 +39,7 @@ class AgentLoop:
         self._clock = clock
         self._sleep = sleep
         self._system_prompt = system_prompt
-        self._tools: dict[str, tuple[Tool, float]] = {}
-        for tool in tools:
-            if tool.name in self._tools:
-                raise ValueError(f"工具名称重复：{tool.name}")
-            self._tools[tool.name] = (tool, resolve_tool_timeout(tool))
-
-        # 仅向模型提供工具描述和业务参数，执行时限保存在本地。
-        self._definitions = tuple(describe_tool(tool) for tool in tools)
+        self._registry = ToolRegistry(tools)
 
     def run(self, question: str) -> AgentResult:
         """运行一次调查，最后一轮也完整回填所有工具结果。"""
@@ -97,7 +91,7 @@ class AgentLoop:
         while True:
             # 每次尝试使用独立副本，避免客户端修改历史或后续请求中的工具定义。
             history = deepcopy(messages)
-            definitions = deepcopy(self._definitions)
+            definitions = self._registry.get_definitions()
             stats.model_request_count += 1
             if attempt:
                 stats.retry_count += 1
@@ -117,12 +111,11 @@ class AgentLoop:
         self, call: ToolCall, stats: ExecutionStats, consecutive: ConsecutiveCalls
     ) -> ToolResult:
         """校验并补齐参数后判重，只在进入工具实现时增加执行次数。"""
-        entry = self._tools.get(call.name)
+        entry = self._registry.get(call.name)
         if entry is None:
             return _failure(call, "unknown_tool", f"未找到工具 {call.name}")
-        tool, timeout = entry
         try:
-            params = tool.parameters.model_validate(
+            params = entry.tool.parameters.model_validate(
                 deepcopy(call.arguments), strict=True, extra="forbid"
             )
         except ValidationError as exc:
@@ -138,7 +131,7 @@ class AgentLoop:
 
         stats.tool_execution_count += 1
         try:
-            output = execute_tool(tool, arguments, timeout, self._clock)
+            output = execute_tool(entry.tool, arguments, entry.timeout_seconds, self._clock)
         except TimeoutError:
             return _failure(call, "tool_timeout", "工具执行超时")
         return ToolResult(tool_call_id=call.tool_call_id, status="success", result=output)

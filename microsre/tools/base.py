@@ -53,11 +53,13 @@ def resolve_tool_timeout(tool: Tool) -> float:
 
 
 def describe_tool(tool: Tool) -> ToolDefinition:
-    """生成供模型使用的参数约束，禁止将超时元数据声明为参数或别名。"""
+    """校验工具参数的对象结构，禁止将超时元数据声明为参数或别名。"""
     schema = tool.parameters.model_json_schema()
-    if "timeout_seconds" in tool.parameters.model_fields or "timeout_seconds" in schema.get(
-        "properties", {}
-    ):
+    # Function Calling 和 ToolCall 都要求参数是 JSON 对象。
+    properties = schema.get("properties", {})
+    if schema.get("type") != "object" or not isinstance(properties, dict):
+        raise ValueError(f"工具 {tool.name} 的参数 Schema 必须描述 JSON 对象")
+    if "timeout_seconds" in tool.parameters.model_fields or "timeout_seconds" in properties:
         raise ValueError(f"工具 {tool.name} 不能将 timeout_seconds 声明为模型参数")
     return ToolDefinition(
         name=tool.name,
