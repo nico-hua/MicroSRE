@@ -245,6 +245,8 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 
 ## 实验服务调用链
 
-[微服务实验环境](LAB.md)位于独立的 [lab/](../lab/) 目录。Gateway 接收结账请求，Order 创建订单，Payment 模拟支付。三个 FastAPI 服务通过 HTTP 通信，使用 `X-Request-ID` 关联每一跳的 JSON 日志。只有 Gateway 发布本机端口。
+[微服务实验环境](LAB.md)位于独立的 [lab/](../lab/) 目录。只有 Gateway 发布本机端口。它把结账和查单请求转给 Order。结账时 Order 先将订单写入 PostgreSQL，再通过 HTTP 请求 Payment 模拟支付。查单只读 PostgreSQL。三个 FastAPI 服务使用 `X-Request-ID` 关联每一跳的 JSON 日志。
 
-实验服务与 Agent 互不导入。内置工具继续读取固定样本，样本中的 Redis 连接错误与实验容器状态无关。观察真实 HTTP 故障传播时，按 [README](../README.md#微服务实验环境) 启停 Payment，查看容器日志和响应码。
+Order 按可选的 `Idempotency-Key` 复用订单，Payment 用 Redis 按订单号临时去重。两者之间没有分布式事务。支付结果未知时订单保留 `pending`，允许同键手动重试。Redis 记录过期或丢失后，无法保证重试得到原支付号。详见[结账与重试](LAB.md#一次结账如何完成)。
+
+实验服务与 Agent 互不导入。内置工具继续读取固定样本，样本中的 Redis 连接错误与实验容器状态无关。按 [README](../README.md#微服务实验环境) 启动实验后，可通过[容器日志和响应码](LAB.md#按请求标识定位故障)观察依赖故障的传播路径。

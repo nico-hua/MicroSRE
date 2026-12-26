@@ -2,6 +2,7 @@
 
 import json
 import logging
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from functools import partial
 from uuid import UUID
@@ -11,6 +12,8 @@ import pytest
 from fastapi import FastAPI
 
 from lab.services import gateway, order, payment
+from lab.services.models import DependencyError
+from lab.tests.fakes import MemoryOrders
 
 pytestmark = pytest.mark.asyncio
 
@@ -86,6 +89,17 @@ async def test_bad_downstream_config_fails_at_startup(
     assert "private-marker" not in str(error.value)
 
 
+async def test_order_startup_failure_closes_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    """数据库配置错误时，已进入生命周期的支付 HTTP 客户端也会被释放。"""
+    monkeypatch.setenv("PGPORT", "private-marker")
+    monkeypatch.setenv("PAYMENT_URL", "http://payment.invalid")
+    service = order.create_app()
+    with pytest.raises(DependencyError):
+        async with service.router.lifespan_context(service):
+            pytest.fail("非法数据库配置不能完成启动")
+    assert service.state.client.is_closed
+
+
 @pytest.mark.parametrize(
     "app,key,path,downstream",
     [
@@ -103,6 +117,8 @@ async def test_client_lifetime_and_failure_log(
 ) -> None:
     """客户端按启动时配置复用，退出时关闭，错误日志可区分响应错误和连接失败。"""
     monkeypatch.setenv(key, "http://upstream.invalid:8888")
+    if app is order.app:
+        app = order.create_app(lambda: nullcontext(MemoryOrders()))
     caplog.set_level(logging.INFO, logger="lab.requests")
     requests: list[httpx.Request] = []
 

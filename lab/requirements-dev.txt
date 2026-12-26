@@ -1,0 +1,3 @@
+-r requirements.txt
+# asyncpg 不含 py.typed，类型声明仅供本机 mypy 使用。
+asyncpg-stubs==0.31.3

@@ -5,18 +5,29 @@ import logging
 import os
 import re
 import sys
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from time import perf_counter
-from uuid import uuid4
+from typing import Annotated
+from uuid import UUID, uuid4
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import AnyHttpUrl, ValidationError
 from starlette.middleware.base import RequestResponseEndpoint
 
-from lab.services.models import CheckoutRequest, Health, PaymentRequest, PaymentResult
+from lab.services.models import (
+    CheckoutRequest,
+    DependencyError,
+    Health,
+    OrderRecord,
+    OrderStore,
+    PaymentRequest,
+    PaymentResult,
+    ReceiptStore,
+)
 
 logger = logging.getLogger("lab.requests")
 logger.setLevel(logging.INFO)
@@ -37,26 +48,43 @@ def _base_url(service: str) -> str:
 
 
 def create_service(
-    name: str, *, downstream: str | None = None, timeout_seconds: float = 3.0
+    name: str,
+    *,
+    downstream: str | None = None,
+    timeout_seconds: float = 3.0,
+    storage_factory: Callable[[], AbstractAsyncContextManager[OrderStore | ReceiptStore]]
+    | None = None,
 ) -> FastAPI:
     """为每个服务安装相同的请求标识、访问日志和本地健康检查。"""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        """有下游的进程在启动时创建连接池，在退出时统一关闭。"""
-        if downstream is None:
-            yield
-            return
-        async with httpx.AsyncClient(
-            base_url=_base_url(downstream),
-            timeout=httpx.Timeout(timeout_seconds, connect=1.0),
-            trust_env=False,
-        ) as client:
-            app.state.client = client
+        """按服务所需创建连接池，部分启动失败时也按逆序清理。"""
+        async with AsyncExitStack() as stack:
+            if downstream is not None:
+                app.state.client = await stack.enter_async_context(
+                    httpx.AsyncClient(
+                        base_url=_base_url(downstream),
+                        timeout=httpx.Timeout(timeout_seconds, connect=1.0),
+                        trust_env=False,
+                    )
+                )
+            if storage_factory is not None:
+                app.state.store = await stack.enter_async_context(storage_factory())
             yield
 
     app = FastAPI(title=name, lifespan=lifespan)
     app.state.downstream = downstream
+
+    @app.exception_handler(DependencyError)
+    async def dependency_error(request: Request, exc: DependencyError) -> JSONResponse:
+        """仅暴露失效的依赖与错误类别，驱动异常正文不进入响应或日志。"""
+        code = "dependency_timeout" if exc.timeout else "dependency_unavailable"
+        request.state.diagnostics.update(dependency=exc.dependency, error_code=code)
+        return JSONResponse(
+            status_code=504 if exc.timeout else 503,
+            content={"detail": {"service": exc.dependency, "code": code}},
+        )
 
     @app.middleware("http")
     async def log_request(request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -72,6 +100,9 @@ def create_service(
             response = await call_next(request)
             status = response.status_code
             response.headers["X-Request-ID"] = request_id
+            # 支付结果未知时也可按订单号查询，调用方无需记录幂等键到日志。
+            if "order_id" in request.state.diagnostics:
+                response.headers["X-Order-ID"] = request.state.diagnostics["order_id"]
             return response
         finally:
             record = {
@@ -94,45 +125,107 @@ def create_service(
     return app
 
 
-async def post_downstream(request: Request, path: str, payload: CheckoutRequest) -> PaymentResult:
-    """向下一跳发送一次请求，拒绝与当前交易不符的响应，不回显下游原文。"""
+def failure(request: Request, status: int, code: str, service: str) -> HTTPException:
+    """日志和响应共用错误分类，不回显下游原文。"""
+    request.state.diagnostics["error_code"] = code
+    return HTTPException(status, detail={"service": service, "code": code})
+
+
+async def read_key(
+    request: Request, idempotency_key: str | None = Header(default=None)
+) -> str | None:
+    """拒绝重复头、空白和过长的幂等键，避免不同服务对同一请求解析不一致。"""
+    if idempotency_key is not None and (
+        len(request.headers.getlist("Idempotency-Key")) != 1
+        or not re.fullmatch(r"[!-~]{1,128}", idempotency_key)
+    ):
+        raise failure(request, 422, "invalid_idempotency_key", request.app.title)
+    return idempotency_key
+
+
+IdempotencyKey = Annotated[str | None, Depends(read_key)]
+
+
+async def _request(
+    request: Request, path: str, payload: CheckoutRequest | None = None, key: str | None = None
+) -> httpx.Response:
+    """仅转发约定的请求头，区分查询未命中、业务冲突和传输错误。"""
     client: httpx.AsyncClient = request.app.state.client
     downstream: str = request.app.state.downstream
     diagnostics = request.state.diagnostics
     diagnostics["downstream"] = downstream
-
-    def failure(status: int, code: str) -> HTTPException:
-        """日志和响应共用错误分类，保留发生错误的直接下游名称。"""
-        diagnostics["error_code"] = code
-        return HTTPException(status, detail={"service": downstream, "code": code})
-
+    headers = {"X-Request-ID": request.state.request_id}
+    if key is not None:
+        headers["Idempotency-Key"] = key
     try:
-        response = await client.post(
-            path,
-            json=payload.model_dump(mode="json"),
-            headers={"X-Request-ID": request.state.request_id},
-        )
+        if payload is None:
+            response = await client.get(path, headers=headers)
+        else:
+            response = await client.post(
+                path, json=payload.model_dump(mode="json"), headers=headers
+            )
     except httpx.TimeoutException:
-        raise failure(504, "downstream_timeout") from None
+        raise failure(request, 504, "downstream_timeout", downstream) from None
     except httpx.NetworkError:
-        raise failure(503, "downstream_unavailable") from None
+        raise failure(request, 503, "downstream_unavailable", downstream) from None
     except httpx.RequestError:
-        raise failure(502, "downstream_error") from None
+        raise failure(request, 502, "downstream_error", downstream) from None
 
     diagnostics["downstream_status"] = response.status_code
+    if "order_id" not in diagnostics and "X-Order-ID" in response.headers:
+        try:
+            diagnostics["order_id"] = str(UUID(response.headers["X-Order-ID"]))
+        except ValueError:
+            raise failure(request, 502, "invalid_response", downstream) from None
+    if response.status_code == 404 and payload is None:
+        raise failure(request, 404, "order_not_found", downstream)
+    if response.status_code == 409:
+        # 区分换参重放与支付失败，只接受服务约定的错误码，不透传原始错误正文。
+        try:
+            error = response.json()
+        except ValueError:
+            error = None
+        detail = error.get("detail") if isinstance(error, dict) else None
+        code = detail.get("code") if isinstance(detail, dict) else None
+        if code not in ("idempotency_conflict", "payment_conflict", "payment_failed"):
+            code = "conflict"
+        raise failure(request, 409, code, downstream)
     if response.status_code == 504:
-        raise failure(504, "downstream_timeout")
+        raise failure(request, 504, "downstream_timeout", downstream)
     if not response.is_success:
-        raise failure(502, "downstream_error")
+        raise failure(request, 502, "downstream_error", downstream)
+    return response
+
+
+async def post_downstream(
+    request: Request, path: str, payload: CheckoutRequest, key: str | None = None
+) -> PaymentResult:
+    """确认支付回执属于当前交易，避免把格式错误或错单当成成功。"""
+    response = await _request(request, path, payload, key)
+    downstream = request.app.state.downstream
 
     try:
         result = PaymentResult.model_validate_json(response.content)
     except ValidationError:
-        raise failure(502, "invalid_response") from None
+        raise failure(request, 502, "invalid_response", downstream) from None
     if (
         result.amount_cents != payload.amount_cents
         or result.currency != payload.currency
         or (isinstance(payload, PaymentRequest) and result.order_id != payload.order_id)
     ):
-        raise failure(502, "invalid_response")
+        raise failure(request, 502, "invalid_response", downstream)
+    request.state.diagnostics["order_id"] = str(result.order_id)
     return result
+
+
+async def query_order(request: Request, order_id: UUID) -> OrderRecord:
+    """查询下游订单，拒绝结构异常或订单号不匹配的结果。"""
+    request.state.diagnostics["order_id"] = str(order_id)
+    response = await _request(request, f"/orders/{order_id}")
+    try:
+        row = OrderRecord.model_validate_json(response.content)
+    except ValidationError:
+        raise failure(request, 502, "invalid_response", "order") from None
+    if row.order_id != order_id:
+        raise failure(request, 502, "invalid_response", "order")
+    return row

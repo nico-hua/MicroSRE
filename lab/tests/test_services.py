@@ -2,65 +2,14 @@
 
 import json
 import re
-from collections.abc import AsyncIterator, Callable
-from functools import partial
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
-import pytest_asyncio
 
-from lab.services import gateway, order, payment
+from lab.tests.fakes import APPS, PURCHASE, URLS, Lab
 
 pytestmark = pytest.mark.asyncio
-
-APPS = {"gateway": gateway.app, "order": order.app, "payment": payment.app}
-URLS = {name: f"http://{name}.invalid:8123" for name in APPS}
-PURCHASE = {"amount_cents": 2599, "currency": "CNY"}
-
-
-class Lab:
-    """记录真实应用间的请求与响应，只在指定的下游边界注入故障。"""
-
-    def __init__(self) -> None:
-        """所有入口和下游请求都在内存中路由，不打开网络连接。"""
-        self.calls: list[httpx.Request] = []
-        self.responses: dict[str, httpx.Response] = {}
-        self.overrides: dict[str, Callable[[httpx.Request], httpx.Response]] = {}
-        self.transport = httpx.MockTransport(self.dispatch)
-        self.client = httpx.AsyncClient(transport=self.transport, base_url=URLS["gateway"])
-
-    async def dispatch(self, request: httpx.Request) -> httpx.Response:
-        """按配置的服务地址转到真实 ASGI 入口，拒绝预期之外的目的地址。"""
-        self.calls.append(request)
-        name = request.url.host.split(".")[0]
-        assert str(request.url) == URLS[name] + request.url.path
-        if name in self.overrides:
-            response = self.overrides[name](request)
-        else:
-            transport = httpx.ASGITransport(app=APPS[name])
-            response = await transport.handle_async_request(request)
-        self.responses[name] = response
-        return response
-
-
-@pytest_asyncio.fixture
-async def lab(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Lab]:
-    """使用各服务自己的生命周期和 HTTP 客户端，仅替换网络传输层。"""
-    instance = Lab()
-    monkeypatch.setenv("ORDER_URL", URLS["order"])
-    monkeypatch.setenv("PAYMENT_URL", URLS["payment"])
-    # 构造时注入传输，保留各服务的地址和超时，也避免反复创建真实 TLS 连接池。
-    monkeypatch.setattr(
-        httpx, "AsyncClient", partial(httpx.AsyncClient, transport=instance.transport)
-    )
-    async with (
-        instance.client,
-        payment.app.router.lifespan_context(payment.app),
-        order.app.router.lifespan_context(order.app),
-        gateway.app.router.lifespan_context(gateway.app),
-    ):
-        yield instance
 
 
 @pytest.mark.parametrize("name", APPS)
@@ -159,6 +108,9 @@ async def test_payment_outage_and_recovery(
         "service": "order",
         "code": "downstream_timeout" if gateway_status == 504 else "downstream_error",
     }
+    (pending,) = lab.orders.rows.values()
+    assert pending.status == "pending" and pending.payment_id is None
+    assert response.headers["X-Order-ID"] == str(pending.order_id)
     for reply in lab.responses.values():
         assert reply.headers["X-Request-ID"] == "down"
         assert "private-marker" not in reply.text
@@ -245,3 +197,6 @@ async def test_rejects_inconsistent_downstream_receipt(lab: Lab, target: str) ->
     for field, value in changes:
         response = await lab.client.post(url, json=PURCHASE)
         assert response.status_code == 502, (field, value)
+    if target == "payment":
+        assert len(lab.orders.rows) == len(changes)
+        assert all(row.status == "pending" for row in lab.orders.rows.values())

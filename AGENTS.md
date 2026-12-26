@@ -14,13 +14,14 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 ## Python 环境与依赖
 
 - 直接使用本机已有的 Python 3.11+。不自动创建虚拟环境、安装或切换 Python、修改 PATH，不引入 uv、Poetry、Conda 或相关版本文件和锁文件。
-- Agent 的版本和依赖在 `pyproject.toml` 中维护，开发依赖放在 `dev`。独立实验服务的运行依赖放在 `lab/requirements.txt`。优先使用标准库和已有依赖，确有需要时才用 `python -m pip` 安装，并说明新增依赖的用途。
+- Agent 的版本和依赖在 `pyproject.toml` 中维护，开发依赖放在 `dev`。独立实验服务的运行依赖放在 `lab/requirements.txt`，本机类型声明等开发依赖放在 `lab/requirements-dev.txt`。优先使用标准库和已有依赖，确有需要时才用 `python -m pip` 安装，并说明新增依赖的用途。
 - 变更依赖前后运行 `python -m pip check`。遇到冲突先核对原因，优先选择兼容方案，不擅自升级、降级或卸载无关包。
 
 ## 项目组织
 
 - Agent 源码放在 `microsre/`，测试放在同级 `tests/`。实验服务和测试分别放在 `lab/services/` 和 `lab/tests/`，与 Agent 互不导入，实验文件不进入 Agent 的 wheel。测试按被测模块组织，文件命名为 `test_<模块名>.py`。
 - 实验链路为 Gateway → Order → Payment。跨服务透传 `X-Request-ID`，便于关联各跳日志。实验请求只模拟支付。区分容器实际日志和 Agent 内置固定样本，不能用样本推断实验环境状态。
+- Order 用 PostgreSQL 唯一约束校验幂等键，调用 Payment 前先提交订单。Payment 用 Redis 原子保存限时回执。依赖故障不能绕过存储返回成功。实验密码与 Agent 配置分开管理，不输出连接凭据或完整 Compose 配置。
 - `microsre` 采用隐式命名空间包，根目录只放 `__main__.py`，子包保留 `__init__.py`。使用绝对导入，不修改 `sys.path`。调整目录时核对 wheel 文件清单、模块入口和 `microsre.cli:app` 控制台入口。
 - 按业务职责划分模块。新增代码先找现有归属，职责独立时再拆分。把相关的数据结构、校验和处理逻辑放在一起，避免把无关功能堆进通用工具模块。
 - 入口负责解析参数、组装依赖和输出结果。业务逻辑与网络请求、文件读写等外部操作分开，依赖通过参数或构造函数显式传入。
@@ -81,7 +82,7 @@ python -m mypy microsre
 python -m pip check
 ```
 
-根目录默认 pytest 只收集 Agent 测试，无需实验服务依赖。修改 `lab/` 时另行运行 `python -m pytest -v lab/tests` 和 `python -m mypy lab`。涉及容器或服务间调用时，在 Docker 可用的环境参照 [README](README.md#微服务实验环境) 验证正常请求、故障传播和恢复，结束后清理本次启动的资源。
+根目录默认 pytest 只收集 Agent 测试，无需实验服务依赖。修改 `lab/` 时另行运行 `python -m pytest -v lab/tests` 和 `python -m mypy lab`。离线测试注入隔离的存储。涉及容器或服务间调用时，在 Docker 可用的环境参照[实验文档](docs/LAB.md)验证正常请求、故障传播和恢复。使用独立的 Compose 项目和测试卷，只清理本次创建的资源，保留用户已有数据。
 
 按变更范围实际运行检查。失败时分析原因、修复本次变更导致的问题并复测，不删除有效断言、不关闭必要检查。明确列出失败或未执行的项目及原因，未运行不得宣称通过。
 

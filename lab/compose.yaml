@@ -32,10 +32,62 @@ services:
     command: ["lab.services.order:app"]
     environment:
       PAYMENT_URL: http://payment:8000
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: microsre
+      PGUSER: microsre
+      PGPASSWORD: ${LAB_POSTGRES_PASSWORD:?请设置 LAB_POSTGRES_PASSWORD}
+    networks: [default, orders]
     depends_on:
       payment:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
 
   payment:
     <<: *service
     command: ["lab.services.payment:app"]
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+    networks: [default, payments]
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17.12-bookworm
+    environment:
+      POSTGRES_DB: microsre
+      POSTGRES_USER: microsre
+      POSTGRES_PASSWORD: ${LAB_POSTGRES_PASSWORD:?请设置 LAB_POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./sql/orders.sql:/docker-entrypoint-initdb.d/orders.sql:ro
+    networks: [orders]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "microsre", "-d", "microsre"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+      start_period: 5s
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    tmpfs: ["/data"]
+    networks: [payments]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+networks:
+  orders:
+    internal: true
+  payments:
+    internal: true
+
+volumes:
+  pgdata:

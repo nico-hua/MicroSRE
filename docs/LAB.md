@@ -1,22 +1,28 @@
 # 微服务实验环境设计
 
-一次结账失败时，客户端只能看见 Gateway 的响应。如何判断请求在哪一跳出了问题？[lab/](../lab/) 把结账拆成三个独立进程，通过真实 HTTP 请求、统一的请求标识和每一跳的访问日志回答这个问题。
+结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。Payment 不扣款，实验无需模型或监控平台。实验服务与 Agent 互不导入，容器故障不会改变 Agent 的[内置样本](../microsre/tools/builtin/data.py)。
 
-支付结果由 Payment 在内存中生成，不扣款，不持久化订单。实验不依赖模型、数据库、Redis 或监控系统。Agent 的[内置样本](../microsre/tools/builtin/data.py)仍是固定数据。停止实验容器不会改变这些样本。
+## 启动与数据保留
+
+先在仓库根目录按 [README](../README.md#微服务实验环境) 启动服务并结账一次。下文在同一个 PowerShell 窗口使用 `$gateway`、`$checkout` 和 `$order`，故障示例另需 `curl.exe`。暂时不要执行 `down`。
+
+- 首次创建的 `lab/.env` 只保存实验用 `LAB_POSTGRES_PASSWORD`。保留原文件，避免同名环境变量覆盖它。不要打印该文件或包含密码的完整 Compose 配置。
+- [Compose](../lab/compose.yaml) 在空的 `pgdata` 命名卷上初始化 PostgreSQL，并执行 [orders.sql](../lab/sql/orders.sql)。重启或重建容器会复用已有数据，修改 SQL 或密码文件不会自动修改现有数据库。
+- Redis 关闭快照和追加日志，数据只驻留内存。停止 Redis 会丢失所有临时回执，以下故障实验只应在本地实验环境执行。
 
 ## 服务拓扑与部署
 
-[Compose](../lab/compose.yaml) 使用同一份 [Dockerfile](../lab/Dockerfile) 构建三个服务，分别由 Uvicorn 加载对应模块的 `app`。容器均监听 8000，使用 Compose 服务名互访。只有 Gateway 在宿主机发布端口，默认绑定 `127.0.0.1:18080`，启动前可设置 `LAB_GATEWAY_PORT` 更换端口。
+三个应用共用 [Dockerfile](../lab/Dockerfile) 和[实验依赖](../lab/requirements.txt)，由 Uvicorn 加载各模块的 `app`，在容器内监听 8000。只有 Gateway 映射到本机，默认地址为 `127.0.0.1:18080`，可用 `LAB_GATEWAY_PORT` 调整端口。
 
-| 服务 | HTTP 入口 | 职责 | 下游地址 |
-| --- | --- | --- | --- |
-| [Gateway](../lab/services/gateway.py) | `POST /checkout` | 校验结账请求，返回支付回执 | `ORDER_URL=http://order:8000` |
-| [Order](../lab/services/order.py) | `POST /orders` | 生成订单 UUID，核对支付回执 | `PAYMENT_URL=http://payment:8000` |
-| [Payment](../lab/services/payment.py) | `POST /payments` | 生成支付 UUID，返回模拟支付结果 | 无 |
+| 服务 | 接口或地址 | 职责 |
+| --- | --- | --- |
+| [Gateway](../lab/services/gateway.py) | `POST /checkout`、`GET /orders/{order_id}` | 校验请求，转发到 `ORDER_URL=http://order:8000` |
+| [Order](../lab/services/order.py) | `POST /orders`、`GET /orders/{order_id}` | 管理订单状态，向 `PAYMENT_URL=http://payment:8000` 请求支付 |
+| [Payment](../lab/services/payment.py) | `POST /payments` | 生成或复用模拟支付回执 |
+| PostgreSQL | `postgres:5432`，镜像 `postgres:17.12-bookworm` | 在内部网络 `orders` 为 Order 保存订单 |
+| Redis | `redis:6379`，镜像 `redis:7.4-alpine` | 在内部网络 `payments` 为 Payment 缓存回执 |
 
-每个服务的 `GET /health` 只检查自身能否响应。例如 Gateway 健康时返回 `{"service":"gateway","status":"ok"}`。Compose 等 Payment 健康后启动 Order，再等 Order 健康后启动 Gateway。运行中即使 Payment 停止，仍能访问网关，观察业务请求如何失败。
-
-实验运行依赖单独声明在 [lab/requirements.txt](../lab/requirements.txt)。镜像构建只复制依赖清单和服务代码。实验服务与 `microsre` 互不导入，Agent 的 wheel 只打包 `microsre` 及其子包。
+Compose 启动时等待各自的直接依赖健康。运行中，应用的 `GET /health` 只检查本进程能否响应。即使支付或查单失败，Gateway 仍可返回 `{"service":"gateway","status":"ok"}`。
 
 ## 一次结账如何完成
 
@@ -26,87 +32,174 @@ sequenceDiagram
     participant C as 客户端
     participant G as Gateway
     participant O as Order
+    participant D as PostgreSQL
     participant P as Payment
-    C->>G: POST /checkout，金额和币种
-    G->>O: POST /orders，转发金额和币种
-    O->>O: 生成 order_id
-    O->>P: POST /payments，附 order_id
-    P->>P: 生成 payment_id
-    P-->>O: 200，返回支付回执
-    O->>O: 核对订单号、金额和币种
-    O-->>G: 201，返回同一回执
-    G->>G: 核对金额和币种
-    G-->>C: 200，返回同一回执
+    participant R as Redis
+    C->>G: POST /checkout，金额、币种及可选幂等键
+    G->>O: POST /orders
+    O->>D: 创建 pending 订单或按键取回已有订单
+    D-->>O: 订单快照
+    alt pending 且参数一致
+        O->>P: POST /payments，附 order_id
+        P->>R: SET NX GET，首份回执有效 86400 秒
+        R-->>P: 首次写入或返回已有回执
+        P-->>O: 200，支付回执
+        O->>D: 核对回执后将 pending 改为 paid
+    else paid 且参数一致
+        O->>O: 从订单还原回执，跳过 Payment
+    end
+    O-->>G: 201，支付回执
+    G-->>C: 200，返回相同回执
+    C->>G: GET /orders/{order_id}
+    G->>O: 按订单号查询
+    O->>D: 读取订单状态
+    D-->>O: 订单快照
+    O-->>G: 200，订单详情
+    G-->>C: 200，订单详情
 ```
 
-三个服务复用 [Pydantic v2 模型](../lab/services/models.py)。Gateway 和 Order 接收相同的请求体。
+上图展示成功路径。三个服务复用 [Pydantic v2 模型](../lab/services/models.py)。成功时 Payment 和 Gateway 返回 200，Order 的 `POST /orders` 保持原有的 201，查单返回 200。
 
-```json
-{"amount_cents": 2599, "currency": "CNY"}
+- 结账和创建订单接收 `{"amount_cents":2599,"currency":"CNY"}`。金额为正整数分，最大 `2^63 - 1`，拒绝字符串、浮点数和布尔值。币种限三个大写英文字母，默认 `CNY`。支付还要提供 UUID 格式的 `order_id`。请求体拒绝额外字段。
+- 成功回执包含 `amount_cents`、`currency`、`order_id`、`payment_id` 和 `status="paid"`。上游校验下游响应结构、金额和币种，Order 另核对订单号。
+- 结账通过幂等校验后，Order 在响应头中返回 `X-Order-ID`，Gateway 收到后回传。即使支付结果未知，也可用它查单。查询只读 PostgreSQL，返回上述五个字段及 `created_at`、`updated_at`。`pending` 和 `failed` 的 `payment_id` 为 `null`。订单不存在返回 404，订单号格式错误返回 422。
+
+### 两层幂等与订单状态
+
+`Idempotency-Key` 可选，由 1 至 128 个可见 ASCII 字符组成，不含空格。重复传该请求头或格式不合法返回 422。**一次业务操作使用一个键，手动重试保留原键和原参数。** 省略时每次结账都会新建订单。同键换金额或币种返回 409，原订单不变。Gateway 只把键转给 Order，Payment 按订单号去重。
+
+| 同键同参数命中的订单 | Order 如何处理 |
+| --- | --- |
+| `pending` | 复用原订单号请求支付。超时、依赖不可用或回执无法确认时，不据此标记失败 |
+| `paid` | 直接从订单返回已保存的回执，不访问 Payment 和 Redis |
+| `failed` | 返回 409，不再次支付。只有 Payment 明确返回业务冲突 409 才会触发此状态 |
+
+[订单存储](../lab/services/postgres.py)通过唯一约束防止同键重复建单。创建和更新各自提交，等待 HTTP 支付时不持有数据库事务。仅 `pending` 可进入终态，并发更新以数据库中先写入的终态为准。
+
+[支付回执存储](../lab/services/receipts.py)使用单条 `SET payment:<order_id> <回执> EX 86400 NX GET`。首次写入后 24 小时过期，重复请求原子地取回已有值，不覆盖也不续期。同订单号、同金额和币种返回原支付号，参数不一致返回 409。
+
+PostgreSQL 和 Redis 之间没有分布式事务。若 Payment 已成功而 Order 未记录结果，订单可能仍为 `pending`。这时同键重试依赖 Redis 中的回执。过期或重启 Redis 后可能生成新支付号，无法保证支付只发生一次。服务不自动重放请求。
+
+### 验证重复支付与冲突
+
+在 README 的原幂等键下将金额改为 2600 分，Gateway 应返回 409。
+
+```powershell
+$originalKey = $checkout.Headers['Idempotency-Key']
+'{"amount_cents":2600}' | curl.exe -sS -i -H 'Content-Type: application/json' `
+    -H "Idempotency-Key: $originalKey" --data-binary '@-' "$gateway/checkout"
 ```
 
-- `amount_cents` 是以分为单位的正整数。示例金额为人民币 25.99 元。字符串、浮点数和布尔值都会被拒绝。
-- `currency` 由三个大写英文字母组成，省略时默认为 `CNY`。这里只检查格式。Payment 还要求合法的 `order_id`。请求体不接受额外字段。
-- 成功回执必须包含金额、币种、两个 UUID 和 `status="paid"`。即使下游返回 2xx，回执缺失字段或与请求不符也会被拒绝。
+在停止 Redis 前，用 Order 容器访问内部 Payment，复用 README 中刚生成的订单号。这样能绕过 Order 对 `paid` 订单的直接返回。首次请求应返回 200 和原支付号，改金额后应返回 409。两次查看的 TTL（剩余秒数）应为正数，重放不会刷新它。
 
-下例为一次本机 Compose 验证中返回的回执。再次提交会生成新的订单号和支付号。
+```powershell
+$receipt = "payment:$($order.order_id)"
+docker compose --env-file lab/.env -f lab/compose.yaml exec -T redis redis-cli TTL $receipt
+@'
+import sys
+import httpx
 
-```json
-{
-  "amount_cents": 2599,
-  "currency": "CNY",
-  "order_id": "051f7120-56f0-45ad-9bf5-f1d0a5142fe9",
-  "payment_id": "daf579b8-3474-4864-97da-769579c7f839",
-  "status": "paid"
-}
+for amount in (2599, 2600):
+    body = dict(order_id=sys.argv[1], amount_cents=amount, currency="CNY")
+    result = httpx.post("http://payment:8000/payments", json=body)
+    print(result.status_code, result.json())
+'@ | docker compose --env-file lab/.env -f lab/compose.yaml exec -T order python - $order.order_id
+docker compose --env-file lab/.env -f lab/compose.yaml exec -T redis redis-cli TTL $receipt
 ```
 
 ## 连接、超时与错误映射
 
-[公共处理逻辑](../lab/services/common.py)通过 FastAPI 的 `lifespan` 管理 HTTPX 异步客户端。Gateway 和 Order 在启动时读取并校验下游地址，复用各自的连接池，退出时关闭。连接超时均为 1 秒。读、写和连接池等待超时在 Gateway 各为 5 秒，在 Order 各为 3 秒。这些限制分别生效，不能相加当成整条调用链的时间保证。
+[公共处理逻辑](../lab/services/common.py)用 FastAPI 的 `lifespan` 管理客户端和连接池。每一跳只报告自己直接访问的服务或依赖。HTTPX 连接超时为 1 秒，读写和等待连接池的超时在 Gateway 各为 5 秒，在 Order 各为 3 秒。PostgreSQL 每次存储操作限时 1 秒，Redis 写入及查重限时 2 秒。这些限制分别生效。
 
-`X-Request-ID` 用来关联日志，没有幂等去重功能。为避免重复下单或支付，两个调用方都不自动重试 POST 请求。
-
-| 当前服务遇到的情况 | HTTP 状态码 | 响应中的 `detail.code` |
+| 当前服务遇到的情况 | HTTP 状态码 | 说明 |
 | --- | --- | --- |
-| 请求体校验失败，未访问下游 | 422 | FastAPI 返回字段校验错误列表 |
-| 连接失败等网络错误 | 503 | `downstream_unavailable` |
-| 本跳超时或收到下游 504 | 504 | `downstream_timeout` |
-| 其他 HTTP 请求错误或下游返回其他非 2xx 状态 | 502 | `downstream_error` |
-| 成功响应无法解析或回执不匹配 | 502 | `invalid_response` |
-
-每一跳只报告自己直接访问的服务。比如 Gateway 返回 `{"detail":{"service":"order","code":"downstream_timeout"}}`，只能说明 Gateway 收到或遇到了超时，还需检查 Order 的日志才能继续定位。
+| 入参校验失败 | 422 | 未调用下游 |
+| 查无订单或业务冲突 | 404 或 409 | 查询 404、冲突 409 沿链路保留 |
+| 直接访问 PostgreSQL 或 Redis 失败 | 503 或 504 | 不可用为 `dependency_unavailable`，超时为 `dependency_timeout` |
+| 到下游的 HTTP 连接失败 | 503 | `downstream_unavailable` |
+| 本跳 HTTP 超时或下游返回 504 | 504 | `downstream_timeout` |
+| 其他下游错误，包括下游 503 | 502 | `downstream_error` |
+| 下游成功响应无法解析或回执不匹配 | 502 | `invalid_response` |
 
 ## 按请求标识定位故障
 
-入口接受 1 到 128 个英文字母、数字或 `._:-` 字符组成的 `X-Request-ID`，缺失或非法时生成 UUID。后续请求原样转发，各服务都将标识写回响应头。建议每次实验使用不同的标识。
+每次 HTTP 请求使用独立的 `X-Request-ID`，用于关联各跳日志。可传 1 至 128 个英文字母、数字或 `._:-` 字符。缺失或无效时生成 UUID。各服务向下转发并在响应头回传。重试时可改变请求标识，同时保持幂等键不变。
 
-每个请求结束时向标准输出写一条 JSON 日志。`timestamp` 是 UTC 时间，`service`、`method` 和 `path` 标识当前接口，`request_id` 串联各跳，`status_code` 是本服务返回的状态，`duration_ms` 是本跳耗时。上游耗时包含等待下游的时间，不应把三条日志的耗时相加。
+每次请求结束都输出 JSON 日志。按 `request_id` 对照 `timestamp`（UTC）、`service`、`method`、`path`、`status_code` 和 `duration_ms`。上游耗时已包含等待下游的时间。通过 `downstream` 和 `downstream_status` 追踪 HTTP 调用，再看 `dependency` 和 `error_code` 识别依赖故障。用 `order_id` 关联同一订单的不同尝试，避免将幂等键写入日志。
 
-按 [README 的 PowerShell 步骤](../README.md#微服务实验环境)启动、结账、停止 Payment 并再次结账。在仓库根目录按本次标识过滤日志。
+以下是本机 Compose 实测中的三次独立停机。客户端都收到了 504，但沿请求标识找到的最后一跳不同。其他环境也可能立即报告连接失败，此时按上表解读 503 和 502。
+
+| 停止的服务 | 最后收到该请求的应用 | 该应用记录的错误 | 对订单的影响 |
+| --- | --- | --- | --- |
+| PostgreSQL | Order | `dependency_timeout`，依赖为 `postgresql` | 本次未写入订单，未调用 Payment |
+| Redis | Payment | `dependency_timeout`，依赖为 `redis` | 原订单保留 `pending` |
+| Payment | Order | `downstream_timeout`，下游为 `payment` | 原订单保留 `pending` |
+
+### Redis 或 Payment 停止时恢复同一订单
+
+以下示例先停止 Redis。要单独测试 Payment，可在完成一轮恢复后将 `$target` 换成 `'payment'`，从生成新键开始重复执行。**请使用新幂等键**，以免命中已支付订单而跳过故障点。
 
 ```powershell
-docker compose -f lab/compose.yaml logs --no-log-prefix gateway order payment |
-    Select-String -SimpleMatch 'checkout-down'
+$target = 'redis'
+$key = [guid]::NewGuid().ToString()
+$trace = [guid]::NewGuid().ToString()
+docker compose --env-file lab/.env -f lab/compose.yaml stop $target
+Invoke-RestMethod -Uri "$gateway/health"
+$reply = $checkout.Body | curl.exe -sS -i -H 'Content-Type: application/json' -H "Idempotency-Key: $key" `
+    -H "X-Request-ID: down-$trace" --data-binary '@-' "$gateway/checkout"
+$reply
+docker compose --env-file lab/.env -f lab/compose.yaml logs --no-log-prefix gateway order payment |
+    Select-String -SimpleMatch "down-$trace"
 ```
 
-下面摘录一次本机停机实测中 `request_id=verify31-stopped` 的关键字段。破折号表示该字段不存在。
+- Redis 不可用时，Payment 可能记录 `dependency_unavailable` 并返回 503，Order 和 Gateway 返回 502。若依赖超时，504 沿链路传递。
+- Payment 停止时，Order 连接失败会返回 503，Gateway 将其映射为 502。若连接超时，两者都返回 504。只看 Gateway 的响应无法区分这些原因。
 
-| `service` | `path` | `status_code` | `downstream` | `downstream_status` | `error_code` |
-| --- | --- | --- | --- | --- | --- |
-| gateway | /checkout | 504 | order | 504 | downstream_timeout |
-| order | /orders | 504 | payment | — | downstream_timeout |
+从响应头取出订单号，查单确认 `pending`。若网关未收到 Order 响应，可能缺少该响应头。恢复后仍按原键和原参数重试，核对返回的订单号和 `paid` 状态。
 
-1. Gateway 收到了 Order 的 HTTP 504。沿 `downstream` 继续查 Order。
-2. Order 记录了超时，但没有 `downstream_status`，说明它没有收到 Payment 的 HTTP 响应。本次实验中已手动停止 Payment。仅凭这两条日志，无法区分停机、网络延迟等具体原因。
-3. 如果网络立即报告连接失败，Order 会返回 503，Gateway 收到 503 后返回 502。两条路径都应检查 Order 到 Payment 这一跳。
-4. 执行 `docker compose -f lab/compose.yaml up -d --wait payment`。使用新标识重新结账，核对三个服务各有一条日志，Gateway、Order、Payment 分别返回 200、201、200。实验结束执行 `docker compose -f lab/compose.yaml down`。
+```powershell
+$pendingId = ($reply -match '^X-Order-ID:') -replace '^X-Order-ID:\s*', ''
+if ($pendingId) { Invoke-RestMethod -Uri "$gateway/orders/$pendingId" }
+
+docker compose --env-file lab/.env -f lab/compose.yaml up -d --wait $target
+$retry = $checkout.Clone()
+$retry.Headers = @{ 'Idempotency-Key' = $key; 'X-Request-ID' = "retry-$trace" }
+$recovered = Invoke-RestMethod @retry
+Invoke-RestMethod -Uri "$gateway/orders/$($recovered.order_id)"
+```
+
+### PostgreSQL 停止时查询已有订单
+
+使用最初成功的订单，排除新订单创建和支付的影响。数据库停机期间，Order 直接访问 PostgreSQL 失败，Gateway 应返回 502 或 504。恢复后应能查询到原支付号。
+
+```powershell
+$probe = [guid]::NewGuid().ToString()
+docker compose --env-file lab/.env -f lab/compose.yaml stop postgres
+curl.exe -sS -i -H "X-Request-ID: db-$probe" "$gateway/orders/$($order.order_id)"
+docker compose --env-file lab/.env -f lab/compose.yaml logs --no-log-prefix gateway order |
+    Select-String -SimpleMatch "db-$probe"
+docker compose --env-file lab/.env -f lab/compose.yaml up -d --wait postgres
+Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
+```
+
+### 停止和重新启动
+
+```powershell
+docker compose --env-file lab/.env -f lab/compose.yaml down
+```
+
+上述命令移除容器和网络，保留 `pgdata`。不要加 `-v`，它会删除数据卷和实验订单。要验证持久化，在同一窗口重新启动并查原订单。
+
+```powershell
+docker compose --env-file lab/.env -f lab/compose.yaml up -d --wait
+Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
+docker compose --env-file lab/.env -f lab/compose.yaml down
+```
 
 ## 离线验证
 
-按[本地测试说明](../README.md#单独验证实验服务)准备依赖后，在仓库根目录运行 `python -m pytest -v lab/tests`。测试无需 Docker 和模型凭据。
+按[本地测试说明](../README.md#单独验证实验服务)准备依赖，在仓库根目录运行 `python -m pytest -v lab/tests` 和 `python -m mypy lab`。无需 Docker 或真实凭据。
 
-- [服务链路测试](../lab/tests/test_services.py)通过 HTTPX 在进程内路由到三个 FastAPI 应用，检查请求体、标识传递、回执校验、故障传播和恢复。
-- [日志与配置测试](../lab/tests/test_request_logs.py)检查 JSON 字段、参数脱敏、下游地址校验及客户端复用与释放。
-
-离线测试不经过容器网络。修改端口、服务名、健康检查或构建配置后，还需用 Compose 重跑完整实验。
+- [服务链路](../lab/tests/test_services.py)和[日志测试](../lab/tests/test_request_logs.py)在进程内调用 FastAPI 应用。
+- [幂等测试](../lab/tests/test_idempotency.py)覆盖并发请求、明确失败和支付成功但订单回写失败后的手动重试。
+- [PostgreSQL](../lab/tests/test_postgres.py) 和 [Redis](../lab/tests/test_receipts.py) 测试替换驱动调用。容器网络、SQL 初始化和实际数据保留行为仍需用 Compose 验证。

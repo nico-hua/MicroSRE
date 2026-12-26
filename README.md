@@ -174,47 +174,35 @@ python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_las
 
 ## 微服务实验环境
 
-[lab/](lab/) 用 Docker Compose 启动 Gateway、Order 和 Payment。三个服务通过 HTTP 调用，支付只做模拟。**Agent 尚未接入实验服务**，启停容器不会改变内置日志、指标和状态样本。服务拓扑、接口契约和故障分析见[微服务实验环境设计](docs/LAB.md)。
+[lab/](lab/) 独立运行 Gateway、Order、Payment、PostgreSQL 和 Redis。可以结账、查单、重放请求并观察依赖故障。Payment 只模拟支付，不扣款。**Agent 尚未接入实验环境**，启停容器不会改变内置样本。
 
-### 启动并提交订单
-
-启动 Docker，在仓库根目录用同一个 PowerShell 窗口执行下列命令。需要支持 `--wait` 的 Docker Compose 和 `curl.exe`。只有 Gateway 映射到本机，默认地址为 `http://127.0.0.1:18080`。若端口被占用，启动前可设置 `$env:LAB_GATEWAY_PORT = '18081'`。
+在仓库根目录打开 PowerShell，启动 Docker，使用支持 `--wait` 的 Docker Compose。第一次运行时用 Python 在已忽略的 `lab/.env` 中生成随机数据库密码。后续沿用该文件，不要提交、展示或覆盖它。若默认端口被占用，启动前设置 `$env:LAB_GATEWAY_PORT = '18081'`。
 
 ```powershell
-docker compose -f lab/compose.yaml up --build -d --wait
+if (-not (Test-Path -LiteralPath lab/.env)) {
+    python -c "from secrets import token_hex; open('lab/.env', 'x', encoding='ascii').write('LAB_POSTGRES_PASSWORD=' + token_hex(32) + '\n')"
+}
+docker compose --env-file lab/.env -f lab/compose.yaml up --build -d --wait
+
 $port = if ($env:LAB_GATEWAY_PORT) { $env:LAB_GATEWAY_PORT } else { '18080' }
 $gateway = "http://127.0.0.1:$port"
-curl.exe -sS -i "$gateway/health"
-
-function Invoke-MicroSRECheckout([string]$RequestId) {
-    $body = '{"amount_cents":2599,"currency":"CNY"}'
-    $body | curl.exe -sS -i -H 'Content-Type: application/json' -H "X-Request-ID: $RequestId" --data-binary '@-' "$gateway/checkout"
+Invoke-RestMethod -Uri "$gateway/health"
+$checkout = @{
+    Method = 'Post'
+    Uri = "$gateway/checkout"
+    ContentType = 'application/json'
+    Headers = @{ 'Idempotency-Key' = [guid]::NewGuid().ToString() }
+    Body = '{"amount_cents":2599,"currency":"CNY"}'
 }
-
-Invoke-MicroSRECheckout 'checkout-ok'
-docker compose -f lab/compose.yaml logs gateway order payment | Select-String -SimpleMatch 'checkout-ok'
+$order = Invoke-RestMethod @checkout
+$order
+Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
 ```
 
-`POST /checkout` 成功时应返回 HTTP 200，响应头带有 `X-Request-ID: checkout-ok`。响应体包含 `amount_cents=2599`、`currency=CNY`、`status=paid` 以及本次生成的 `order_id` 和 `payment_id`。在三处日志中查找同一请求标识，核对每一跳的状态码和耗时。
-
-### 停止支付服务并恢复
+结账和查单都应返回 `paid`。保持 `$checkout` 不变，再执行 `Invoke-RestMethod @checkout` 应得到相同的订单号和支付号。继续在同一窗口[验证重复支付与冲突](docs/LAB.md#验证重复支付与冲突)或[复现依赖故障](docs/LAB.md#按请求标识定位故障)。实验结束后执行以下命令，PostgreSQL 的订单仍在，Redis 的临时回执会丢失。
 
 ```powershell
-docker compose -f lab/compose.yaml stop payment
-curl.exe -sS -i "$gateway/health"
-Invoke-MicroSRECheckout 'checkout-down'
-docker compose -f lab/compose.yaml logs gateway order | Select-String -SimpleMatch 'checkout-down'
-
-docker compose -f lab/compose.yaml up -d --wait payment
-Invoke-MicroSRECheckout 'checkout-recovered'
-```
-
-Payment 停止后，Gateway 的 `/health` 仍返回 200，`/checkout` 会失败。按 `checkout-down` 对照日志，如果 Order 连接 Payment 超时，Order 和 Gateway 都返回 504。如果连接立即失败，Order 返回 503，Gateway 返回 502。恢复后再次提交订单应返回 200。详见[按请求标识定位故障](docs/LAB.md#按请求标识定位故障)。
-
-实验结束后，在同一窗口停止并清理容器和网络。
-
-```powershell
-docker compose -f lab/compose.yaml down
+docker compose --env-file lab/.env -f lab/compose.yaml down
 ```
 
 ## 本地开发
@@ -246,10 +234,10 @@ python -m pip check
 
 ### 单独验证实验服务
 
-通过 Compose 启动时，镜像构建会安装[实验服务依赖](lab/requirements.txt)。本机的[实验测试](lab/tests/)直接在进程内调用服务，无需 Docker。先按[安装说明](#安装)安装开发工具，再在仓库根目录执行以下命令。
+镜像构建只安装[实验运行依赖](lab/requirements.txt)。本地[实验开发依赖](lab/requirements-dev.txt)另含 mypy 所需的 `asyncpg-stubs` 类型声明。[实验测试](lab/tests/)在进程内调用服务，替换数据库和 Redis 驱动调用，无需 Docker。先按[安装说明](#安装)安装开发工具，再在仓库根目录执行以下命令。
 
 ```powershell
-python -m pip install -r lab/requirements.txt
+python -m pip install -r lab/requirements-dev.txt
 python -m pytest -v lab/tests
 python -m mypy lab
 ```
