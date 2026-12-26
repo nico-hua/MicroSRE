@@ -4,6 +4,8 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目目标�
 
 用 `microsre tools list` 查看可用工具。默认只加载四个内置工具，可查询系统时间和可复现的模拟故障。也可通过 MCP（Model Context Protocol，模型上下文协议）接入外部只读工具。**启用 MCP 后，列出工具也会连接相应服务。`ask` 还会请求真实模型，可能产生费用。** 想在本地验证流程，可运行[离线调查测试](#工具调用)，无需密钥或外部服务。
 
+想观察一次服务故障如何沿 HTTP 调用链传播，可以单独启动[微服务实验环境](#微服务实验环境)，无需安装 Agent 或配置模型。
+
 ## 安装
 
 需要 **Python 3.11+** 和 **pip**。在仓库根目录选择以下一种方式安装。项目包已移到根目录，使用旧目录布局做过可编辑安装的开发者需要重新执行一次可编辑安装，以便从其他目录启动命令。
@@ -170,9 +172,54 @@ python -m pytest -v tests/test_concurrency.py tests/test_mcp_concurrency.py
 python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_last_batch_exceeds_thirty
 ```
 
+## 微服务实验环境
+
+[lab/](lab/) 用 Docker Compose 启动 Gateway、Order 和 Payment。三个服务通过 HTTP 调用，支付只做模拟。**Agent 尚未接入实验服务**，启停容器不会改变内置日志、指标和状态样本。服务拓扑、接口契约和故障分析见[微服务实验环境设计](docs/LAB.md)。
+
+### 启动并提交订单
+
+启动 Docker，在仓库根目录用同一个 PowerShell 窗口执行下列命令。需要支持 `--wait` 的 Docker Compose 和 `curl.exe`。只有 Gateway 映射到本机，默认地址为 `http://127.0.0.1:18080`。若端口被占用，启动前可设置 `$env:LAB_GATEWAY_PORT = '18081'`。
+
+```powershell
+docker compose -f lab/compose.yaml up --build -d --wait
+$port = if ($env:LAB_GATEWAY_PORT) { $env:LAB_GATEWAY_PORT } else { '18080' }
+$gateway = "http://127.0.0.1:$port"
+curl.exe -sS -i "$gateway/health"
+
+function Invoke-MicroSRECheckout([string]$RequestId) {
+    $body = '{"amount_cents":2599,"currency":"CNY"}'
+    $body | curl.exe -sS -i -H 'Content-Type: application/json' -H "X-Request-ID: $RequestId" --data-binary '@-' "$gateway/checkout"
+}
+
+Invoke-MicroSRECheckout 'checkout-ok'
+docker compose -f lab/compose.yaml logs gateway order payment | Select-String -SimpleMatch 'checkout-ok'
+```
+
+`POST /checkout` 成功时应返回 HTTP 200，响应头带有 `X-Request-ID: checkout-ok`。响应体包含 `amount_cents=2599`、`currency=CNY`、`status=paid` 以及本次生成的 `order_id` 和 `payment_id`。在三处日志中查找同一请求标识，核对每一跳的状态码和耗时。
+
+### 停止支付服务并恢复
+
+```powershell
+docker compose -f lab/compose.yaml stop payment
+curl.exe -sS -i "$gateway/health"
+Invoke-MicroSRECheckout 'checkout-down'
+docker compose -f lab/compose.yaml logs gateway order | Select-String -SimpleMatch 'checkout-down'
+
+docker compose -f lab/compose.yaml up -d --wait payment
+Invoke-MicroSRECheckout 'checkout-recovered'
+```
+
+Payment 停止后，Gateway 的 `/health` 仍返回 200，`/checkout` 会失败。按 `checkout-down` 对照日志，如果 Order 连接 Payment 超时，Order 和 Gateway 都返回 504。如果连接立即失败，Order 返回 503，Gateway 返回 502。恢复后再次提交订单应返回 200。详见[按请求标识定位故障](docs/LAB.md#按请求标识定位故障)。
+
+实验结束后，在同一窗口停止并清理容器和网络。
+
+```powershell
+docker compose -f lab/compose.yaml down
+```
+
 ## 本地开发
 
-源码位于 [microsre/](microsre/)，测试位于 [tests/](tests/)。项目依赖、命令行入口和开发检查配置统一在 [pyproject.toml](pyproject.toml) 中维护。`microsre` 是隐式命名空间包，根目录仅用 [`__main__.py`](microsre/__main__.py) 启动 CLI。
+Agent 源码位于 [microsre/](microsre/)，测试位于 [tests/](tests/)。Agent 依赖、命令行入口和开发检查配置统一在 [pyproject.toml](pyproject.toml) 中维护。`microsre` 是隐式命名空间包，根目录仅用 [`__main__.py`](microsre/__main__.py) 启动 CLI。
 
 | 子包 | 职责 |
 | --- | --- |
@@ -182,7 +229,7 @@ python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_las
 | [llm](microsre/llm/) | 模型接口、OpenAI 兼容客户端与协议转换 |
 | [tools](microsre/tools/) | 加载内置工具和 MCP 工具、注册工具、校验参数并执行调用 |
 
-在仓库根目录运行离线测试并查看覆盖率。
+在仓库根目录运行 Agent 离线测试并查看覆盖率。默认不收集 `lab/tests/`，无需安装实验服务依赖。
 
 ```powershell
 python -m pytest -v --cov=microsre
@@ -195,6 +242,16 @@ python -m ruff check .
 python -m ruff format --check .
 python -m mypy microsre
 python -m pip check
+```
+
+### 单独验证实验服务
+
+通过 Compose 启动时，镜像构建会安装[实验服务依赖](lab/requirements.txt)。本机的[实验测试](lab/tests/)直接在进程内调用服务，无需 Docker。先按[安装说明](#安装)安装开发工具，再在仓库根目录执行以下命令。
+
+```powershell
+python -m pip install -r lab/requirements.txt
+python -m pytest -v lab/tests
+python -m mypy lab
 ```
 
 ### 可选的在线测试

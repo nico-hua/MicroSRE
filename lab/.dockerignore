@@ -1,0 +1,7 @@
+# 只向构建器发送服务源码和依赖声明。
+*
+!requirements.txt
+!__init__.py
+!services/
+services/*
+!services/*.py

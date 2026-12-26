@@ -2,7 +2,7 @@
 
 ## 入口和配置
 
-仓库根目录的 [microsre/](../microsre/) 是隐式命名空间包。setuptools 从仓库根目录发现 `microsre` 和它的子包，构建结果包含 [`__main__.py`](../microsre/__main__.py)，不会打包同级的测试和文档。模块入口和 `microsre.cli:app` 脚本入口都启动 [cli 包](../microsre/cli/__init__.py)导出的同一个 Typer 应用。
+仓库根目录的 [microsre/](../microsre/) 是隐式命名空间包。setuptools 从仓库根目录发现 `microsre` 和它的子包，构建结果包含 [`__main__.py`](../microsre/__main__.py)，不包含同级测试、文档和独立的[实验服务](#实验服务调用链)。模块入口和 `microsre.cli:app` 脚本入口都启动 [cli 包](../microsre/cli/__init__.py)导出的同一个 Typer 应用。
 
 [cli/app.py](../microsre/cli/app.py) 的根回调处理帮助和版本。`tools list` 和 `ask` 都在 `with load_tool_registry() as registry:` 内使用工具。`tools list` 按注册顺序显示名称和说明，无需 `.env`，也不调用模型，但会连接已启用的 MCP 服务发现工具。**`ask` 会请求真实模型，可能产生费用。**
 
@@ -242,3 +242,9 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 ```
 
 [真实模型集成测试](../tests/integration/test_llm_live.py)分别验证文本问答和工具调用，日志查询仍使用本地 `FakeTool`。两项测试默认跳过，只有显式传入 `--run-llm-live` 才会启用。配置和使用示例见 [README](../README.md#模型配置与文本问答)。
+
+## 实验服务调用链
+
+[微服务实验环境](LAB.md)位于独立的 [lab/](../lab/) 目录。Gateway 接收结账请求，Order 创建订单，Payment 模拟支付。三个 FastAPI 服务通过 HTTP 通信，使用 `X-Request-ID` 关联每一跳的 JSON 日志。只有 Gateway 发布本机端口。
+
+实验服务与 Agent 互不导入。内置工具继续读取固定样本，样本中的 Redis 连接错误与实验容器状态无关。观察真实 HTTP 故障传播时，按 [README](../README.md#微服务实验环境) 启停 Payment，查看容器日志和响应码。

@@ -1,0 +1,41 @@
+name: microsre-lab
+
+x-service: &service
+  build: .
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - |
+        from urllib.request import urlopen
+        urlopen("http://127.0.0.1:8000/health", timeout=2).close()
+    interval: 5s
+    timeout: 3s
+    retries: 5
+    start_period: 5s
+
+services:
+  gateway:
+    <<: *service
+    command: ["lab.services.gateway:app"]
+    ports:
+      - "127.0.0.1:${LAB_GATEWAY_PORT:-18080}:8000"
+    environment:
+      ORDER_URL: http://order:8000
+    depends_on:
+      order:
+        condition: service_healthy
+
+  order:
+    <<: *service
+    command: ["lab.services.order:app"]
+    environment:
+      PAYMENT_URL: http://payment:8000
+    depends_on:
+      payment:
+        condition: service_healthy
+
+  payment:
+    <<: *service
+    command: ["lab.services.payment:app"]

@@ -1,5 +1,11 @@
 # MicroSRE 开发进度
 
+## 2026-12-27
+
+- Phase 3.1 搭建独立的 [微服务实验环境](LAB.md)，用 Docker Compose 启动 Gateway、Order 和 Payment，按 `X-Request-ID` 关联各跳 JSON 日志。
+- 两次实测结账均为 200，停止 Payment 后 Order 和 Gateway 均返回 504，重启后结账恢复到 200。
+- Agent 432 项和实验服务 34 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
+
 ## 2026-12-26
 
 - 完成工程初始化和 Phase 1，实现同步 Agent Loop、OpenAI 兼容客户端、Function Calling、模型重试、统计与 [CLI 问答](CLI.md)。拆分配置和命令入口，模型与工具独立控制超时。
