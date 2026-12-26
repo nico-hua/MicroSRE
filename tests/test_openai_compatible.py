@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import traceback
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from microsre.llm.exceptions import (
 )
 from microsre.llm.openai_compatible import OpenAICompatibleClient
 from microsre.tools.base import ToolDefinition
+from tests.fakes import FakeTool
 
 MARKER = "offline-only-marker"
 QUESTION = Message(role="user", content="介绍微服务")
@@ -53,7 +55,10 @@ def offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 class MockAPI:
     """在 HTTP 边界记录请求，返回预设响应或触发传输错误。"""
 
-    def __init__(self, response: httpx.Response | httpx.TransportError) -> None:
+    def __init__(
+        self,
+        response: httpx.Response | httpx.TransportError | Callable[[httpx.Request], httpx.Response],
+    ) -> None:
         """保存离线响应及实际收到的请求。"""
         self.response = response
         self.requests: list[httpx.Request] = []
@@ -64,6 +69,8 @@ class MockAPI:
         self.requests.append(request)
         if isinstance(self.response, httpx.TransportError):
             raise self.response
+        if callable(self.response):
+            return self.response(request)
         return self.response
 
 
@@ -245,20 +252,174 @@ def test_invalid_response_is_not_an_answer(response: httpx.Response) -> None:
     assert MARKER not in "".join(traceback.format_exception(caught.value))
 
 
-def test_rejects_tool_inputs_before_sending() -> None:
-    """工具定义、含请求的助手消息和工具结果都不能被静默丢弃。"""
+def function_call(
+    call_id: str = "c1", arguments: str = "{}", name: str = "query_logs"
+) -> dict[str, object]:
+    """构造模型返回的单个 function 请求，参数保留为协议中的字符串。"""
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+
+
+def test_payment_investigation_with_function_calling() -> None:
+    """从实际发出的第二轮请求读取日志，验证 SDK 与执行循环的完整交互。"""
+    question = "支付服务为什么失败？"
+    evidence = "Redis connection refused"
+    tool = FakeTool({"payment": evidence})
+    call = function_call("pay-7", '{"service":"payment"}')
+
+    def investigate(request: httpx.Request) -> httpx.Response:
+        """第一轮请求查询，只有看到匹配的支付日志后才给出诊断。"""
+        last = json.loads(request.content)["messages"][-1]
+        if last["role"] == "user":
+            return completion(
+                {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
+            )
+        observation = json.loads(last["content"])
+        matched = last["tool_call_id"] == "pay-7" and observation["result"] == evidence
+        answer = "支付服务连接 Redis 被拒绝，需核查实例状态。" if matched else "证据不足。"
+        return completion({"role": "assistant", "content": answer})
+
+    api = MockAPI(investigate)
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        result = AgentLoop(client, [tool], system_prompt="只读调查").run(question)
+
+    first, second = [json.loads(request.content) for request in api.requests]
+    initial = [{"role": "system", "content": "只读调查"}, {"role": "user", "content": question}]
+    assert first == {
+        "model": "test-model",
+        "stream": False,
+        "messages": initial,
+        "tool_choice": "auto",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "query_logs",
+                    "description": "查询指定服务的日志",
+                    "parameters": tool.parameters.model_json_schema()
+                    | {"additionalProperties": False},
+                },
+            }
+        ],
+    }
+    feedback = ToolResult(tool_call_id="pay-7", status="success", result=evidence)
+    assert second == first | {
+        "messages": [
+            *initial,
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "pay-7", "content": feedback.model_dump_json()},
+        ]
+    }
+    assert result.messages[2] == Message(
+        role="assistant",
+        tool_calls=[
+            ToolCall(tool_call_id="pay-7", name="query_logs", arguments={"service": "payment"})
+        ],
+    )
+    assert tool.calls == [{"service": "payment", "limit": 10}]
+    assert (result.model_call_count, result.tool_call_count) == (2, 1)
+    assert result.final_answer == "支付服务连接 Redis 被拒绝，需核查实例状态。"
+    assert result.stop_reason == "final_answer"
+
+
+def test_multiple_calls_keep_text_and_send_each_error_to_model() -> None:
+    """同轮混合业务错误、执行失败和成功时，每个结果都须关联原请求。"""
+    calls = [
+        function_call("missing", name="not_registered"),
+        function_call("invalid", '{"service":"payment","limit":"5"}'),
+        function_call("failed", '{"service":"payment"}'),
+        function_call("ok", '{"service":"order"}', name="query_order_logs"),
+    ]
+    assistant = {"role": "assistant", "content": "查询支付和订单日志", "tool_calls": calls}
+    responses = iter(
+        [
+            completion(assistant, "tool_calls"),
+            completion({"role": "assistant", "content": "仅查到订单日志。"}),
+        ]
+    )
+    api = MockAPI(lambda request: next(responses))
+    payment = FakeTool({"payment": RuntimeError(MARKER)})
+    order = FakeTool({"order": "正常"}, name="query_order_logs")
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        result = AgentLoop(client, [payment, order]).run("调查支付故障")
+
+    assert result.tool_call_count == 4
+    assert payment.calls == [{"service": "payment", "limit": 10}]
+    assert order.calls == [{"service": "order", "limit": 10}]
+    first, second = [json.loads(request.content) for request in api.requests]
+    assert [tool["function"]["name"] for tool in first["tools"]] == [
+        "query_logs",
+        "query_order_logs",
+    ]
+    assert second["tools"] == first["tools"]
+    _, replay, *feedback = second["messages"]
+    assert replay == assistant
+    ids = ["missing", "invalid", "failed", "ok"]
+    assert [item["role"] for item in feedback] == ["tool"] * 4
+    assert [item["tool_call_id"] for item in feedback] == ids
+    results = [json.loads(item["content"]) for item in feedback]
+    assert [item["tool_call_id"] for item in results] == ids
+    assert [item["status"] for item in results] == ["error", "error", "error", "success"]
+    assert [item["error_code"] for item in results[:3]] == [
+        "unknown_tool",
+        "invalid_arguments",
+        "execution_error",
+    ]
+    assert all(item["error"] for item in results[:3])
+    assert MARKER not in api.requests[1].content.decode()
+    assert results[-1]["result"] == "正常"
+
+
+def test_tool_choice_is_optional_and_history_is_unchanged() -> None:
+    """带工具时仍能直接回答，嵌套参数和乱序返回的结果按原样发送。"""
+    tool = ToolDefinition(name="query", description="查询", parameters={"type": "object"})
+    first = ToolCall(tool_call_id="a", name="query", arguments={"filter": ["支付", None, True]})
+    second = ToolCall(tool_call_id="b", name="query")
+    history = [
+        QUESTION,
+        Message(role="assistant", tool_calls=[first, second]),
+        Message(role="tool", tool_result=ToolResult(tool_call_id="b", status="success")),
+        Message(
+            role="tool",
+            tool_result=ToolResult(tool_call_id="a", status="success", result={"记录": [1]}),
+        ),
+    ]
+    original = deepcopy((history, tool))
+    api = MockAPI(completion({"role": "assistant", "content": "已查询。"}))
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        reply = client.chat(history, [tool])
+
+    assert reply == Message(role="assistant", content="已查询。")
+    assert (history, tool) == original
+    payload = json.loads(api.requests[0].content)
+    assert payload["tool_choice"] == "auto"
+    _, request, b, a = payload["messages"]
+    assert json.loads(request["tool_calls"][0]["function"]["arguments"]) == first.arguments
+    assert [b["tool_call_id"], a["tool_call_id"]] == ["b", "a"]
+    assert json.loads(b["content"])["result"] is None
+    assert json.loads(a["content"])["result"] == {"记录": [1]}
+
+
+def test_rejects_unpaired_history_before_sending() -> None:
+    """缺少、重复、错误配对或被其他消息打断的工具结果都不能发给模型。"""
     api = MockAPI(httpx.Response(500))
-    tool = ToolDefinition(name="query", description="查询", parameters={})
     call = ToolCall(tool_call_id="c1", name="query")
     request = Message(role="assistant", content="先查询", tool_calls=[call])
-    result = ToolResult(tool_call_id="c1", status="success", result="OK")
+    result = Message(role="tool", tool_result=ToolResult(tool_call_id="c1", status="success"))
+    wrong = Message(role="tool", tool_result=ToolResult(tool_call_id="c2", status="success"))
     with OpenAICompatibleClient(transport=api.transport) as client:
-        with pytest.raises(LLMUnsupportedToolError):
-            client.chat([QUESTION], [tool])
-        with pytest.raises(LLMUnsupportedToolError):
-            client.chat([QUESTION, request], [])
-        with pytest.raises(LLMUnsupportedToolError):
-            client.chat([Message(role="tool", tool_result=result), QUESTION], [])
+        for history in (
+            [QUESTION, request],
+            [result, QUESTION],
+            [request, wrong],
+            [request, result, result],
+            [request, QUESTION, result],
+        ):
+            with pytest.raises(LLMError):
+                client.chat(history)
     assert not api.requests
 
 
@@ -271,28 +432,113 @@ def test_rejects_empty_history_before_sending() -> None:
     assert not api.requests
 
 
+def test_rejects_non_finite_history_before_sending() -> None:
+    """手动构造的调用参数也必须能编码为合法 JSON，不能泄露原值。"""
+    api = MockAPI(httpx.Response(500))
+    call = ToolCall(tool_call_id="a", name="query", arguments={MARKER: float("inf")})
+    history = [
+        Message(role="assistant", tool_calls=[call]),
+        Message(role="tool", tool_result=ToolResult(tool_call_id="a", status="success")),
+    ]
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        with pytest.raises(LLMError) as caught:
+            client.chat(history)
+    assert not api.requests
+    assert MARKER not in "".join(traceback.format_exception(caught.value))
+
+
+def test_tool_calls_are_preserved_even_with_stop_and_text() -> None:
+    """部分兼容服务同时返回 stop 和工具请求，不能把说明文字当作最终回答。"""
+    call = function_call("c1", '{"filter":{"tags":["支付",false,null],"score":0.5}}', "query")
+    api = MockAPI(completion({"role": "assistant", "content": "正在查询", "tool_calls": [call]}))
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        message = client.chat([QUESTION])
+    assert message == Message(
+        role="assistant",
+        content="正在查询",
+        tool_calls=[
+            ToolCall(
+                tool_call_id="c1",
+                name="query",
+                arguments={"filter": {"tags": ["支付", False, None], "score": 0.5}},
+            )
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        None,
+        [],
+        {},
+        "invalid",
+        [None],
+        [{}],
+        [function_call() | {"type": "custom"}],
+        [{"id": "c1", "function": {"name": "query", "arguments": "{}"}}],
+        [function_call() | {"function": None}],
+        [function_call() | {"function": {"name": "query"}}],
+        [function_call() | {"function": {"name": "query", "arguments": {}}}],
+        [function_call() | {"function": {"arguments": "{}"}}],
+        [{"type": "function", "function": {"name": "query", "arguments": "{}"}}],
+        [function_call("")],
+        [function_call("  ")],
+        [function_call() | {"id": 42}],
+        [function_call(name="")],
+        [function_call(name="  ")],
+        [function_call(arguments='{"service":"payment"}'), function_call()],
+        [function_call(arguments='{"service":"payment"}'), function_call("c2", arguments=MARKER)],
+        [function_call(arguments="[]")],
+        [function_call(arguments="null")],
+        [function_call(arguments='"text"')],
+        [function_call(arguments="42")],
+        [function_call(arguments='{"x":NaN}')],
+        [function_call(arguments='{"x":1e500}')],
+    ],
+)
+def test_invalid_tool_calls_are_sanitized_before_execution(calls: object) -> None:
+    """整轮校验通过后才能执行工具，异常不能泄露原始响应或参数。"""
+    message = {"role": "assistant", "content": MARKER, "tool_calls": calls}
+    api = MockAPI(completion(message, "tool_calls"))
+    tool = FakeTool({"payment": "OK"})
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        with pytest.raises(LLMInvalidResponseError) as caught:
+            AgentLoop(client, [tool]).run("查询日志")
+    assert tool.calls == []
+    assert len(api.requests) == 1
+    assert MARKER not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_incomplete_tool_response_cannot_trigger_execution(reason: str) -> None:
+    """即使已收到一条完整请求，被截断或过滤的工具调用批次也不能执行。"""
+    calls = [function_call(arguments='{"service":"payment"}')]
+    api = MockAPI(completion({"role": "assistant", "tool_calls": calls}, reason))
+    tool = FakeTool({"payment": "OK"})
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        with pytest.raises(LLMInvalidResponseError):
+            AgentLoop(client, [tool], max_steps=1).run("查询支付日志")
+    assert tool.calls == []
+
+
+def test_tool_finish_reason_requires_calls() -> None:
+    """只有结束原因指示工具调用时，也不能直接返回伴随的文本。"""
+    api = MockAPI(completion({"role": "assistant", "content": "正在查询"}, "tool_calls"))
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        with pytest.raises(LLMInvalidResponseError):
+            client.chat([QUESTION])
+
+
 @pytest.mark.parametrize(
     ("extra", "reason"),
     [
-        (
-            {
-                "tool_calls": [
-                    {
-                        "id": "c1",
-                        "type": "function",
-                        "function": {"name": "query", "arguments": "{}"},
-                    }
-                ]
-            },
-            "stop",
-        ),
         ({"function_call": {"name": "query", "arguments": "{}"}}, "stop"),
-        ({}, "tool_calls"),
         ({}, "function_call"),
     ],
 )
-def test_rejects_tool_responses_even_with_text(extra: dict[str, object], reason: str) -> None:
-    """响应只要出现工具请求信号，就不能把伴随文本当作最终回答。"""
+def test_rejects_legacy_function_call_even_with_text(extra: dict[str, object], reason: str) -> None:
+    """拒绝旧版 function_call 字段和结束原因，不能直接返回伴随的文本。"""
     api = MockAPI(completion({"role": "assistant", "content": "正在查询", **extra}, reason))
     with OpenAICompatibleClient(transport=api.transport) as client:
         with pytest.raises(LLMUnsupportedToolError):

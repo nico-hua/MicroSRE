@@ -30,8 +30,8 @@ class LLMServiceError(LLMError):
 
 
 class LLMInvalidResponseError(LLMError):
-    """响应缺失、格式无效或没有可用的助手文本。"""
+    """响应缺失、格式无效或没有可用的助手文本与工具请求。"""
 
 
 class LLMUnsupportedToolError(LLMError):
-    """纯文本客户端收到工具定义、工具历史或工具调用响应。"""
+    """模型返回了客户端不支持的工具调用协议。"""

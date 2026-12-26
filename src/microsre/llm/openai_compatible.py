@@ -1,4 +1,4 @@
-"""基于 OpenAI 兼容 Chat Completions API 的同步文本客户端。"""
+"""支持文本问答和工具调用的 OpenAI 兼容 Chat Completions 同步客户端。"""
 
 from collections.abc import Sequence
 from json import JSONDecodeError
@@ -6,7 +6,6 @@ from typing import Self
 
 import httpx
 import openai
-from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 from pydantic import ValidationError
 
 from microsre.agent.messages import Message
@@ -14,13 +13,12 @@ from microsre.config import load_llm_settings
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
     LLMConnectionError,
-    LLMError,
     LLMInvalidResponseError,
     LLMRateLimitError,
     LLMServiceError,
     LLMTimeoutError,
-    LLMUnsupportedToolError,
 )
+from microsre.llm.openai_protocol import assistant_message, message_parameters, tool_parameters
 from microsre.tools.base import ToolDefinition
 
 
@@ -55,14 +53,17 @@ class OpenAICompatibleClient:
         self._client.close()
 
     def chat(self, messages: Sequence[Message], tools: Sequence[ToolDefinition] = ()) -> Message:
-        """发送一次非流式请求，返回助手的文本消息。"""
-        if tools:
-            raise LLMUnsupportedToolError("文本客户端暂不支持工具定义")
-        payload = _text_messages(messages)
+        """发送一次非流式请求，返回助手文本及待执行的工具调用。"""
+        payload = message_parameters(messages)
         # SDK 异常可能包含请求和服务端原文，只向调用方提供脱敏后的错误分类。
         try:
             response = self._client.chat.completions.create(
-                model=self._model, messages=payload, stream=False
+                model=self._model,
+                messages=payload,
+                stream=False,
+                # 不带工具时省略这两个字段，保持原有纯文本请求格式。
+                tools=tool_parameters(tools) if tools else openai.omit,
+                tool_choice="auto" if tools else openai.omit,
             )
         except openai.APITimeoutError:
             raise LLMTimeoutError("模型请求超时") from None
@@ -80,48 +81,4 @@ class OpenAICompatibleClient:
             raise LLMServiceError(f"模型服务请求失败（HTTP {exc.status_code}）") from None
         except openai.OpenAIError:
             raise LLMServiceError("模型服务请求失败") from None
-        return _assistant_message(response)
-
-
-def _text_messages(messages: Sequence[Message]) -> list[ChatCompletionMessageParam]:
-    """构建独立的请求体，拒绝会在纯文本转换中丢失信息的历史。"""
-    if not messages:
-        raise LLMError("模型请求至少需要一条消息")
-    payload: list[ChatCompletionMessageParam] = []
-    for message in messages:
-        if message.role == "tool" or message.tool_calls or message.tool_result is not None:
-            raise LLMUnsupportedToolError("文本客户端暂不支持包含工具调用或结果的历史")
-        if not message.content:
-            raise LLMError("文本消息缺少内容")
-        if message.role == "system":
-            payload.append({"role": "system", "content": message.content})
-        elif message.role == "user":
-            payload.append({"role": "user", "content": message.content})
-        else:
-            payload.append({"role": "assistant", "content": message.content})
-    return payload
-
-
-def _assistant_message(response: ChatCompletion) -> Message:
-    """校验服务返回的候选消息，防止将工具请求或空响应误当成最终回答。"""
-    choices = getattr(response, "choices", None)
-    if not isinstance(choices, list) or not choices:
-        raise LLMInvalidResponseError("模型未返回候选消息")
-    for choice in choices:
-        message = getattr(choice, "message", None)
-        if (
-            getattr(choice, "finish_reason", None) in ("tool_calls", "function_call")
-            or getattr(message, "tool_calls", None)
-            or getattr(message, "function_call", None) is not None
-        ):
-            raise LLMUnsupportedToolError("文本客户端暂不支持模型返回的工具请求")
-
-    message = getattr(choices[0], "message", None)
-    content = getattr(message, "content", None)
-    if (
-        getattr(message, "role", None) != "assistant"
-        or not isinstance(content, str)
-        or not content.strip()
-    ):
-        raise LLMInvalidResponseError("模型未返回有效的助手文本")
-    return Message(role="assistant", content=content)
+        return assistant_message(response)

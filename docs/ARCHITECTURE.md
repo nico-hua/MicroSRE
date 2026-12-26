@@ -33,49 +33,62 @@ flowchart TD
 
 `AgentResult` 包含完整历史 `messages`、最终回答 `final_answer`、停止原因 `stop_reason`、模型调用次数 `model_call_count` 和工具请求次数 `tool_call_count`。每个工具请求都计数，包括找不到工具、参数无效和执行失败的请求。
 
-## OpenAI 兼容文本客户端
+## OpenAI 兼容客户端与 Function Calling
 
-[OpenAICompatibleClient](../src/microsre/llm/openai_compatible.py) 实现 `LLMClient.chat`。调用方创建客户端后，用 `AgentLoop(llm=client)` 注入，保持工具列表为空。执行循环通过 `Message` 收发消息，不依赖供应商 SDK。
+[OpenAICompatibleClient](../src/microsre/llm/openai_compatible.py) 实现 `LLMClient.chat`。用 `AgentLoop(llm=client)` 进行文本问答，用 `AgentLoop(llm=client, tools=[tool])` 提供工具。Function Calling 允许模型提出结构化调用请求，工具的查找、参数校验和串行执行仍由 `AgentLoop` 负责。
 
-1. 构造客户端时，[配置模块](../src/microsre/config.py)才从工作目录的 `.env` 读取四个模型配置项。`LLMSettings` 只使用文件内容，禁用变量插值，系统变量无法覆盖或补齐字段。密钥用 `SecretStr` 保存，仅在初始化 SDK 时提取。导入模块、启动 CLI 和使用 `FakeLLM` 均不加载配置。
-2. 每次 `AgentLoop.run` 通过 `chat` 传递历史。适配层将 `system`、`user`、`assistant` 转换为独立的文本消息列表，复用同步 SDK 实例调用 `chat.completions.create`。`stream=False` 关闭流式输出，`max_retries=0` 关闭 SDK 重试。退出 `with` 时关闭连接池。
-3. 工具列表非空、历史包含工具请求或结果时，客户端在发送前拒绝请求。返回数据中出现工具调用或旧版 `function_call` 时，同样抛出 `LLMUnsupportedToolError`。正常响应中第一条候选消息必须是非空的助手文本，转换为项目的 `Message` 后交给循环。
-4. [模型异常](../src/microsre/llm/exceptions.py)统一继承 `LLMError`，分别表示配置、认证、连接、超时、限流、服务、无效响应和不支持的工具调用。适配层不转发原始请求头、响应正文或 SDK 异常文本。模型错误会传递给调用方，和工具执行错误的回填流程分开。
+构造客户端时，[配置模块](../src/microsre/config.py)才从工作目录的 `.env` 读取四个模型配置项。`LLMSettings` 禁用变量插值，系统变量无法覆盖或补齐字段。密钥用 `SecretStr` 保存，仅在初始化 SDK 时提取。导入模块、启动 CLI 和使用 `FakeLLM` 均不加载配置。
 
-[客户端离线测试](../tests/test_openai_compatible.py) 注入 `httpx.MockTransport` 模拟 HTTP 服务，验证 SDK 实际发送的请求和响应处理。[真实模型集成测试](../tests/integration/test_llm_live.py) 默认跳过，仅用 `--run-llm-live` 显式开启。配置和使用示例见 [README](../README.md#模型配置与文本问答)。
+客户端在 `chat` 中调用[协议转换模块](../src/microsre/llm/openai_protocol.py)构造请求并解析回复。请求通过校验后，客户端复用同步 SDK 实例调用一次 `chat.completions.create`。`stream=False` 关闭流式输出，`max_retries=0` 关闭 SDK 重试。退出 `with` 时关闭连接池。
+
+| 数据 | Chat Completions 与内部消息的转换 |
+| --- | --- |
+| 工具定义 | 每个 `ToolDefinition` 转成 `type="function"` 的工具，`function` 包含 `name`、`description` 和参数 JSON Schema（`parameters`）。有工具时设置 `tool_choice="auto"`，无工具时同时省略 `tools` 和 `tool_choice`。 |
+| 助手回复 | 同时保留文本和按顺序返回的全部 `tool_calls`。将每个调用的 `id` 存入 `ToolCall.tool_call_id`，将 `function.arguments` 从 JSON 字符串解析为对象。没有工具请求时必须提供非空文本。 |
+| 下一轮历史 | 保留 `system`、`user` 和 `assistant` 消息，重新将工具参数编码为 JSON 字符串。每条 `tool` 消息用 `tool_call_id` 关联原请求，`content` 是完整 `ToolResult` 的 JSON 字符串。发送前按标识检查每个请求与结果是否一一配对。 |
+
+[模型异常](../src/microsre/llm/exceptions.py)统一继承 `LLMError`，涵盖配置、认证、连接、超时、限流、服务和协议错误。旧版 `function_call` 触发 `LLMUnsupportedToolError`。响应结构无效、参数无法解析为 JSON 对象、同轮调用 ID 重复，或服务标明工具调用被截断或过滤时，适配层抛出 `LLMInvalidResponseError`，整批工具都不会执行。
+
+上述错误直接交给调用方，不转发原始请求头、响应正文或 SDK 异常文本。若参数已是对象但不符合具体工具的约束，循环会回填 `invalid_arguments`，模型可以在下一轮调整参数。
 
 ## 模型与工具交互时序
 
-以下用支付服务日志的[离线测试](../tests/test_agent_loop.py)说明一轮工具请求如何进入下一轮模型输入。[FakeLLM 和 FakeTool](../tests/fakes.py) 模拟模型和日志系统。第二轮回复由实际收到的日志决定。
+下图展示[客户端离线测试](../tests/test_openai_compatible.py)中的两轮支付调查。测试通过 `httpx.MockTransport` 模拟模型服务，检查 SDK 实际发出的 HTTP 请求，用 `FakeTool` 提供支付日志。
 
 ```mermaid
 sequenceDiagram
     participant Caller as 调用方
     participant A as AgentLoop
-    participant M as FakeLLM
+    participant C as OpenAICompatibleClient
+    participant M as MockTransport
     participant T as FakeTool
     Caller->>A: run(question)
-    A->>M: chat(初始历史，工具描述)
-    M-->>A: assistant 消息，请求查询支付日志
-    A->>A: 保存 assistant 和完整的 tool_calls
-    A->>A: 按名称查找工具，用 Pydantic 校验参数
-    A->>T: 传入已校验的参数
+    A->>C: chat(初始历史，工具描述)
+    C->>M: 通过 SDK 发送消息、tools 和 tool_choice
+    M-->>C: 请求 query_logs，调用标识 pay-7
+    C-->>A: 返回含 ToolCall 的 Message
+    A->>A: 保存完整助手消息，查找工具并校验参数
+    A->>T: service=payment，补入默认值 limit=10
     T-->>A: Redis connection refused
-    A->>A: 追加 tool 消息，保留原 tool_call_id
-    A->>M: chat(含请求和结果的完整历史，工具描述)
-    M-->>A: assistant 消息，给出回答，无工具请求
+    A->>A: 追加 tool 消息，tool_call_id 为 pay-7
+    A->>C: chat(含请求和结果的完整历史，工具描述)
+    C->>C: 检查调用配对，序列化参数与 ToolResult
+    C->>M: 通过 SDK 发送完整历史及工具定义
+    M-->>C: assistant 文本，无工具请求
+    C-->>A: 返回含最终回答的 Message
     A->>A: 保存 assistant 消息
     A-->>Caller: AgentResult
 ```
 
-每次 `LLMClient.chat` 都收到消息历史、工具名称、用途和参数 JSON Schema（参数结构与约束）。测试检查第二轮输入，确认模型既能看到上一轮的工具请求，也能看到对应的日志结果。
-
 每个 `ToolCall` 对应一条 `tool` 消息。消息中的 `tool_result` 沿用 `ToolCall.tool_call_id`，用 `status` 标记状态。成功时提供 `result`，失败时提供 `error_code` 和 `error`。未知工具、参数校验失败和执行异常分别对应 `unknown_tool`、`invalid_arguments` 和 `execution_error`。单个请求失败后，循环仍按顺序处理本轮其余请求。
 
-工具参数严格按类型校验，拒绝未声明的字段。参数错误只返回字段路径和错误类型，执行异常只返回异常类型。模型调用本身的错误直接交给调用方，循环不自动重试。
+循环只将补齐默认值的参数传给本地工具。上例中模型只指定了 `service`，所以第二轮历史中的原始请求仍不含 `limit`。参数严格按类型校验，拒绝未声明的字段。参数错误只返回字段路径和错误类型，执行异常只返回异常类型。循环不自动重试模型请求。
 
-在仓库根目录运行支付日志示例，检查第二轮输入是否包含调用标识 `pay-7` 和对应的 Redis 日志。
+[循环离线测试](../tests/test_agent_loop.py)直接注入 [FakeLLM 和 FakeTool](../tests/fakes.py)，由 `FakeLLM` 根据第二轮实际收到的日志决定回复。测试核对内部消息中的调用标识 `pay-7` 和对应的 Redis 日志。客户端测试还会核对第二轮 HTTP 请求中的调用标识和工具结果。两项测试均可在仓库根目录离线运行。
 
 ```powershell
 python -m pytest -v tests/test_agent_loop.py::test_payment_diagnosis_uses_log_returned_to_model
+python -m pytest -v tests/test_openai_compatible.py::test_payment_investigation_with_function_calling
 ```
+
+[真实模型集成测试](../tests/integration/test_llm_live.py)分别验证文本问答和工具调用，日志查询仍使用本地 `FakeTool`。两项测试默认跳过，只有显式传入 `--run-llm-live` 才会启用。配置和使用示例见 [README](../README.md#模型配置与文本问答)。
