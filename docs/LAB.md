@@ -1,6 +1,6 @@
 # 微服务实验环境设计
 
-结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。Payment 不扣款，实验无需模型或监控平台。实验服务与 Agent 互不导入，容器故障不会改变 Agent 的[内置样本](../microsre/tools/builtin/data.py)。
+结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。可单笔操作，也可用[本机流量工具](#本机流量工具)观察一段时间内的变化。Payment 不扣款，实验无需模型或监控平台。实验服务与 Agent 互不导入，容器故障不会改变 Agent 的[内置样本](../microsre/tools/builtin/data.py)。
 
 ## 启动与数据保留
 
@@ -107,7 +107,7 @@ for amount in (2599, 2600):
 docker compose --env-file lab/.env -f lab/compose.yaml exec -T redis redis-cli TTL $receipt
 ```
 
-## 连接、超时与错误映射
+## 连接超时与错误映射
 
 [公共处理逻辑](../lab/services/common.py)用 FastAPI 的 `lifespan` 管理客户端和连接池。每一跳只报告自己直接访问的服务或依赖。HTTPX 连接超时为 1 秒，读写和等待连接池的超时在 Gateway 各为 5 秒，在 Order 各为 3 秒。PostgreSQL 每次存储操作限时 1 秒，Redis 写入及查重限时 2 秒。这些限制分别生效。
 
@@ -196,6 +196,84 @@ Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
 docker compose --env-file lab/.env -f lab/compose.yaml down
 ```
 
+## 本机流量工具
+
+在仓库根目录用 Python 3.11+ 运行[流量工具](../lab/traffic/)，无需增加容器或修改服务。工具只依赖标准库和 HTTPX，已安装 Agent 或实验依赖的本机环境可直接使用。若只构建了 Docker 镜像，本机可先用 `python -m pip install -r lab/requirements.txt` 安装实验依赖。
+
+工具只访问 `http://127.0.0.1:<端口>`，不读取 `.env`、不使用环境代理、不跟随重定向。确认端口属于实验 Gateway。**每次结账都会尝试写入真实的实验订单**，持续运行会增加数据库与日志占用。
+
+```powershell
+python -m lab.traffic --help
+python -m lab.traffic --port 18080 --rps 5 --duration 60 --concurrency 16 --timeout 10 --query-ratio 0.2 --seed 42
+```
+
+第二条命令使用全部默认参数，等同于 `python -m lab.traffic`。修改 Compose 的 `LAB_GATEWAY_PORT` 后，运行工具时也要显式修改 `--port`。参数无效时工具以退出码 2 结束，不会发起请求。
+
+| 参数 | 默认值 | 作用与范围 |
+| --- | ---: | --- |
+| `--rps` | 5 | 两个接口合计每秒计划发出的请求数，正有限数 |
+| `--duration` | 60 | 调度时长，单位秒。非负有限数，可用小数，0 表示持续运行 |
+| `--concurrency` | 16 | 最大在途请求数，正整数 |
+| `--timeout` | 10 | 单个请求的超时时间，单位秒，正有限数 |
+| `--port` | 18080 | Gateway 的本机端口，整数 1 到 65535 |
+| `--query-ratio` | 0.2 | 从已有订单中查单的概率，范围 0 到 1，包含两端 |
+| `--seed` | 42 | 整数种子，用于复现请求类型选择和金额的随机序列。运行标识、幂等键、服务响应与耗时独立于种子 |
+
+每次结账使用新的 `Idempotency-Key`，向 `POST /checkout` 提交 1 至 100000 分的随机金额，币种为 `CNY`。只有收到 HTTP 200 且[回执校验](../lab/traffic/workload.py)通过才加入订单池。查单从本次运行最近 1024 笔成功订单中随机选择，访问 `GET /orders/{order_id}`，核对订单号、支付号、金额、币种和状态。订单池为空时改为结账，因此 `--query-ratio 1` 也可能写入订单。
+
+### 如何读统计
+
+[统计模块](../lab/traffic/stats.py)分开报告结账和查单。每 10 秒输出一个窗口，结束时汇总全程。请求按完成时间归入窗口，恢复后第一个窗口仍可能包含故障期发出的请求。
+
+- **实际 RPS** 等于该接口的完结请求数除以实际经过的秒数。[调度器](../lab/traffic/runner.py)在并发已满时跳过调度机会，调度延迟时也不集中补发。`并发跳过` 不算请求失败。稳定运行时，若目标 RPS 乘以平均耗时（秒）超过并发上限，就很难维持目标速率。
+- **成功率**等于成功数除以完结数。失败分为 HTTP 错误、超时、连接错误、无效响应和取消，每次失败只计一类。状态码另计。收到 504 算 HTTP 错误，客户端先超时则没有状态码。收到 200 但回执不符仍算失败。
+- **平均耗时**以毫秒计，包含全部完结请求，异常与取消也计时。
+- **P95 和 P99** 使用最近秩法。将耗时从小到大排列，取样本数乘以相应百分比后向上取整的位置。每个接口在每个窗口和全程各保留最多 4096 条耗时，超过后用蓄水池抽样，让每条记录等概率入样，此时分位数为估算值。
+
+单次请求失败后不重试，后续请求按计划继续。调度时长到期后停止发新请求，等待在途请求结束。总耗时包含这段收尾时间。按一次 `Ctrl+C` 会取消在途请求并汇总，以退出码 130 结束。客户端取消不能撤销已经提交的订单。
+
+### 持续流量下停止和恢复 Redis
+
+在仓库根目录打开两个新的 PowerShell 窗口。沿用 [README](../README.md#微服务实验环境) 创建的 `lab/.env`。窗口 A 使用独立的 Compose 项目、数据卷和端口，避免停止原环境的 Redis。若 18082 已被占用，请在两个窗口换成同一个空闲端口。
+
+```powershell
+$project = 'microsre-traffic-' + [guid]::NewGuid().ToString('N')
+$env:LAB_GATEWAY_PORT = '18082'
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project up --build -d --wait
+```
+
+启动成功后，在窗口 B 发出持续流量。等到结账和查单都有成功记录，记下正常窗口的两组延迟和成功率。
+
+```powershell
+python -m lab.traffic --port 18082 --duration 0 --rps 5 --query-ratio 0.3
+```
+
+回到窗口 A 停止 Redis，等待 22 秒让窗口 B 覆盖至少一个完整的故障窗口，再查看最近的 Gateway 请求。
+
+```powershell
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project stop redis
+Start-Sleep -Seconds 22
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project logs --no-log-prefix --tail 100 gateway |
+    Select-String -SimpleMatch 'traffic-'
+```
+
+每个请求使用 `X-Request-ID: traffic-<run_id>-<序号>`，其中 `run_id` 见窗口 B 的启动输出。复制 Gateway 日志中一条失败结账的完整 `request_id`，在窗口 A 沿各跳查找同一请求并恢复 Redis。
+
+```powershell
+$requestId = Read-Host '输入失败结账的完整 request_id'
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project logs --no-log-prefix gateway order payment |
+    Select-String -SimpleMatch ('"' + $requestId + '"')
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project up -d --wait redis
+```
+
+查单只读 PostgreSQL，通常仍能成功。对照 Payment 的 `dependency`、`error_code` 和 Gateway 的 502 或 504，按[错误映射](#连接超时与错误映射)判断结账失败的来源。观察恢复后的完整窗口，确认新结账恢复。停机期间留下的 `pending` 订单不会自动重试。
+
+在窗口 B 按 `Ctrl+C` 查看汇总。最后在窗口 A 关闭本次独立项目，以下命令保留其订单数据卷。
+
+```powershell
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project down
+```
+
 ## 离线验证
 
 按[本地测试说明](../README.md#单独验证实验服务)准备依赖，在仓库根目录运行 `python -m pytest -v lab/tests` 和 `python -m mypy lab`。无需 Docker 或真实凭据。
@@ -203,3 +281,4 @@ docker compose --env-file lab/.env -f lab/compose.yaml down
 - [服务链路](../lab/tests/test_services.py)和[日志测试](../lab/tests/test_request_logs.py)在进程内调用 FastAPI 应用。
 - [幂等测试](../lab/tests/test_idempotency.py)覆盖并发请求、明确失败和支付成功但订单回写失败后的手动重试。
 - [PostgreSQL](../lab/tests/test_postgres.py) 和 [Redis](../lab/tests/test_receipts.py) 测试替换驱动调用。容器网络、SQL 初始化和实际数据保留行为仍需用 Compose 验证。
+- 只检查流量工具时，运行 `python -m pytest -v lab/tests -k traffic`。测试用虚拟时钟和模拟 HTTP 响应验证调度、故障恢复、统计和取消，避免写入实验订单。

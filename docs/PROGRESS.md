@@ -2,10 +2,11 @@
 
 ## 2026-12-27
 
-- Phase 3.1 搭建独立的 [微服务实验环境](LAB.md)，用 Docker Compose 启动 Gateway、Order 和 Payment，按 `X-Request-ID` 关联各跳 JSON 日志。
-- Phase 3.2 用 PostgreSQL 持久化订单，支持查单和按键重放。Redis 原子保留首份支付回执，默认有效期 24 小时。
-- Compose 实测 6 个同键并发请求只创建 1 条订单。分别停止 Redis、PostgreSQL 和 Payment 时网关均返回 504，恢复后重放成功。重建容器后原订单和支付号仍可查。
-- Agent 432 项和实验服务 80 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
+- Phase 3.1 用 Compose 搭建[微服务实验环境](LAB.md)，按 `X-Request-ID` 关联 Gateway、Order 和 Payment 日志。
+- Phase 3.2 接入 PostgreSQL 订单存储和 Redis 支付幂等。实测 6 个同键并发请求只创建 1 笔订单，重建容器后仍可查。验证了三项下游依赖的故障传播与恢复。
+- Phase 3.3 新增[本机流量工具](LAB.md#本机流量工具)，支持限速、并发控制、分接口窗口统计和中断汇总。
+- 独立环境以 5 RPS 运行 60 秒。239 次结账中 77 次因 Redis 停机返回 504，恢复后新结账成功。全程 61 次查单均成功。
+- Agent 432 项和实验环境 110 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
 
 ## 2026-12-26
 

@@ -199,7 +199,15 @@ $order
 Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
 ```
 
-结账和查单都应返回 `paid`。保持 `$checkout` 不变，再执行 `Invoke-RestMethod @checkout` 应得到相同的订单号和支付号。继续在同一窗口[验证重复支付与冲突](docs/LAB.md#验证重复支付与冲突)或[复现依赖故障](docs/LAB.md#按请求标识定位故障)。实验结束后执行以下命令，PostgreSQL 的订单仍在，Redis 的临时回执会丢失。
+结账和查单都应返回 `paid`。保持 `$checkout` 不变，再执行 `Invoke-RestMethod @checkout` 应得到相同的订单号和支付号。继续在同一窗口[验证重复支付与冲突](docs/LAB.md#验证重复支付与冲突)或[复现依赖故障](docs/LAB.md#按请求标识定位故障)。
+
+本机 Python 环境有 HTTPX 时，可用[流量工具](docs/LAB.md#本机流量工具)连续观察结账和查单。下例向当前 Gateway 发送 30 秒混合流量，**会写入实验订单**。要在持续流量下停启 Redis，请按[独立项目演练步骤](docs/LAB.md#持续流量下停止和恢复-redis)操作。
+
+```powershell
+python -m lab.traffic --port $port --rps 2 --duration 30
+```
+
+实验结束后执行以下命令。PostgreSQL 的订单仍在，Redis 的临时回执会丢失。
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml down
