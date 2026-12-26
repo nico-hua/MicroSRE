@@ -14,6 +14,7 @@ import pytest
 from typer.testing import CliRunner
 
 from microsre import cli
+from microsre.agent.budget import ExecutionLimits
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
 from microsre.llm.exceptions import (
@@ -29,7 +30,7 @@ from microsre.llm.exceptions import (
 )
 from microsre.llm.openai_compatible import OpenAICompatibleClient
 from microsre.tools.base import ToolDefinition
-from tests.fakes import FakeTool
+from tests.fakes import FakeClock, FakeTool
 
 MARKER = "offline-only-marker"
 QUESTION = Message(role="user", content="介绍微服务")
@@ -76,18 +77,20 @@ class MockAPI:
         return self.response
 
 
-def completion(message: object, finish_reason: str = "stop") -> httpx.Response:
+def completion(
+    message: object, finish_reason: str = "stop", *, usage: dict[str, object] | None = None
+) -> httpx.Response:
     """构造 Chat Completions 的单候选响应。"""
-    return httpx.Response(
-        200,
-        json={
-            "id": "chatcmpl-local",
-            "object": "chat.completion",
-            "model": "test-model",
-            "created": 1,
-            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
-        },
-    )
+    body: dict[str, object] = {
+        "id": "chatcmpl-local",
+        "object": "chat.completion",
+        "model": "test-model",
+        "created": 1,
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+    }
+    if usage is not None:
+        body["usage"] = usage
+    return httpx.Response(200, json=body)
 
 
 def test_dotenv_options_and_history_conversion(
@@ -133,6 +136,62 @@ def test_dotenv_options_and_history_conversion(
     }
 
 
+def test_request_timeout_is_capped_and_does_not_persist(tmp_path: Path) -> None:
+    """每次只缩短本轮 HTTP 超时，复用客户端时仍使用配置的上限。"""
+    with (tmp_path / ".env").open("a", encoding="utf-8") as file:
+        file.write("LLM_TIMEOUT_SECONDS=4.5\n")
+    api = MockAPI(completion({"role": "assistant", "content": "OK"}))
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        client.chat([QUESTION], timeout_seconds=0.25)
+        client.chat([QUESTION], timeout_seconds=10)
+        client.chat([QUESTION])
+
+    assert [set(request.extensions["timeout"].values()) for request in api.requests] == [
+        {0.25},
+        {4.5},
+        {4.5},
+    ]
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
+def test_invalid_timeout_is_rejected_before_sending(timeout: float) -> None:
+    """耗尽或非法的时间预算不能触发真实请求。"""
+    api = MockAPI(httpx.Response(500))
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        with pytest.raises(LLMError):
+            client.chat([QUESTION], timeout_seconds=timeout)
+    assert not api.requests
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        (None, None),
+        ({}, None),
+        ({"prompt_tokens": 0, "completion_tokens": 7, "total_tokens": 7}, (0, 7, 7)),
+        ({"prompt_tokens": 5, "completion_tokens": 2}, (5, 2, None)),
+        ({"total_tokens": 0}, (None, None, 0)),
+        ({"prompt_tokens": True, "completion_tokens": "7", "total_tokens": 8}, (None, None, 8)),
+        ({"prompt_tokens": -1, "completion_tokens": 3.5, "total_tokens": None}, None),
+        ({"prompt_tokens": 2.0, "completion_tokens": False, "total_tokens": "2"}, None),
+    ],
+)
+def test_usage_only_keeps_reported_non_negative_integers(
+    usage: dict[str, object] | None, expected: tuple[int | None, ...] | None
+) -> None:
+    """区分真实零值与缺失值，兼容服务漏报或错报时仍可正常回答。"""
+    api = MockAPI(completion({"role": "assistant", "content": "OK"}, usage=usage))
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        answer = client.chat([QUESTION])
+    assert answer.content == "OK"
+    counts = answer.usage
+    if expected is None:
+        assert counts is None
+    else:
+        assert counts is not None
+        assert (counts.prompt_tokens, counts.completion_tokens, counts.total_tokens) == expected
+
+
 def test_agent_loop_reuses_client_without_leaking_history() -> None:
     """同一适配器可服务多次调查，Agent 只看到项目消息。"""
     api = MockAPI(completion({"role": "assistant", "content": "按业务边界拆分服务。"}))
@@ -168,8 +227,9 @@ def test_missing_credentials_fail_only_at_construction(
     (tmp_path / ".env").write_text("LLM_MODEL=test\nLLM_BASE_URL=https://example.invalid/v1\n")
     monkeypatch.setenv("LLM_API_KEY", "ignored-marker")
     monkeypatch.setenv("OPENAI_API_KEY", "ignored-marker")
-    with pytest.raises(LLMConfigurationError, match="LLM_API_KEY"):
+    with pytest.raises(LLMConfigurationError, match="LLM_API_KEY") as caught:
         OpenAICompatibleClient()
+    assert caught.value.retryable is False
 
 
 def test_import_and_cli_do_not_load_credentials(tmp_path: Path) -> None:
@@ -199,22 +259,29 @@ def test_sdk_does_not_forward_ambient_openai_settings(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.parametrize(
-    ("response", "expected"),
+    ("response", "expected", "retryable"),
     [
-        (httpx.ConnectError(MARKER), LLMConnectionError),
-        (httpx.ReadTimeout(MARKER), LLMTimeoutError),
-        (httpx.Response(408, text=MARKER), LLMTimeoutError),
-        (httpx.Response(504, text=MARKER), LLMTimeoutError),
-        (httpx.Response(401, json={"error": {"message": MARKER}}), LLMAuthenticationError),
-        (httpx.Response(403, text=MARKER), LLMAuthenticationError),
-        (httpx.Response(429, text=MARKER), LLMRateLimitError),
-        (httpx.Response(503, text=MARKER), LLMServiceError),
-        (httpx.Response(400, text=MARKER), LLMServiceError),
+        (httpx.ConnectError(MARKER), LLMConnectionError, True),
+        (httpx.ReadTimeout(MARKER), LLMTimeoutError, True),
+        (httpx.Response(408, text=MARKER), LLMTimeoutError, True),
+        (httpx.Response(504, text=MARKER), LLMTimeoutError, True),
+        (httpx.Response(401, json={"error": {"message": MARKER}}), LLMAuthenticationError, False),
+        (httpx.Response(403, text=MARKER), LLMAuthenticationError, False),
+        (httpx.Response(429, text=MARKER), LLMRateLimitError, True),
+        (httpx.Response(429, text=f"insufficient_quota {MARKER}"), LLMRateLimitError, False),
+        (httpx.Response(500, text=MARKER), LLMServiceError, True),
+        (httpx.Response(502, text=MARKER), LLMServiceError, True),
+        (httpx.Response(503, text=MARKER), LLMServiceError, True),
+        (httpx.Response(501, text=MARKER), LLMServiceError, False),
+        (httpx.Response(400, text=MARKER), LLMServiceError, False),
+        (httpx.Response(404, text=MARKER), LLMServiceError, False),
+        (httpx.Response(422, text=MARKER), LLMServiceError, False),
     ],
 )
 def test_request_errors_are_sanitized_and_not_retried(
     response: httpx.Response | httpx.TransportError,
     expected: type[LLMError],
+    retryable: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """断言模型异常分类、单次请求和错误信息脱敏。"""
@@ -224,9 +291,35 @@ def test_request_errors_are_sanitized_and_not_retried(
             client.chat([QUESTION], [])
 
     assert len(api.requests) == 1
+    assert caught.value.retryable is retryable
     rendered = "".join(traceback.format_exception(caught.value)) + caplog.text
     assert MARKER not in rendered
     assert "authorization" not in rendered.lower()
+
+
+@pytest.mark.parametrize(
+    ("error", "retryable"),
+    [
+        ({"code": "insufficient_quota", "message": MARKER}, False),
+        ({"type": "insufficient_quota", "message": MARKER}, False),
+        ({"code": "billing_hard_limit_reached", "message": MARKER}, False),
+        ({"message": f"You exceeded your current quota. {MARKER}"}, False),
+        ({"message": f"余额不足 {MARKER}"}, False),
+        ({"message": f"额度不足 {MARKER}"}, False),
+        ({"code": "rate_limit_exceeded", "message": f"Try again later. {MARKER}"}, True),
+    ],
+)
+def test_quota_exhaustion_is_not_a_temporary_rate_limit(
+    error: dict[str, str], retryable: bool
+) -> None:
+    """相同的 429 状态可能表示余额已用完，判断时不传播服务端原文。"""
+    api = MockAPI(httpx.Response(429, json={"error": error}))
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        with pytest.raises(LLMRateLimitError) as caught:
+            client.chat([QUESTION])
+    assert len(api.requests) == 1
+    assert caught.value.retryable is retryable
+    assert MARKER not in "".join(traceback.format_exception(caught.value))
 
 
 @pytest.mark.parametrize(
@@ -252,6 +345,7 @@ def test_invalid_response_is_not_an_answer(response: httpx.Response) -> None:
         with pytest.raises(LLMInvalidResponseError) as caught:
             client.chat([QUESTION], [])
     assert MARKER not in "".join(traceback.format_exception(caught.value))
+    assert caught.value.retryable is False
 
 
 def function_call(
@@ -263,6 +357,67 @@ def function_call(
         "type": "function",
         "function": {"name": name, "arguments": arguments},
     }
+
+
+def test_tool_response_usage_stays_out_of_replayed_history() -> None:
+    """统计工具请求轮的用量，但下一轮只传模型协议允许的历史字段。"""
+    call = function_call()
+    replies = iter(
+        [
+            completion(
+                {"role": "assistant", "tool_calls": [call]},
+                "tool_calls",
+                usage={"total_tokens": 15},
+            ),
+            completion({"role": "assistant", "content": "OK"}),
+        ]
+    )
+    api = MockAPI(lambda request: next(replies))
+    feedback = Message(role="tool", tool_result=ToolResult(tool_call_id="c1", status="success"))
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        first = client.chat([QUESTION])
+        second = client.chat([QUESTION, first, feedback])
+
+    assert first.usage is not None and first.usage.total_tokens == 15
+    assert second.usage is None
+    assistant = json.loads(api.requests[1].content)["messages"][1]
+    assert assistant == {"role": "assistant", "content": None, "tool_calls": [call]}
+
+
+def test_agent_retry_keeps_http_history_and_uses_remaining_budget() -> None:
+    """场景中第二轮先限流再遇到服务故障，只重发模型请求，且逐次缩短超时。"""
+    clock = FakeClock()
+    call = function_call("order-1", '{"service":"order"}')
+    responses = iter(
+        [
+            completion(
+                {"role": "assistant", "tool_calls": [call]},
+                "tool_calls",
+                usage={"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            ),
+            httpx.Response(429, json={"error": {"code": "rate_limit_exceeded"}}),
+            httpx.Response(503, text=MARKER),
+            completion(
+                {"role": "assistant", "content": "订单服务报错。"},
+                usage={"prompt_tokens": 15, "completion_tokens": 3, "total_tokens": 18},
+            ),
+        ]
+    )
+    api = MockAPI(lambda request: next(responses))
+    tool = FakeTool({"order": "503"})
+    limits = ExecutionLimits(timeout_seconds=5, max_steps=2, max_total_tokens=25)
+    with OpenAICompatibleClient(transport=api.transport) as client:
+        result = AgentLoop(client, [tool], limits=limits, clock=clock, sleep=clock.sleep).run(
+            "调查"
+        )
+    first, second, third, fourth = api.requests
+    assert first.content != second.content == third.content == fourth.content
+    assert [set(req.extensions["timeout"].values()) for req in api.requests] == [{5}, {5}, {4}, {2}]
+    assert result.stats.model_request_count == 4 and result.stats.retry_count == 2
+    assert len(tool.calls) == result.stats.tool_execution_count == 1
+    assert result.stats.usage.total_tokens == 25 and not result.stats.usage_complete
+    assert result.stop_reason == "final_answer" and result.final_answer == "订单服务报错。"
+    assert clock.waits == [1, 2]
 
 
 def test_payment_investigation_with_function_calling() -> None:
@@ -590,5 +745,6 @@ def test_rejects_legacy_function_call_even_with_text(extra: dict[str, object], r
     """拒绝旧版 function_call 字段和结束原因，不能直接返回伴随的文本。"""
     api = MockAPI(completion({"role": "assistant", "content": "正在查询", **extra}, reason))
     with OpenAICompatibleClient(transport=api.transport) as client:
-        with pytest.raises(LLMUnsupportedToolError):
+        with pytest.raises(LLMUnsupportedToolError) as caught:
             client.chat([QUESTION], [])
+    assert caught.value.retryable is False

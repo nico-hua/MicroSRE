@@ -1,13 +1,12 @@
 """MicroSRE 命令行入口。"""
 
 from importlib.metadata import version
-from time import perf_counter
 from typing import Annotated
 
 import typer
 
 from microsre.agent.loop import AgentLoop
-from microsre.config import resolve_max_steps
+from microsre.config import CONFIG_KEYS, load_execution_limits
 from microsre.display import format_answer, show_trace
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
@@ -54,12 +53,10 @@ def _parse_steps(value: str) -> int:
 def _model_error(error: LLMError) -> str:
     """将异常类型映射为安全提示，避免回显服务响应或其他敏感内容。"""
     if isinstance(error, LLMConfigurationError):
-        if "AGENT_MAX_STEPS" in str(error):
-            return "配置错误，请检查当前目录 .env 中的 AGENT_MAX_STEPS，轮数必须是正整数。"
-        return (
-            "模型配置错误，请检查当前目录 .env 中的 LLM_API_KEY、LLM_BASE_URL、"
-            "LLM_MODEL 和 LLM_TIMEOUT_SECONDS。"
-        )
+        keys = "、".join(key for key in CONFIG_KEYS if key in str(error))
+        if keys:
+            return f"配置错误，请检查当前目录 .env 中的 {keys}。"
+        return "配置错误，请检查当前目录的 .env 文件。"
     return {
         LLMAuthenticationError: "模型认证失败，请检查密钥和访问权限。",
         LLMConnectionError: "无法连接模型服务，请检查服务地址和网络。",
@@ -78,7 +75,7 @@ def ask(
         bool, typer.Option("--demo", help="使用本地模拟数据，仍会调用真实模型。")
     ] = False,
     verbose: Annotated[
-        bool, typer.Option("--verbose", "-v", help="完成后展示工具调用记录和统计。")
+        bool, typer.Option("--verbose", "-v", help="完成后展示工具记录、Token 用量和执行统计。")
     ] = False,
     max_steps: Annotated[
         int | None,
@@ -94,9 +91,8 @@ def ask(
     if not question.strip():
         raise typer.BadParameter("问题不能为空或仅包含空白字符", param_hint="问题")
 
-    started = perf_counter()
     try:
-        steps = resolve_max_steps(max_steps)
+        limits = load_execution_limits(max_steps)
         tools = create_demo_tools() if demo else ()
         if demo:
             typer.secho(
@@ -108,17 +104,23 @@ def ask(
             agent = AgentLoop(
                 llm=client,
                 tools=tools,
-                max_steps=steps,
+                limits=limits,
                 system_prompt=build_system_prompt(demo=demo),
             )
             result = agent.run(question.strip())
 
         if verbose:
-            show_trace(result, perf_counter() - started, {tool.name for tool in tools})
-        if result.final_answer is None:
-            typer.echo(f"已达到最大轮数（{steps} 轮），调查未完成。", err=True)
+            show_trace(result, {tool.name for tool in tools})
+        if result.stop_reason != "final_answer":
+            reason = {
+                "max_steps": f"已达到最大轮数（{limits.max_steps} 轮）",
+                "max_tool_calls": f"已达到工具调用次数上限（{limits.max_tool_calls} 次）",
+                "max_tokens": f"已达到 Token 用量上限（{limits.max_total_tokens}）",
+                "timeout": f"调查超时（上限 {limits.timeout_seconds:g} 秒）",
+            }[result.stop_reason]
+            typer.echo(f"{reason}，调查未完成。", err=True)
             raise typer.Exit(3)
-        answer = format_answer(result.final_answer)
+        answer = format_answer(result.final_answer or "")
         if not answer:
             raise LLMInvalidResponseError("模型未返回可显示的回答")
         typer.echo(answer)

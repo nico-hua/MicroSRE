@@ -2,7 +2,15 @@
 
 
 class LLMError(Exception):
-    """模型配置与调用错误的公共基类。"""
+    """模型调用错误默认不可重试，由具体错误类别或服务响应标明例外。"""
+
+    retryable: bool = False
+
+    def __init__(self, message: str = "", *, retryable: bool | None = None) -> None:
+        """有更具体的错误信息时，仅覆盖当前异常的重试标记。"""
+        super().__init__(message)
+        if retryable is not None:
+            self.retryable = retryable
 
 
 class LLMConfigurationError(LLMError):
@@ -16,13 +24,19 @@ class LLMAuthenticationError(LLMError):
 class LLMConnectionError(LLMError):
     """无法连接模型服务。"""
 
+    retryable = True
+
 
 class LLMTimeoutError(LLMError):
     """模型请求超时。"""
 
+    retryable = True
+
 
 class LLMRateLimitError(LLMError):
-    """模型服务限制了请求频率或额度。"""
+    """临时限流允许重试，已知额度耗尽时由适配器禁用重试。"""
+
+    retryable = True
 
 
 class LLMServiceError(LLMError):

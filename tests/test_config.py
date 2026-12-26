@@ -1,4 +1,4 @@
-"""在临时目录中验证模型配置和调查轮数的加载、校验及脱敏。"""
+"""在临时目录中验证模型配置和执行限制的加载、校验及脱敏。"""
 
 import os
 from pathlib import Path
@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from pydantic import AnyHttpUrl, SecretStr
 
-from microsre.config import LLMSettings, load_llm_settings, resolve_max_steps
+from microsre.config import LLMSettings, load_execution_limits, load_llm_settings, resolve_max_steps
 from microsre.llm.exceptions import LLMConfigurationError
 
 
@@ -22,6 +22,82 @@ def isolate_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLM_MODEL", "system-model")
     monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "2.5")
     monkeypatch.setenv("AGENT_MAX_STEPS", "42")
+    monkeypatch.setenv("AGENT_MAX_TOOL_CALLS", "43")
+    monkeypatch.setenv("AGENT_MAX_TOTAL_TOKENS", "44")
+    monkeypatch.setenv("AGENT_TIMEOUT_SECONDS", "45")
+    monkeypatch.setenv("TOOL_TIMEOUT_SECONDS", "46")
+    monkeypatch.setenv("LLM_MAX_RETRIES", "47")
+
+
+def test_execution_limits_default_without_system_fallback() -> None:
+    """缺少 .env 时使用执行限制的默认值，不读取系统变量或要求模型凭据。"""
+    limits = load_execution_limits()
+    assert limits.max_steps == 10
+    assert limits.max_tool_calls == 30
+    assert limits.max_total_tokens is None
+    assert limits.timeout_seconds == 120.0
+    assert limits.tool_timeout_seconds == 30.0
+    assert limits.max_retries == 2
+
+
+def test_execution_limits_from_dotenv(tmp_path: Path) -> None:
+    """把文件中的计数和秒数分别解析为整数和浮点数，零次重试是有效配置。"""
+    (tmp_path / ".env").write_text(
+        "AGENT_MAX_STEPS=4\n"
+        "AGENT_MAX_TOOL_CALLS=7\n"
+        "AGENT_MAX_TOTAL_TOKENS=8192\n"
+        "AGENT_TIMEOUT_SECONDS=12.5\n"
+        "TOOL_TIMEOUT_SECONDS=0.25\n"
+        "LLM_MAX_RETRIES=0\n"
+        "LLM_TIMEOUT_SECONDS=8\n",
+        encoding="utf-8-sig",
+    )
+
+    limits = load_execution_limits()
+    assert limits.max_steps == 4
+    assert limits.max_tool_calls == 7
+    assert limits.max_total_tokens == 8192
+    assert limits.timeout_seconds == 12.5
+    assert limits.tool_timeout_seconds == 0.25
+    assert limits.max_retries == 0
+
+
+def test_cli_overrides_only_steps_and_blank_token_limit_is_disabled(tmp_path: Path) -> None:
+    """轮数覆盖无效文件值时仍读取其他限制，Token 上限留空表示不限制。"""
+    (tmp_path / ".env").write_text(
+        "AGENT_MAX_STEPS=invalid\nAGENT_MAX_TOOL_CALLS=5\nAGENT_MAX_TOTAL_TOKENS=\n",
+        encoding="utf-8",
+    )
+    limits = load_execution_limits(max_steps=3)
+    assert limits.max_steps == 3
+    assert limits.max_tool_calls == 5
+    assert limits.max_total_tokens is None
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("AGENT_MAX_TOOL_CALLS", "0"),
+        ("AGENT_MAX_TOOL_CALLS", "1.5"),
+        ("AGENT_MAX_TOTAL_TOKENS", "0"),
+        ("AGENT_MAX_TOTAL_TOKENS", "private-marker"),
+        ("AGENT_TIMEOUT_SECONDS", "nan"),
+        ("AGENT_TIMEOUT_SECONDS", "-1"),
+        ("TOOL_TIMEOUT_SECONDS", "inf"),
+        ("TOOL_TIMEOUT_SECONDS", "0"),
+        ("TOOL_TIMEOUT_SECONDS", "${TOOL_TIMEOUT_SECONDS}"),
+        ("LLM_MAX_RETRIES", "-1"),
+        ("LLM_MAX_RETRIES", ""),
+    ],
+)
+def test_invalid_execution_limit_names_only_the_field(tmp_path: Path, key: str, value: str) -> None:
+    """指定轮数不能掩盖其他配置错误，错误提示不泄露文件内容。"""
+    (tmp_path / ".env").write_text(f"{key}={value}\nLLM_API_KEY=offline-marker\n", encoding="utf-8")
+    with pytest.raises(LLMConfigurationError, match=key) as caught:
+        load_execution_limits(max_steps=2)
+    assert "private-marker" not in str(caught.value)
+    assert "offline-marker" not in str(caught.value)
+    assert resolve_max_steps() == 10
 
 
 def test_max_steps_defaults_without_system_fallback(tmp_path: Path) -> None:
@@ -44,6 +120,8 @@ def test_invalid_cli_max_steps_do_not_fall_back(cli_value: int, tmp_path: Path) 
     (tmp_path / ".env").write_text("AGENT_MAX_STEPS=3\n", encoding="utf-8")
     with pytest.raises(LLMConfigurationError, match="AGENT_MAX_STEPS"):
         resolve_max_steps(cli_value)
+    with pytest.raises(LLMConfigurationError, match="AGENT_MAX_STEPS"):
+        load_execution_limits(max_steps=cli_value)
 
 
 @pytest.mark.parametrize("value", ["", "0", "-1", "2.5", "private-marker", "${AGENT_MAX_STEPS}"])
@@ -54,6 +132,8 @@ def test_invalid_dotenv_max_steps_can_be_overridden(tmp_path: Path, value: str) 
         resolve_max_steps()
     assert "private-marker" not in str(caught.value)
     assert resolve_max_steps(2) == 2
+    with pytest.raises(LLMConfigurationError, match="AGENT_MAX_STEPS"):
+        load_execution_limits()
 
 
 def test_only_current_dotenv_supplies_settings(tmp_path: Path) -> None:
@@ -123,6 +203,9 @@ def test_invalid_dotenv_encoding_is_sanitized(tmp_path: Path) -> None:
         resolve_max_steps()
     assert "offline-marker" not in str(caught.value)
     assert resolve_max_steps(1) == 1
+    with pytest.raises(LLMConfigurationError) as caught:
+        load_execution_limits()
+    assert "offline-marker" not in str(caught.value)
 
 
 @pytest.mark.parametrize(

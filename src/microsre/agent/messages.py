@@ -4,6 +4,18 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, Field, JsonValue, model_validator
 
+from microsre.agent.stats import ExecutionStats, TokenUsage
+
+StopReason = Literal["final_answer", "max_steps", "max_tool_calls", "max_tokens", "timeout"]
+ToolErrorCode = Literal[
+    "unknown_tool",
+    "invalid_arguments",
+    "execution_error",
+    "budget_exceeded",
+    "duplicate_call",
+    "tool_timeout",
+]
+
 
 class ToolCall(BaseModel, extra="forbid"):
     """模型提出的工具请求，参数由对应工具的参数模型校验。"""
@@ -19,7 +31,7 @@ class ToolResult(BaseModel, extra="forbid"):
     tool_call_id: str = Field(min_length=1)
     status: Literal["success", "error"]
     result: JsonValue = None
-    error_code: Literal["unknown_tool", "invalid_arguments", "execution_error"] | None = None
+    error_code: ToolErrorCode | None = None
     error: str | None = None
 
     @model_validator(mode="after")
@@ -40,10 +52,13 @@ class Message(BaseModel, extra="forbid"):
     content: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_result: ToolResult | None = None
+    usage: TokenUsage | None = None
 
     @model_validator(mode="after")
     def validate_role(self) -> Self:
         """按角色约束消息内容，保证同一轮的请求可以逐一配对。"""
+        if self.usage is not None and self.role != "assistant":
+            raise ValueError("只有助手消息可以携带模型用量")
         if self.role == "tool":
             if self.tool_result is None or self.content is not None or self.tool_calls:
                 raise ValueError("工具消息只能携带结构化执行结果")
@@ -62,10 +77,11 @@ class Message(BaseModel, extra="forbid"):
 
 
 class AgentResult(BaseModel, extra="forbid"):
-    """一次调查的完整记录，轮数耗尽时没有最终回答。"""
+    """一次调查的完整记录，保留原有的模型轮数和工具请求数字段。"""
 
     final_answer: str | None
     messages: list[Message]
     model_call_count: int
     tool_call_count: int
-    stop_reason: Literal["final_answer", "max_steps"]
+    stop_reason: StopReason
+    stats: ExecutionStats = Field(default_factory=ExecutionStats)

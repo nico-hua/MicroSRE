@@ -51,8 +51,13 @@ def _status(result: ToolResult | None) -> Text:
     return Text(f"失败 ({result.error_code})", style="red")
 
 
-def show_trace(result: AgentResult, elapsed: float, tool_names: set[str]) -> None:
-    """调查结束后将脱敏记录和统计写入标准错误，elapsed 的单位为秒。"""
+def _token_count(count: int | None) -> str:
+    """区分模型未报告的 Token 数和明确报告的零。"""
+    return "未知" if count is None else str(count)
+
+
+def show_trace(result: AgentResult, tool_names: set[str]) -> None:
+    """调查结束后将脱敏记录和执行循环的统计写入标准错误。"""
     console = Console(stderr=True, markup=False, highlight=False)
     table = Table(box=box.SIMPLE, header_style="bold cyan", padding=(0, 1))
     for label in ("序号", "工具", "参数摘要", "状态"):
@@ -77,7 +82,21 @@ def show_trace(result: AgentResult, elapsed: float, tool_names: set[str]) -> Non
             )
     if table.row_count:
         console.print(table)
+
+    stats = result.stats
+    usage = stats.usage
     console.print(
-        f"模型调用次数 {result.model_call_count}    工具调用次数 {result.tool_call_count}"
+        f"模型调用次数 {stats.model_call_count} 轮    模型总请求次数 {stats.model_request_count}"
+        f"    重试次数 {stats.retry_count}"
     )
-    console.print(f"总耗时 {elapsed:.2f} 秒    停止原因 {result.stop_reason}")
+    console.print(
+        f"工具调用次数 {stats.tool_call_count}（请求）    工具执行次数 {stats.tool_execution_count}"
+    )
+    console.print(
+        f"输入 Token {_token_count(usage.prompt_tokens)}    "
+        f"输出 Token {_token_count(usage.completion_tokens)}    "
+        f"总 Token {_token_count(usage.total_tokens)}"
+    )
+    if not stats.usage_complete:
+        console.print("Token 用量不完整，仅统计模型服务已报告的数据。")
+    console.print(f"总耗时 {stats.elapsed_seconds:.2f} 秒    停止原因 {result.stop_reason}")

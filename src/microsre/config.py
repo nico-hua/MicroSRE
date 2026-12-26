@@ -1,4 +1,4 @@
-"""按需读取模型配置和调查轮数，导入模块时不访问凭据。"""
+"""按需读取模型配置和执行限制，导入模块时不访问凭据。"""
 
 from typing import Annotated
 
@@ -19,7 +19,17 @@ from pydantic_settings import (
     SettingsError,
 )
 
+from microsre.agent.budget import ExecutionLimits
 from microsre.llm.exceptions import LLMConfigurationError
+
+_LIMIT_KEYS = {
+    "max_steps": "AGENT_MAX_STEPS",
+    "max_tool_calls": "AGENT_MAX_TOOL_CALLS",
+    "max_total_tokens": "AGENT_MAX_TOTAL_TOKENS",
+    "timeout_seconds": "AGENT_TIMEOUT_SECONDS",
+    "tool_timeout_seconds": "TOOL_TIMEOUT_SECONDS",
+    "max_retries": "LLM_MAX_RETRIES",
+}
 
 
 def _read_dotenv() -> dict[str, str | None]:
@@ -27,19 +37,55 @@ def _read_dotenv() -> dict[str, str | None]:
     return dotenv_values(".env", encoding="utf-8-sig", interpolate=False)
 
 
-def resolve_max_steps(cli_value: int | None = None) -> int:
-    """优先采用命令行轮数，未指定时读取 .env，缺省为 10 轮。"""
-    steps = cli_value
-    if steps is None:
-        try:
-            value = _read_dotenv().get("AGENT_MAX_STEPS", "10")
-            steps = int(value) if value and value.isdecimal() else None
-        except (OSError, ValueError):
-            raise LLMConfigurationError("无法读取 AGENT_MAX_STEPS，请检查 .env 文件") from None
+def _parse_limits(values: dict[str, str | None], max_steps: int | None) -> ExecutionLimits:
+    """将文件字符串转成数字，默认值和取值范围由执行限制模型统一管理。"""
+    fields: dict[str, int | float] = {}
+    if max_steps is not None:
+        fields["max_steps"] = max_steps
 
-    if type(steps) is not int or steps < 1:
-        raise LLMConfigurationError("AGENT_MAX_STEPS 必须是正整数")
-    return steps
+    for name, key in _LIMIT_KEYS.items():
+        # 命令行已提供轮数时，不解析文件中被覆盖的值。
+        if name in fields or key not in values:
+            continue
+        value = (values[key] or "").strip()
+        if name == "max_total_tokens" and not value:
+            continue
+        try:
+            if name.endswith("_seconds"):
+                fields[name] = float(value)
+            elif value.isdecimal():
+                fields[name] = int(value)
+            else:
+                raise ValueError
+        except ValueError:
+            raise LLMConfigurationError(f"请检查执行限制：{key}") from None
+
+    try:
+        return ExecutionLimits.model_validate(fields)
+    except ValidationError as exc:
+        keys = [_LIMIT_KEYS[str(issue["loc"][0])] for issue in exc.errors(include_input=False)]
+        raise LLMConfigurationError("请检查执行限制：" + "、".join(keys)) from None
+
+
+def load_execution_limits(max_steps: int | None = None) -> ExecutionLimits:
+    """读取当前目录的执行限制，命令行只覆盖轮数，不影响其他约束。"""
+    try:
+        values = _read_dotenv()
+    except (OSError, UnicodeError):
+        raise LLMConfigurationError("无法读取执行限制，请检查当前目录的 .env 文件") from None
+    return _parse_limits(values, max_steps)
+
+
+def resolve_max_steps(cli_value: int | None = None) -> int:
+    """只解析最大轮数，兼容无需读取其他执行限制的调用方。"""
+    if cli_value is not None:
+        return _parse_limits({}, cli_value).max_steps
+    try:
+        values = _read_dotenv()
+    except (OSError, UnicodeError):
+        raise LLMConfigurationError("无法读取 AGENT_MAX_STEPS，请检查 .env 文件") from None
+    key = _LIMIT_KEYS["max_steps"]
+    return _parse_limits({key: values[key]} if key in values else {}, None).max_steps
 
 
 class LLMSettings(BaseSettings):
@@ -89,6 +135,10 @@ class LLMSettings(BaseSettings):
         if url.username or url.password or url.query is not None or url.fragment is not None:
             raise ValueError("基础地址不能包含凭据、查询参数或片段")
         return url
+
+
+# CLI 只展示已知配置名，避免把异常原文中的配置值写入终端。
+CONFIG_KEYS = (*_LIMIT_KEYS.values(), *(f"LLM_{name.upper()}" for name in LLMSettings.model_fields))
 
 
 def load_llm_settings() -> LLMSettings:

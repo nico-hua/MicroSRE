@@ -270,9 +270,15 @@ def test_client_and_caller_cannot_mutate_another_run() -> None:
     class MutatingLLM(FakeLLM):
         """模拟在请求转换过程中原地修改消息与参数描述的客户端。"""
 
-        def chat(self, messages: Sequence[Message], tools: Sequence[ToolDefinition]) -> Message:
+        def chat(
+            self,
+            messages: Sequence[Message],
+            tools: Sequence[ToolDefinition],
+            *,
+            timeout_seconds: float | None = None,
+        ) -> Message:
             """先记录实际输入，再模拟客户端内部的修改。"""
-            reply = super().chat(messages, tools)
+            reply = super().chat(messages, tools, timeout_seconds=timeout_seconds)
             messages[0].content = "被覆盖的输入"
             tools[0]["parameters"].clear()
             return reply

@@ -3,6 +3,7 @@
 import pytest
 
 from microsre.agent.messages import AgentResult, Message, ToolCall, ToolResult
+from microsre.agent.stats import ExecutionStats, TokenUsage
 from microsre.display import format_answer, show_trace
 
 
@@ -32,8 +33,15 @@ def test_trace_pairs_by_id_within_each_round(capsys: pytest.CaptureFixture[str])
         model_call_count=3,
         tool_call_count=3,
         stop_reason="final_answer",
+        stats=ExecutionStats(
+            model_call_count=3,
+            model_request_count=3,
+            tool_call_count=3,
+            tool_execution_count=3,
+            elapsed_seconds=1.25,
+        ),
     )
-    show_trace(result, 1.25, {"query_logs", "query_metrics"})
+    show_trace(result, {"query_logs", "query_metrics"})
     trace = capsys.readouterr().err
     assert "1.25" in trace and "异常原文" not in trace and "结论" not in trace
     assert "limit=3" in trace and "window_minutes=5" in trace
@@ -56,10 +64,36 @@ def test_trace_omits_arbitrary_model_input(capsys: pytest.CaptureFixture[str]) -
         model_call_count=1,
         tool_call_count=1,
         stop_reason="max_steps",
+        stats=ExecutionStats(model_call_count=1, model_request_count=1, tool_call_count=1),
     )
-    show_trace(result, 0, {"query_logs"})
+    show_trace(result, {"query_logs"})
     trace = capsys.readouterr().err
     assert "secret" not in trace and "未知工具" in trace
+
+
+@pytest.mark.parametrize(("total", "expected"), [(None, "总 Token 未知"), (8, "总 Token 8")])
+def test_trace_distinguishes_unreported_usage_from_zero(
+    total: int | None, expected: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """部分轮次缺失用量时保留已报告的零值，不能自行推算未返回的总量。"""
+    stats = ExecutionStats(
+        model_call_count=2,
+        model_request_count=2,
+        usage=TokenUsage(prompt_tokens=8, completion_tokens=0, total_tokens=total),
+        usage_complete=False,
+    )
+    result = AgentResult(
+        final_answer="诊断结果",
+        messages=[],
+        model_call_count=2,
+        tool_call_count=0,
+        stop_reason="final_answer",
+        stats=stats,
+    )
+    show_trace(result, set())
+    trace = capsys.readouterr().err
+    assert "输入 Token 8" in trace and "输出 Token 0" in trace
+    assert expected in trace and "不完整" in trace
 
 
 def test_answer_excludes_reasoning_credentials_and_terminal_controls() -> None:

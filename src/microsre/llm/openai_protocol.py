@@ -12,6 +12,7 @@ from openai.types.chat import (
 )
 
 from microsre.agent.messages import Message, ToolCall
+from microsre.agent.stats import TokenUsage
 from microsre.llm.exceptions import LLMError, LLMInvalidResponseError, LLMUnsupportedToolError
 from microsre.tools.base import ToolDefinition
 
@@ -118,7 +119,20 @@ def _parse_call(call: object) -> ToolCall:
     return ToolCall(tool_call_id=call_id, name=name, arguments=parsed)
 
 
-def assistant_message(response: ChatCompletion) -> Message:
+def _token_usage(usage: object) -> TokenUsage | None:
+    """逐项保留服务实际报告的计数，不推算缺失值，也不因用量异常丢弃回答。"""
+    if not isinstance(usage, dict):
+        return None
+    counts: dict[str, int] = {}
+    for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        value = usage.get(field)
+        # bool 是 int 的子类，不能把 True 当作 1 Token。
+        if type(value) is int and value >= 0:
+            counts[field] = value
+    return TokenUsage(**counts) if counts else None
+
+
+def assistant_message(response: ChatCompletion, *, raw_usage: object = None) -> Message:
     """解析首个候选回复，整批调用通过校验后再交给执行循环。"""
     choices = getattr(response, "choices", None)
     if not isinstance(choices, list) or not choices:
@@ -145,6 +159,7 @@ def assistant_message(response: ChatCompletion) -> Message:
             role="assistant",
             content=getattr(message, "content", None),
             tool_calls=[_parse_call(call) for call in calls],
+            usage=_token_usage(raw_usage),
         )
     except (ValueError, RecursionError):
         # JSON 和 Pydantic 错误可能带有原始响应或参数，避免传播给调用方。
