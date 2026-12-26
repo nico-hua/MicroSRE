@@ -1,17 +1,36 @@
-"""按需读取当前工作目录的内置工具和 MCP 服务配置。"""
+"""从当前工作目录的 tools.toml 读取系统工具和数据源配置。"""
 
 import re
 import tomllib
 from pathlib import Path
+from typing import Self
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, ValidationError
+import httpx
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from microsre.tools.base import DEFAULT_MAX_CONCURRENCY, validate_tool_name
 
 
 class ToolConfigurationError(ValueError):
     """工具配置无法读取、结构非法或名称不可用。"""
+
+
+class PrometheusSettings(BaseModel, extra="forbid", strict=True, hide_input_in_errors=True):
+    """只有显式启用并提供合法地址时才装配指标工具。"""
+
+    enabled: bool = False
+    url: str = Field(default="", repr=False)
+
+    @model_validator(mode="after")
+    def validate_endpoint(self) -> Self:
+        """允许省略未启用的端点，提供地址时仍须符合只读客户端的约束。"""
+        if self.enabled or self.url:
+            address = _validate_server_url(self.url)
+            # 拒绝主机名中经过编码的分隔符，保留代理路径中的合法百分号编码。
+            if "%" in address.host:
+                raise ValueError("Prometheus 主机名不能包含百分号编码")
+        return self
 
 
 class MCPServerSettings(BaseModel, extra="forbid", strict=True, hide_input_in_errors=True):
@@ -30,19 +49,21 @@ class _ToolsTable(BaseModel, extra="forbid", strict=True, hide_input_in_errors=T
 
 
 class ToolSettings(_ToolsTable):
-    """提供按声明顺序加载的内置工具和 MCP 服务。"""
+    """提供系统工具选择、独立数据源和按声明顺序加载的 MCP 服务。"""
 
+    prometheus: PrometheusSettings = Field(default_factory=PrometheusSettings)
     mcp_servers: dict[str, MCPServerSettings] = Field(default_factory=dict)
 
 
-class _ToolsFile(BaseModel, extra="forbid", strict=True):
-    """区分两个顶层表，避免拼写或嵌套错误导致意外启用工具。"""
+class _ToolsFile(BaseModel, extra="forbid", strict=True, hide_input_in_errors=True):
+    """区分各顶层表，避免拼写或嵌套错误导致意外启用工具。"""
 
     tools: _ToolsTable = Field(default_factory=_ToolsTable)
+    prometheus: PrometheusSettings = Field(default_factory=PrometheusSettings)
     mcp_servers: dict[str, MCPServerSettings] = Field(default_factory=dict)
 
 
-def _validate_server_url(url: str) -> None:
+def _validate_server_url(url: str) -> httpx.URL:
     """只接受完整的 HTTP(S) 地址，禁止把凭据、查询串或片段写入端点。"""
     try:
         parts = urlsplit(url)
@@ -50,14 +71,17 @@ def _validate_server_url(url: str) -> None:
             parts.scheme not in {"http", "https"}
             or not parts.hostname
             or parts.port == 0
+            or parts.netloc.endswith(":")
             or parts.username is not None
             or not url.isprintable()
             or re.search(r"[\s\\?#]", url)
         ):
             raise ValueError
-    except ValueError:
+        # 同时确认实际使用的 HTTP 客户端能解析主机名和端口，不发起连接。
+        return httpx.URL(url)
+    except (ValueError, httpx.InvalidURL):
         raise ToolConfigurationError(
-            "tools.toml 的 mcp_servers 服务 url 须为无凭据、查询串或片段的 HTTP(S) 地址。"
+            "tools.toml 的服务 url 须为无凭据、查询串或片段的 HTTP(S) 地址。"
         ) from None
 
 
@@ -106,13 +130,18 @@ def load_tool_settings() -> ToolSettings:
             raise ToolConfigurationError(
                 "tools.toml 的 tools.max_concurrency 必须是正整数。"
             ) from None
+        if location[0] == "prometheus":
+            raise ToolConfigurationError(
+                "tools.toml 的 [prometheus] 仅支持布尔值 enabled 和字符串 url。"
+                "启用时须填写不含凭据、查询串或片段的 HTTP(S) 地址。"
+            ) from None
         if location[0] == "mcp_servers":
             raise ToolConfigurationError(
                 "tools.toml 的 mcp_servers 须按服务名分表，仅支持布尔值 enabled、"
                 "字符串 url 和字符串数组 allowed_tools。"
             ) from None
         raise ToolConfigurationError(
-            "tools.toml 仅支持 [tools] 和 [mcp_servers.服务名]。"
+            "tools.toml 仅支持 [tools]、[prometheus] 和 [mcp_servers.服务名]。"
             "请检查 tools.builtin 字符串数组和 tools.max_concurrency 正整数。"
         ) from None
 
@@ -128,5 +157,6 @@ def load_tool_settings() -> ToolSettings:
     return ToolSettings(
         builtin=settings.tools.builtin,
         max_concurrency=settings.tools.max_concurrency,
+        prometheus=settings.prometheus,
         mcp_servers=settings.mcp_servers,
     )

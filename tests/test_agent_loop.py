@@ -14,7 +14,7 @@ from tests.fakes import FakeClock, FakeLLM, FakeTool, LogQuery
 
 def log_call(call_id: str, service: str) -> ToolCall:
     """创建一次带明确服务名与标识的日志请求。"""
-    return ToolCall(tool_call_id=call_id, name="query_logs", arguments={"service": service})
+    return ToolCall(tool_call_id=call_id, name="fake_logs", arguments={"service": service})
 
 
 def log_message(call_id: str, text: str) -> Message:
@@ -63,7 +63,7 @@ def test_payment_diagnosis_uses_log_returned_to_model() -> None:
     assert llm.histories == [[user], followup]
     assert llm.tools[0] == llm.tools[1]
     (definition,) = llm.tools[0]
-    assert definition["name"] == "query_logs"
+    assert definition["name"] == "fake_logs"
     assert definition["description"] == "查询指定服务的日志"
     assert definition["parameters"]["required"] == ["service"]
     assert definition["parameters"]["properties"]["limit"]["maximum"] == 100
@@ -157,7 +157,7 @@ def test_invalid_arguments_are_reported_before_execution(
     arguments: dict[str, JsonValue], field: str
 ) -> None:
     """参数缺失、类型错误、越界及多余字段都应阻止工具执行。"""
-    call = ToolCall(tool_call_id="bad", name="query_logs", arguments=arguments)
+    call = ToolCall(tool_call_id="bad", name="fake_logs", arguments=arguments)
     request = Message(role="assistant", tool_calls=[call])
     llm = FakeLLM(request, Message(role="assistant", content="需修正参数。"))
     tool = FakeTool({})
@@ -220,7 +220,7 @@ def test_invalid_step_count_is_rejected() -> None:
 
 def test_duplicate_tool_names_are_rejected() -> None:
     """避免同名工具静默覆盖，导致描述和执行对象不一致。"""
-    with pytest.raises(ValueError, match="query_logs"):
+    with pytest.raises(ValueError, match="fake_logs"):
         AgentLoop(FakeLLM(), [FakeTool({}), FakeTool({})])
 
 

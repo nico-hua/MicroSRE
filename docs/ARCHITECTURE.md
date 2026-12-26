@@ -15,22 +15,27 @@
 
 ## 工具加载与连接生命周期
 
-[加载器](../microsre/tools/loader.py) 通过 [load_tool_settings()](../microsre/config/tools.py) 读取当前工作目录的 `tools.toml`，先注册内置工具，再依次处理启用的 MCP 服务。配置文件校验失败时抛出 `ToolConfigurationError`，CLI 退出码为 `2`。远端连接、发现或注册失败时抛出 `ToolLoadError`，退出码为 `1`，不会带着部分工具继续运行。配置示例见 [tools.example.toml](../tools.example.toml)。
+[加载器](../microsre/tools/loader.py) 通过 [load_tool_settings()](../microsre/config/tools.py) 读取当前工作目录的 `tools.toml`。工具和数据源不从 `.env` 或系统环境变量补齐。缺少配置文件时只启用系统工具。填写配置后，加载器依次装配系统工具、Prometheus 工具和 MCP 工具，按此顺序注册到同一 `ToolRegistry`。示例见 [tools.example.toml](../tools.example.toml)。
 
-### 内置工具
+配置无效时抛出 `ToolConfigurationError`，CLI 退出码为 `2`。Prometheus 客户端或工具初始化失败、MCP 连接、发现或注册失败时抛出 `ToolLoadError`，退出码为 `1`。加载器通过 `ExitStack` 管理连接，装配中途失败、调用出错、用户中断和正常结束时都按创建的逆序清理资源。
 
-内置工具显式继承 [`Tool`](../microsre/tools/base.py)，各自实现 `execute(arguments)`。该方法是抽象方法，子类遗漏实现时无法实例化。`Tool` 保留 `Protocol` 的结构化类型检查，测试中仍可直接注入满足接口的 `FakeTool`。
+### 系统工具
 
-[builtin_factories()](../microsre/tools/builtin/__init__.py) 为本次加载提供工具名称到工厂函数的映射。加载器按 `[tools]` 表的 `builtin` 顺序调用选中的工厂。缺少文件或字段时按工厂表顺序启用全部内置工具。`builtin = []` 只关闭内置工具。
+[builtin_factories()](../microsre/tools/builtin/__init__.py) 提供不依赖外部服务的工具工厂。`tools.builtin` 缺省时按工厂表顺序全部启用，`builtin = []` 只关闭系统工具。列表中出现未知名称时报错，不能用它选择数据源工具。
 
-[get_current_time](../microsre/tools/builtin/current_time.py) 读取本机系统时钟，返回 `source="system_clock"`、ISO 8601 时间 `iso8601` 和以秒为单位的 `unix_timestamp`。仅启用这个工具时不会创建模拟数据源。
+当前只有 [get_current_time](../microsre/tools/builtin/current_time.py)。它读取系统时钟，返回 `source="system_clock"`、ISO 8601 时间 `iso8601` 和以秒计的 `unix_timestamp`。系统工具继承 [`Tool`](../microsre/tools/base.py) 并实现 `execute(arguments)`。该协议也允许直接注入实现同样接口的 `FakeTool`。
 
-同一次加载中，首个[模拟查询工具](../microsre/tools/builtin/tools.py)创建时才初始化 [SimulatedDataSource](../microsre/tools/builtin/data.py)，其余模拟工具共享该实例。三个模拟工具都返回 `source="simulated"` 和固定的 `as_of="2026-01-01T12:00:00Z"`。分析模拟故障时以 `as_of` 为查询基准，不能用本机当前时间判断样本新旧。
+### Prometheus 指标发现
 
-- `query_logs` 返回日志，`query_metrics` 返回错误率和 P95 耗时。两者先按 `window_minutes` 回溯 1 至 60 分钟（含起点），再按时间倒序取至多 `limit` 条（1 至 100）。两项参数都默认为 10。
-- `get_service_status` 只需服务名，返回 `as_of` 时刻的状态和探测详情。
+`[prometheus]` 默认关闭。启用后，加载器为本次命令创建一个 [PrometheusClient](../microsre/tools/prometheus/client.py)，注入该组的 [ListMetrics](../microsre/tools/prometheus/tools.py) 工具。`tools list` 只读取定义，不向 Prometheus 发请求。实际查询在工具执行时发生。
 
-模拟数据覆盖 `gateway`、`order`、`payment` 和 `redis`，每个服务在 0、2、5、8、15 分钟前各有一组样本，最近 5 分钟出现异常。沿同一 `trace_id` 可以从网关追到订单服务，再查到支付日志中的 `Redis connection refused`。Redis 的独立连接探测只能按时间关联，连接立即被拒绝时耗时很短也可能伴随 100% 的失败率。这些样本无法说明 Redis 为何拒绝连接。
+1. **参数**　模型只传 `prefix` 和 `limit`。前缀为至多 256 个可打印字符，默认空字符串，不筛选。`limit` 默认为 50，范围为 1 至 100。注册器校验并补齐默认值，再按标准化参数判重。
+2. **请求**　客户端只访问 `GET /api/v1/label/__name__/values`。有前缀时将其按字面量转义，用 `match[]` 在服务端筛选。向服务端请求 `limit + 1` 项，额外一项用于区分“刚好返回上限”和“还有更多”。
+3. **边界**　基础地址由 `tools.toml` 指定，只接受无凭据、查询串和片段的 HTTP(S) 地址。同步 HTTPX 客户端复用连接池，不继承环境代理，不跟随重定向。`TimeoutAwareTool` 将注册时的超时传给每次请求，默认 30 秒。
+4. **结果**　客户端只接受未压缩的 JSON，限制响应体为 1 MiB，校验 API 状态和指标名列表。工具按完整名称同时限制条数与结果大小（紧凑 UTF-8 JSON 至多 16 KiB）。结果含 `source="prometheus"`、`metrics`、实际返回数量 `count` 和截断标志 `truncated`。空列表且未截断才表示没有匹配项。
+5. **失败**　请求超时、HTTP 408 和 504、API 返回的 `timeout` 错误均回填 `tool_timeout`。连接失败、其他 HTTP 错误、API 错误及无效响应由客户端分类，通过 `execution_error` 回填，不传递请求地址、异常正文或原始响应。
+
+`list_metrics` 只发现名称，适合在构建 PromQL 前核对可用指标。名称可能来自历史数据，无法据此推断当前值或抓取状态。实验环境默认使用 `9090`，独立演练示例使用 `19090`，详见[无模型验证步骤](CLI.md#验证指标发现)。
 
 ### MCP 客户端
 
@@ -118,9 +123,9 @@ flowchart TD
 
 | 调用类型 | 调度规则 |
 | --- | --- |
-| 四个内置工具 | 均声明 `supports_concurrency = True`，可并发执行。 |
+| `get_current_time`、`list_metrics` | 均声明 `supports_concurrency = True`。指标查询共享同步 HTTPX 连接池，每次调用分别构造参数并传入超时，不修改客户端的共享配置。 |
 | 自定义工具 | 默认独占执行，前面的任务全部结束后才执行，后续任务等它返回。确认线程安全后可显式启用并发。 |
-| MCP 工具 | `MCPTool` 允许并发，`concurrency_group` 指向共享的 `MCPClient` 实例。每个会话只提交队首请求，排队不占用工作线程。不同会话可与内置工具并发，复用命令内的 AnyIO 事件循环。 |
+| MCP 工具 | `MCPTool` 允许并发，`concurrency_group` 指向共享的 `MCPClient` 实例。同一会话只提交队首请求，排队不占用工作线程。不同会话可与系统工具和 Prometheus 工具并发，复用命令内的 AnyIO 事件循环。 |
 
 例如并发上限为 2，模型依次请求 `kubernetes__list_pods`、`kubernetes__get_pod_logs` 和 `get_current_time`。前两项共用会话，第二项等待第一项结束。第三项可以和第一项同时执行，即使最先完成，也排在第三条消息中。
 
@@ -128,7 +133,7 @@ flowchart TD
 
 注册器调用 [`resolve_tool_timeout()`](../microsre/tools/base.py) 解析类或实例的 `timeout_seconds` 属性。缺省时取 `DEFAULT_TOOL_TIMEOUT_SECONDS`（30 秒），显式值必须是有限正数，布尔值也会被拒绝。工具参数 Schema 的顶层必须描述 JSON 对象，不能把 `timeout_seconds` 声明为字段或别名。模型传入未声明的超时字段会收到 `invalid_arguments`。
 
-内置工具通过 Pydantic 严格校验参数副本的类型、拒绝额外字段并补齐默认值。MCP 工具注册时，[schema.py](../microsre/tools/schema.py) 用 `jsonschema` 检查远端输入 Schema、拒绝外部引用并生成可复用的校验器。`default` 仅作注解，额外字段按 Schema 规则处理。本地校验失败的请求不会发往远端。
+系统工具和 Prometheus 工具通过 Pydantic 严格校验参数副本的类型、拒绝额外字段并补齐默认值。MCP 工具注册时，[schema.py](../microsre/tools/schema.py) 用 `jsonschema` 检查远端输入 Schema、拒绝外部引用并生成可复用的校验器。`default` 仅作注解，额外字段按 Schema 规则处理。本地校验失败的请求不会发往远端。
 
 注册器按工具名和键排序后的参数 JSON 跨轮判重，忽略调用 ID。判重依据是通过校验的请求顺序，与执行完成顺序无关。换用其他工具或另一组有效参数会重新计数。
 
@@ -144,7 +149,7 @@ flowchart TD
 
 进入工具实现后，即使报错或超时也计入执行次数。例如连续四次请求同一查询，前三次均返回 `tool_timeout`，第四次返回 `duplicate_call`。共计 4 次请求、3 次执行，循环按各自的 `tool_call_id` 回填 4 条结果。
 
-收到 `KeyboardInterrupt` 时停止提交新任务，取消尚未开始的任务，等待执行中的任务结束并回收线程池，再退出工具上下文、关闭 MCP 会话。已运行的同步函数无法强制终止，命令可能要等底层 I/O 返回才能退出。
+收到 `KeyboardInterrupt` 时停止提交新任务，取消尚未开始的任务，等待执行中的任务结束并回收线程池，再退出工具上下文、关闭 MCP 会话和 Prometheus 客户端。已运行的同步函数无法强制终止，命令可能要等底层 I/O 返回才能退出。
 
 ### 统计口径
 
@@ -163,6 +168,7 @@ flowchart TD
 
 ```powershell
 python -m pytest -v tests/test_builtin.py tests/test_tool_loader.py
+python -m pytest -v tests/test_prometheus.py tests/test_prometheus_loader.py
 python -m pytest -v tests/test_concurrency.py tests/test_mcp_concurrency.py
 python -m pytest -v tests/test_mcp_config.py tests/test_mcp_client.py tests/test_mcp.py tests/test_schema.py
 python -m pytest -v tests/test_registry.py tests/test_executor.py tests/test_execution.py
@@ -189,7 +195,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http
 
 ## 模型与工具交互时序
 
-下图展示[客户端离线测试](../tests/test_openai_compatible.py)中的两轮支付调查。测试通过 `httpx.MockTransport` 模拟模型服务，检查 SDK 实际发出的 HTTP 请求，用 `FakeTool` 提供支付日志。
+以下为一次指标发现的示意流程。调用方在 [`load_tool_registry()`](../microsre/tools/loader.py) 作用域中注入注册器。模型只接收工具定义和执行结果，连接参数留在客户端。
 
 ```mermaid
 sequenceDiagram
@@ -197,43 +203,38 @@ sequenceDiagram
     participant A as AgentLoop
     participant Base as 初始注册器
     participant R as 本次调查的 ToolRegistry
-    participant C as OpenAICompatibleClient
-    participant M as MockTransport
-    participant T as FakeTool
-    Caller->>A: 创建循环，传入客户端和 FakeTool
-    A->>Base: 注册工具，校验并缓存定义与超时
+    participant L as LLMClient
+    participant T as ListMetrics
+    participant C as PrometheusClient
+    participant P as Prometheus
     Caller->>A: run(question)
     A->>Base: for_run(stats, clock=clock)
-    Base-->>A: 返回本次调查的注册器
+    Base-->>A: 复用注册记录，隔离调查状态
     A->>R: get_definitions()
     R-->>A: 工具定义副本
-    A->>C: chat(初始历史，工具描述)
-    C->>M: 通过 SDK 发送消息、tools 和 tool_choice
-    M-->>C: 请求 query_logs，调用标识 pay-7
-    C-->>A: 返回含 ToolCall 的 Message
+    A->>L: chat(初始历史，工具描述)
+    L-->>A: 请求 list_metrics，prefix=microsre_，调用标识 m1
     A->>A: 保存含工具请求的 assistant 消息
     A->>R: execute_batch(assistant.tool_calls)
-    R->>R: 查找工具、校验参数副本、补齐默认值并判重
-    R->>T: execute，service=payment，limit=10
-    T-->>R: Redis connection refused
-    R-->>A: 返回结果列表，唯一的 tool_call_id 为 pay-7
-    A->>A: 追加 tool 消息，tool_call_id 为 pay-7
+    R->>R: 校验参数、补齐 limit=50 并判重
+    R->>T: execute_with_timeout(参数，超时)
+    T->>C: 按前缀查询指标名
+    C->>P: GET /api/v1/label/__name__/values，limit=51
+    P-->>C: API 响应
+    C-->>T: 校验后的名称列表
+    T-->>R: 指标名列表、实际数量和截断标志
+    R-->>A: 以 m1 配对的 ToolResult
+    A->>A: 追加 tool 消息
     A->>R: get_definitions()
     R-->>A: 新的工具定义副本
-    A->>C: chat(含请求和结果的完整历史，工具描述)
-    C->>C: 检查调用配对，序列化参数与 ToolResult
-    C->>M: 通过 SDK 发送完整历史及工具定义
-    M-->>C: assistant 文本，无工具请求
-    C-->>A: 返回含最终回答的 Message
-    A->>A: 保存 assistant 消息
+    A->>L: chat(含请求和结果的完整历史，工具描述)
+    L-->>A: assistant 文本，无工具请求
     A-->>Caller: AgentResult
 ```
 
-每个 `ToolCall` 对应一条 `tool` 消息。消息中的 `tool_result` 沿用 `ToolCall.tool_call_id`，用 `status` 标记状态。成功时提供 `result`，失败时提供 `error_code` 和 `error`。单个请求失败不会阻止本轮其他请求执行。
+每个 `ToolCall` 对应一条 `tool` 消息。`ToolResult` 保留原 `tool_call_id`，成功时提供 `result`，失败时提供 `error_code` 和 `error`。单个请求失败不会阻止本轮其他请求执行。上例只在传给工具的参数副本中补齐 `limit=50`，第二轮历史中的原始请求仍不含 `limit`。
 
-上例中模型只指定了 `service`。默认值 `limit=10` 只在传给工具的参数副本中补齐，第二轮历史中的原始请求仍不含 `limit`。
-
-下面三项测试都可离线运行。[循环测试](../tests/test_agent_loop.py)用 [FakeLLM 和 FakeTool](../tests/fakes.py) 核对内部消息的调用标识和 Redis 日志。客户端测试核对第二轮 HTTP 请求中的工具结果。CLI 测试从 `ask` 进入，用内置模拟工具和模拟 HTTP 响应验证整个流程。
+[Prometheus 离线测试](../tests/test_prometheus.py)覆盖只读请求与响应处理。[加载测试](../tests/test_prometheus_loader.py)覆盖配置及资源管理。下列测试另用 [FakeLLM 和 FakeTool](../tests/fakes.py) 或 `httpx.MockTransport` 从循环、SDK 和 CLI 三个入口核对消息配对，无需真实模型或监控服务。
 
 ```powershell
 python -m pytest -v tests/test_agent_loop.py::test_payment_diagnosis_uses_log_returned_to_model
@@ -264,6 +265,7 @@ flowchart LR
     C -->|logs · OTLP HTTP| L[(Loki)]
     C -->|traces · OTLP gRPC| T[(Tempo)]
     M[(Prometheus)] -->|每 5 秒抓取 /metrics| Apps
+    A["Agent · list_metrics"] -->|显式启用后只读指标名| M
     D[Grafana] -->|PromQL| M
     D -->|LogQL| L
     D -->|trace_id| T
@@ -279,7 +281,7 @@ flowchart LR
 
 [Grafana](LAB.md#grafana-关联查询) 直接查询三个后端。先用指标确定服务、接口和异常时段，再从该时段的错误日志按 `trace_id` 跳到 Tempo。选中 Span 后，可按服务名和同一 `trace_id` 回查 Loki 中的本跳请求日志。
 
-实验服务与 Agent 互不导入。内置工具继续读取固定样本，样本中的 Redis 连接错误与实验容器状态无关。
+实验服务与 Agent 互不导入。Agent 使用宿主机可访问的 Prometheus 端口发现指标名，不读取 `lab/runs/` 的故障真值。实验环境中的 PromQL、日志和调用链仍由用户在 Grafana 等界面查询。
 
 ### 宿主机故障演练
 

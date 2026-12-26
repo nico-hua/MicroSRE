@@ -19,7 +19,6 @@ from microsre.llm.exceptions import (
     LLMTimeoutError,
     LLMUnsupportedToolError,
 )
-from microsre.tools.builtin import builtin_factories
 from tests.fakes import FakeClock, FakeLLM, FakeTool, LogQuery
 
 
@@ -28,7 +27,7 @@ def request(*services: str, usage: TokenUsage | None = None) -> Message:
     return Message(
         role="assistant",
         tool_calls=[
-            ToolCall(tool_call_id=f"log-{i}", name="query_logs", arguments={"service": service})
+            ToolCall(tool_call_id=f"log-{i}", name="fake_logs", arguments={"service": service})
             for i, service in enumerate(services)
         ],
         usage=usage,
@@ -54,10 +53,13 @@ def test_all_requests_run_even_when_last_batch_exceeds_thirty() -> None:
     assert [item.result for item in replies] == services
 
 
-def test_three_simulated_tools_run_across_rounds() -> None:
+def test_three_different_tools_run_across_rounds() -> None:
     """上一轮已查日志，接下来仍可批量执行不同工具，并按原顺序回填。"""
-    factories = builtin_factories()
-    tools = [factories[name]() for name in ("query_logs", "query_metrics", "get_service_status")]
+    tools = [
+        FakeTool({"order": "order-data", "payment": "first"}),
+        FakeTool({"payment": "second"}, name="fake_events"),
+        FakeTool({"payment": "third"}, name="fake_reports"),
+    ]
     batch = Message(
         role="assistant",
         tool_calls=[
@@ -72,6 +74,7 @@ def test_three_simulated_tools_run_across_rounds() -> None:
     records = [m.tool_result for m in model.histories[2][-3:] if m.tool_result]
     assert [item.tool_call_id for item in records] == [tool.name for tool in tools]
     assert [item.error_code for item in records] == [None, None, None]
+    assert [item.result for item in records] == ["first", "second", "third"]
 
 
 def test_validation_time_counts_toward_elapsed_time_only() -> None:
@@ -162,7 +165,7 @@ def test_invalid_requests_are_not_counted_as_executions() -> None:
         role="assistant",
         tool_calls=[
             ToolCall(tool_call_id="a", name="missing"),
-            ToolCall(tool_call_id="b", name="query_logs"),
+            ToolCall(tool_call_id="b", name="fake_logs"),
         ],
     )
     model = FakeLLM(first, request("payment"))
@@ -180,7 +183,7 @@ def test_invalid_requests_are_not_counted_as_executions() -> None:
 def test_duplicate_detection_uses_validated_arguments_and_is_per_run() -> None:
     """默认值与参数顺序不影响签名，换服务、换条件或再次 run 都允许执行。"""
     calls = [
-        ToolCall(tool_call_id=str(i), name="query_logs", arguments=args)
+        ToolCall(tool_call_id=str(i), name="fake_logs", arguments=args)
         for i, args in enumerate(
             [
                 {"service": "payment"},

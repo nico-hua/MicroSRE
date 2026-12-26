@@ -1,7 +1,6 @@
 """在命令行展示最终回答、脱敏调用记录和执行统计。"""
 
 import re
-from typing import get_args
 
 from rich import box
 from rich.console import Console
@@ -21,7 +20,6 @@ from microsre.llm.exceptions import (
     LLMTimeoutError,
     LLMUnsupportedToolError,
 )
-from microsre.tools.builtin.data import ServiceName
 
 
 def format_model_error(error: LLMError) -> str:
@@ -58,15 +56,12 @@ def format_answer(answer: str) -> str:
 
 
 def _argument_summary(call: ToolCall) -> str:
-    """只允许展示已知服务名与有限的查询范围，避免直接输出模型提供的字典。"""
+    """只显示有界的数量限制，隐藏自由文本和其他未经确认的参数。"""
     args = call.arguments
     parts = []
-    if args.get("service") in get_args(ServiceName):
-        parts.append(f"service={args['service']}")
-    for key, maximum in (("window_minutes", 60), ("limit", 100)):
-        value = args.get(key)
-        if type(value) is int and 1 <= value <= maximum:
-            parts.append(f"{key}={value}")
+    limit = args.get("limit")
+    if type(limit) is int and 1 <= limit <= 100:
+        parts.append(f"limit={limit}")
     if len(parts) < len(args):
         parts.append("其余已隐藏")
     return " ".join(parts) or "—"

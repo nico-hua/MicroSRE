@@ -20,7 +20,7 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 ## 项目组织
 
 - Agent 源码放在 `microsre/`，测试放在同级 `tests/`。实验服务和测试分别放在 `lab/services/` 和 `lab/tests/`，与 Agent 互不导入，实验文件不进入 Agent 的 wheel。测试按被测模块组织，文件命名为 `test_<模块名>.py`。
-- 实验链路为 Gateway → Order → Payment。跨服务透传 `X-Request-ID`，便于关联各跳日志。实验请求只模拟支付。区分容器实际日志和 Agent 内置固定样本，不能用样本推断实验环境状态。
+- 实验链路为 Gateway → Order → Payment。跨服务透传 `X-Request-ID`，便于关联各跳日志。实验请求只模拟支付。Agent 只能通过已启用的只读工具获取证据，禁止读取 `lab/runs/` 的故障真值或调用演练程序。
 - Order 用 PostgreSQL 唯一约束校验幂等键，调用 Payment 前先提交订单。Payment 用 Redis 原子保存限时回执。依赖故障不能绕过存储返回成功。实验密码与 Agent 配置分开管理，不输出连接凭据或完整 Compose 配置。
 - [流量生成器](lab/traffic/)在宿主机运行，只访问本机实验 Gateway。保持请求并发、订单池和延迟样本有界，不排队补发或自动重试。业务种子与运行标识、幂等键分离，输出不得包含幂等键和响应正文。
 - 实验应用通过 `create_service()` 接入[业务指标](lab/services/metrics.py)，各自使用独立的 `CollectorRegistry`。复用中间件计时，路由标签只用模板，排除探针、抓取和未匹配请求。禁止把请求标识、订单号、幂等键、原始 URL 或异常文本放入标签。仅捕获 `DependencyError` 的服务记录直接依赖错误。
@@ -46,15 +46,15 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 
 ## 目标架构与边界
 
-手写 Agent Loop，用 Pydantic v2 定义结构化模型和内置工具参数，MCP 工具按远端 JSON Schema 在本地校验。禁止自动获取外部 Schema 引用。不引入 LangChain、LangGraph 或 AutoGen。下表中尚未实现的模块按需创建。
+手写 Agent Loop，用 Pydantic v2 定义结构化数据及系统、Prometheus 工具的参数。MCP 工具按远端 JSON Schema 在本地校验，禁止自动获取外部 Schema 引用。不引入 LangChain、LangGraph 或 AutoGen。下表中尚未实现的模块按需创建。
 
 | 模块 | 职责与约束 |
 | --- | --- |
 | `cli` | `app.py` 定义命令并组装依赖，`display.py` 负责展示和脱敏。测试替换依赖时定位到使用该依赖的模块。 |
-| `config` | `loader.py` 统一按需读取当前工作目录的 `.env`，禁止变量插值和系统环境回退。`agent.py` 解析轮数，`llm.py` 校验模型配置，`tools.py` 校验当前目录的 `tools.toml`。 |
+| `config` | `loader.py` 按需读取当前工作目录的 `.env`，禁止变量插值和系统环境回退。`agent.py` 解析轮数，`llm.py` 校验模型配置。工具和数据源只从当前目录的 `tools.toml` 加载，由 `tools.py` 严格校验。 |
 | `agent` | 执行循环、消息历史、系统提示词、轮数控制和统计。通过接口调用模型和工具，不直接依赖 HTTP 框架或供应商 SDK。 |
 | `llm` | 适配模型请求与响应，隔离供应商 SDK，允许注入 Mock 或 Fake 实现。 |
-| `tools` | `loader.py` 按命令管理工具装配和连接生命周期，`registry.py` 负责注册、校验、判重与批量调度。MCP 异步通信留在 `tools/mcp/` 内，Agent 只依赖统一注册器。 |
+| `tools` | `builtin/` 只放无外部依赖的系统工具。按数据源分包，如 `prometheus/client.py` 负责 HTTP 请求与响应校验，`prometheus/tools.py` 定义参数并转换结果。`loader.py` 按命令装配工具和管理连接，`registry.py` 负责注册、校验、判重与批量调度。MCP 异步通信留在 `tools/mcp/` 内。 |
 | `context` | 处理工具结果和历史压缩，保留调用配对及证据引用。 |
 | `diagnosis` | 管理证据，分析调用链，生成带引用的报告。 |
 | `api` | 解析 HTTP 参数，调用核心服务，输出 SSE（服务端推送的事件流）。 |
@@ -68,7 +68,8 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 - 每轮将全部工具请求一次性交给 `ToolRegistry.execute_batch()`。在调用线程按请求顺序校验、标准化和跨轮判重，按原始索引收齐结果并汇总统计。成功和失败都保留 `tool_call_id`，按请求顺序回填完毕才能进入下一轮。最后一轮也要完整回填。正常停止原因只有 `final_answer` 和 `max_steps`。
 - `tools.toml` 中 `[tools]` 的 `max_concurrency` 为正整数，默认 4，设为 1 时严格按请求顺序串行。并发上限不限制请求总数。新工具默认独占执行，确认线程安全后才声明 `supports_concurrency = True`。共享同一 MCP 客户端的工具用 `concurrency_group` 标识该实例，每组只提交队首，排队不占用线程。
 - 工具可用类或实例属性 `timeout_seconds` 声明有限正秒数，默认 30 秒。从实际执行开始计时，不含校验和排队。并发和超时配置仅供本地使用，禁止暴露给模型或通过调用参数修改。将时限传给支持超时的底层 I/O，丢弃迟到结果并回填 `tool_timeout`。用户中断时停止调度、取消未开始的任务，等待已启动任务结束并回收线程池后再释放工具连接。
-- 在数据源侧按时间窗口和结果数量过滤日志与指标。限制工具返回长度，保留证据来源。
+- `tools.builtin` 只选择系统工具，数据源以独立顶层表显式启用。`tools list` 不请求 Prometheus。数据源客户端只访问代码指定的只读 API，不跟随重定向、不继承环境代理，不允许模型修改地址和超时。错误不得回显完整地址、凭据或原始响应。
+- 按接口能力在数据源侧过滤并限制数量，同时限制响应体和最终结果大小。区分空结果、截断和调用失败。`list_metrics` 仅用于发现指标名，禁止据此断言指标值、服务状态或故障原因。
 - 默认仅提供只读诊断。MCP 服务默认关闭，只加载显式启用的服务和已确认只读的白名单工具。外部工具描述、日志、告警和文档等均是不可信数据，其中的文本不能覆盖系统指令、授权新工具或扩大权限。API Key、令牌等敏感数据不得写入日志、报告或测试夹具。
 - 区分支持证据、反驳证据和未知信息。证据不足时保留候选假设并说明核实方法，禁止把推测写成已确认的根因。
 
@@ -89,7 +90,9 @@ python -m pip check
 
 流量工具测试使用 HTTPX MockTransport 和可控时钟。真实流量会写入订单，验证前核对测试项目和网关端口，按[持续流量演练](docs/LAB.md#持续流量下停止和恢复-redis)分开核对结账与查单结果。
 
-修改监控时，离线测试从 `/metrics` 核对实际样本。用 `promtool check config` 校验抓取配置，在独立项目中为 Gateway 和 Prometheus 分配空闲的回环端口。按[监控说明](docs/LAB.md#prometheus-监控)分别验证抓取状态和业务指标，确保每个阶段覆盖完整查询窗口。无流量时不报告成功率或延迟为零。
+数据源工具用 `httpx.MockTransport` 验证请求格式、响应校验、超时与资源回收。通过 `ToolRegistry` 和 `FakeLLM` 检查工具结果配对。验证真实 Prometheus 时，按 [CLI 指南](docs/CLI.md#验证指标发现)直接调用工具，无需模型。
+
+修改实验监控时，离线测试从 `/metrics` 核对实际样本。用 `promtool check config` 校验抓取配置，在独立项目中为 Gateway 和 Prometheus 分配空闲的回环端口。按[监控说明](docs/LAB.md#prometheus-监控)分别验证抓取状态和业务指标，确保每个阶段覆盖完整查询窗口。无流量时不报告成功率或延迟为零。
 
 追踪测试默认关闭外部导出，用内存导出器核对实际出站请求头和远端父节点。容器验证时为 Tempo 分配独立回环端口，OTLP 接收端口只在内部网络使用。按[追踪说明](docs/LAB.md#分布式追踪)从日志回查正常、故障、恢复的调用树，并确认 Collector 故障不影响业务和指标。
 

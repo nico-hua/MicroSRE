@@ -3,6 +3,7 @@
 import subprocess
 import sys
 from collections.abc import Sequence
+from contextlib import nullcontext
 from functools import partial
 from importlib import import_module
 from importlib.metadata import distribution, version
@@ -17,11 +18,14 @@ from microsre.agent.messages import Message, ToolCall
 from microsre.agent.stats import TokenUsage
 from microsre.cli import app
 from microsre.llm.exceptions import LLMAuthenticationError, LLMError, LLMTimeoutError
-from tests.fakes import FakeClock, FakeLLM
+from microsre.tools.builtin.current_time import GetCurrentTime
+from microsre.tools.registry import ToolRegistry
+from tests.fakes import FakeClock, FakeLLM, FakeTool
 
 # 包级 app 是 Typer 应用，替换依赖时必须定位到定义命令的模块。
 cli = import_module("microsre.cli.app")
-BUILTIN_NAMES = ["get_current_time", "query_logs", "query_metrics", "get_service_status"]
+BUILTIN_NAMES = ["get_current_time"]
+PROMETHEUS = '[prometheus]\nenabled = true\nurl = "https://offline.invalid"'
 
 
 def write_model_config(tmp_path: Path, extra: str = "") -> None:
@@ -149,11 +153,8 @@ def test_help_and_version_never_create_client(
         (None, BUILTIN_NAMES),
         ("[tools]", BUILTIN_NAMES),
         ('[tools]\nbuiltin = ["get_current_time"]', ["get_current_time"]),
-        ('[tools]\nbuiltin = ["get_service_status"]', ["get_service_status"]),
-        (
-            '[tools]\nbuiltin = ["query_logs", "get_current_time"]',
-            ["query_logs", "get_current_time"],
-        ),
+        (PROMETHEUS, ["get_current_time", "list_metrics"]),
+        ("[tools]\nbuiltin=[]\n" + PROMETHEUS, ["list_metrics"]),
         ("[tools]\nbuiltin = []", []),
     ],
 )
@@ -178,9 +179,8 @@ def test_tools_list_respects_config_without_model(
     if not names:
         assert result.stdout.strip() == "未启用任何工具。"
         return
-    shown = [name for name in BUILTIN_NAMES if name in result.stdout]
-    assert sorted(shown, key=result.stdout.index) == names
-    assert ("模拟" in result.stdout) == bool(set(names) - {"get_current_time"})
+    assert [line.split()[0] for line in result.stdout.splitlines()] == names
+    assert ("Prometheus" in result.stdout) == ("list_metrics" in names)
     assert ("UTC" in result.stdout) == ("get_current_time" in names)
 
 
@@ -249,21 +249,17 @@ def test_ask_reloads_tools_without_leaking_history(
     """同进程修改配置后再次提问，不继承先前的工具或历史。"""
     request = Message(
         role="assistant",
-        tool_calls=[
-            ToolCall(
-                tool_call_id="probe", name="get_service_status", arguments={"service": "redis"}
-            )
-        ],
+        tool_calls=[ToolCall(tool_call_id="probe", name="get_current_time")],
     )
     model = FakeLLM(
         request,
-        Message(role="assistant", content="已检查 Redis。"),
+        Message(role="assistant", content="已查询系统时间。"),
         Message(role="assistant", content="这是普通回答。"),
     )
     use_model(monkeypatch, model)
     runner = CliRunner()
-    investigation = runner.invoke(app, ["ask", "排查 Redis"])
-    assert investigation.exit_code == 0 and investigation.stdout.strip() == "已检查 Redis。"
+    investigation = runner.invoke(app, ["ask", "查询时间"])
+    assert investigation.exit_code == 0 and investigation.stdout.strip() == "已查询系统时间。"
     assert [item["name"] for item in model.tools[0]] == BUILTIN_NAMES
     assert model.tools[1] == model.tools[0]
     result = model.histories[1][-1].tool_result
@@ -279,9 +275,9 @@ def test_ask_reloads_tools_without_leaking_history(
 
 
 def test_ask_uses_selected_tools_in_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """选用部分工具时保留配置顺序，当前时间来自系统时钟，默认不输出执行统计。"""
+    """按来源顺序加载工具，当前时间来自系统时钟，默认不输出执行统计。"""
     (tmp_path / "tools.toml").write_text(
-        '[tools]\nbuiltin = ["query_metrics", "get_current_time"]', encoding="utf-8"
+        '[tools]\nbuiltin = ["get_current_time"]\n' + PROMETHEUS, encoding="utf-8"
     )
     call = ToolCall(tool_call_id="now", name="get_current_time")
     model = FakeLLM(
@@ -292,7 +288,7 @@ def test_ask_uses_selected_tools_in_order(tmp_path: Path, monkeypatch: pytest.Mo
     result = CliRunner().invoke(app, ["ask", "现在几点？"])
     assert result.exit_code == 0
     assert result.stdout.strip() == "已获取当前时间。"
-    assert [tool["name"] for tool in model.tools[0]] == ["query_metrics", "get_current_time"]
+    assert [tool["name"] for tool in model.tools[0]] == ["get_current_time", "list_metrics"]
     feedback = model.histories[1][-1].tool_result
     assert feedback and feedback.status == "success" and feedback.tool_call_id == "now"
     assert isinstance(feedback.result, dict) and feedback.result["source"] == "system_clock"
@@ -314,14 +310,18 @@ def test_ask_follows_the_evidence_and_shows_only_safe_activity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """从订单日志追查支付依赖，记录调用顺序、错误和统计，隐藏模型中间文本。"""
+    logs = FakeTool({"order": "payment failed", "payment": "Redis connection refused"})
+    probe = FakeTool({"redis": "unavailable"}, name="fake_probe")
+    registry = ToolRegistry([logs, GetCurrentTime(), probe])
+    monkeypatch.setattr(cli, "load_tool_registry", lambda: nullcontext(registry))
     first = Message(
         role="assistant",
         content="中间分析不可见",
         tool_calls=[
-            ToolCall(tool_call_id="b", name="query_logs", arguments={"service": "order"}),
+            ToolCall(tool_call_id="b", name="fake_logs", arguments={"service": "order"}),
             ToolCall(
                 tool_call_id="a",
-                name="query_metrics",
+                name="get_current_time",
                 arguments={"service": "order", "token": "私密参数"},
             ),
         ],
@@ -335,10 +335,10 @@ def test_ask_follows_the_evidence_and_shows_only_safe_activity(
         return Message(
             role="assistant",
             tool_calls=[
-                ToolCall(tool_call_id="a", name="query_logs", arguments={"service": "payment"}),
                 ToolCall(
-                    tool_call_id="c", name="get_service_status", arguments={"service": "redis"}
+                    tool_call_id="a", name="fake_logs", arguments={"service": "payment", "limit": 3}
                 ),
+                ToolCall(tool_call_id="c", name="fake_probe", arguments={"service": "redis"}),
             ],
         )
 
@@ -355,14 +355,13 @@ def test_ask_follows_the_evidence_and_shows_only_safe_activity(
     assert result.exit_code == 0, result.exception
     assert result.stdout.strip() == "支付连接 Redis 被拒绝，订单请求受影响。"
     assert len(model.histories) == 3
-    assert all([t["name"] for t in tools] == BUILTIN_NAMES for tools in model.tools)
+    assert all([t["name"] for t in tools] == registry.list_names() for tools in model.tools)
     prompt = model.histories[0][0].content
-    assert prompt and "模拟" in prompt and "source" in prompt and "as_of" in prompt
+    assert prompt and "source" in prompt and "不可信" in prompt
+    assert "Prometheus" in prompt and "指标名称" in prompt and "当前值" in prompt
     trace = result.stderr
-    assert (
-        trace.index("query_logs") < trace.index("query_metrics") < trace.index("get_service_status")
-    )
-    assert "service=payment" in trace
+    assert trace.index("fake_logs") < trace.index("get_current_time") < trace.index("fake_probe")
+    assert "limit=3" in trace and "service=" not in trace and "其余已隐藏" in trace
     assert "成功" in trace and "失败" in trace
     assert "模型调用次数 3" in trace and "工具调用次数 4" in trace
     assert "模型总请求次数 3" in trace and "重试次数 0" in trace
@@ -393,7 +392,7 @@ def test_max_steps_stops_without_exposing_partial_answer(
     monkeypatch.setenv("AGENT_MAX_STEPS", "99")
     if file_value is not None:
         write_model_config(tmp_path, f"AGENT_MAX_STEPS={file_value}\n")
-    call = ToolCall(tool_call_id="r", name="get_service_status", arguments={"service": "redis"})
+    call = ToolCall(tool_call_id="r", name="get_current_time")
     request = Message(role="assistant", content="中间回答", tool_calls=[call])
     model = FakeLLM(*([request] * expected))
     client = use_model(monkeypatch, model)
@@ -451,8 +450,8 @@ def test_old_limits_do_not_interrupt_investigation(
         role="assistant",
         content="中间回答",
         tool_calls=[
-            ToolCall(tool_call_id="r", name="query_logs", arguments={"service": "order"}),
-            ToolCall(tool_call_id="s", name="query_logs", arguments={"service": "payment"}),
+            ToolCall(tool_call_id="r", name="get_current_time"),
+            ToolCall(tool_call_id="s", name="get_current_time"),
         ],
         usage=TokenUsage(prompt_tokens=30, completion_tokens=10, total_tokens=40),
     )

@@ -72,9 +72,9 @@ def test_bad_schema_is_rejected_atomically(schema: dict[str, Any]) -> None:
     with pytest.raises(ValueError) as caught:
         registry.register(SchemaTool(schema))
     assert "private-marker" not in str(caught.value)
-    assert registry.list_names() == ["query_logs"]
+    assert registry.list_names() == ["fake_logs"]
     registry.register(SchemaTool({"type": "object"}))
-    assert registry.list_names() == ["query_logs", SchemaTool.name]
+    assert registry.list_names() == ["fake_logs", SchemaTool.name]
 
 
 @pytest.mark.parametrize("keyword", ["$ref", "$dynamicRef", "$recursiveRef"])

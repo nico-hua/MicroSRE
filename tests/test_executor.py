@@ -13,7 +13,7 @@ from tests.fakes import FakeClock, FakeTool, LogQuery
 
 def log_call(call_id: str, **arguments: JsonValue) -> ToolCall:
     """构造带独立调用标识的查询，保留模型原始参数。"""
-    return ToolCall(tool_call_id=call_id, name="query_logs", arguments=arguments)
+    return ToolCall(tool_call_id=call_id, name="fake_logs", arguments=arguments)
 
 
 def test_success_uses_defaults_without_mutating_nested_arguments() -> None:

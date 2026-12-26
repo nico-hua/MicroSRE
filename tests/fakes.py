@@ -69,7 +69,7 @@ class FakeTool:
     description = "查询指定服务的日志"
     parameters: type[BaseModel] = LogQuery
 
-    def __init__(self, logs: dict[str, str | Exception], name: str = "query_logs") -> None:
+    def __init__(self, logs: dict[str, str | Exception], name: str = "fake_logs") -> None:
         """初始化日志样例和实际执行记录。"""
         self.name = name
         self.logs = logs

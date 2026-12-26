@@ -201,7 +201,7 @@ def test_run_clocks_and_statistics_do_not_overwrite_one_another() -> None:
     first_stats, second_stats = ExecutionStats(), ExecutionStats()
     first = registry.for_run(first_stats, clock=first_clock)
     second = registry.for_run(second_stats, clock=second_clock)
-    call = ToolCall(tool_call_id="a", name="query_logs", arguments={"service": "order"})
+    call = ToolCall(tool_call_id="a", name="fake_logs", arguments={"service": "order"})
     assert first.execute(call).error_code == "tool_timeout"
     assert second.execute(call).result == "OK"
     assert first.execute(call).error_code == "tool_timeout"

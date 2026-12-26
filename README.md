@@ -2,7 +2,9 @@
 
 MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目目标是让大模型按需调用只读工具，关联监控指标、分布式调用链和日志，生成附有证据的故障诊断报告。
 
-用 `microsre tools list` 查看可用工具。默认只加载四个内置工具，可查询系统时间和可复现的模拟故障。也可通过 MCP（Model Context Protocol，模型上下文协议）接入外部只读工具。**启用 MCP 后，列出工具也会连接相应服务。`ask` 还会请求真实模型，可能产生费用。** 想在本地验证流程，可运行[离线调查测试](#工具调用)，无需密钥或外部服务。
+默认只启用系统时间工具 `get_current_time`。配置 [Prometheus](#配置工具与数据源) 后，可用 `list_metrics` 发现真实指标名。通过 MCP（Model Context Protocol，模型上下文协议）还可接入外部只读工具。运行[离线测试](#工具调用)无需密钥或外部服务。
+
+**`ask` 会请求真实模型，可能产生费用。** `tools list` 无需模型，不查询 Prometheus，但会连接已启用的 MCP 服务获取工具清单。
 
 想观察一次服务故障如何沿 HTTP 调用链传播，可以单独启动[微服务实验环境](#微服务实验环境)，无需安装 Agent 或配置模型。
 
@@ -35,23 +37,29 @@ python -m microsre ask --help   # 查看问答选项
 
 直接运行 `python -m microsre` 也会显示帮助。如果 Python 的脚本目录已在 PATH 中，可以使用 `microsre --help` 和 `microsre --version`。
 
-### 选择内置工具与设置并发上限
+### 配置工具与数据源
 
-`tools list` 和 `ask` 都从当前工作目录的 `tools.toml` 加载工具。没有该文件或未指定 `tools.builtin` 时，默认启用全部四个内置工具。可参考 [tools.example.toml](tools.example.toml) 按需选择。
+`tools list` 和 `ask` 都只从当前工作目录的 `tools.toml` 加载工具配置，无需在 `.env` 中填写数据源地址。没有 `tools.toml` 时只注册 `get_current_time`。若要发现[微服务实验环境](#微服务实验环境)中的指标，可参考 [tools.example.toml](tools.example.toml) 新建或编辑 `tools.toml`，将 `[prometheus]` 的 `enabled` 改为 `true`。
 
 ```toml
 [tools]
-builtin = ["get_current_time", "query_logs", "query_metrics", "get_service_status"]
 max_concurrency = 4
+builtin = ["get_current_time"]
+
+[prometheus]
+enabled = true
+url = "http://127.0.0.1:9090"
 ```
 
-只列出需要的名称即可按顺序加载。`builtin = []` 仅关闭内置工具。如需纯文本问答，还要禁用所有 MCP 服务。
+Prometheus 默认关闭。实验环境的默认端口为 `9090`，[独立演练示例](docs/LAB.md#启动独立演练项目)使用 `19090`，请按实际映射填写 HTTP(S) 基础地址，勿包含凭据、查询串或片段。保存后运行 `python -m microsre tools list`，未启用 MCP 时应依次列出 `get_current_time`、`list_metrics`。要确认服务连通性，可[直接调用工具](docs/CLI.md#验证指标发现)，无需模型。
 
-`max_concurrency` 限制同一轮同时执行的工具调用数，须为正整数，默认 4。设为 1 时严格按请求顺序串行。超过上限的请求会排队，整批结果始终按原始请求顺序回填。
+- `builtin` 只选择系统工具，省略时全部启用。旧配置若报未知工具，请移除失效名称。`builtin = []` 仅关闭系统工具，纯文本问答还需禁用 Prometheus 和所有 MCP 服务。
+- `max_concurrency` 限制同一轮同时执行的工具调用数，须为正整数，默认 4。设为 1 时严格按请求顺序串行。整批结果始终按原始请求顺序回填。
+- `list_metrics` 支持按字面前缀筛选，默认最多返回 50 个名字。它只能发现指标名，无法读取数值、执行 PromQL 或判断服务是否健康。
 
 ### 接入只读 MCP 工具
 
-MCP 默认禁用，当前仅支持 Streamable HTTP。下面的示例需要已有的 MCP 服务。请确认服务可信、工具只读且服务端已限制写权限，再在 `tools.toml` 中填写实际端点并启用服务。如果已复制示例文件，直接修改其中的同名表。
+MCP 默认禁用，当前仅支持 Streamable HTTP。下面的示例需要已有的 MCP 服务。请确认服务可信、工具只读且服务端已限制写权限，再在 `tools.toml` 中填写实际端点并启用服务。
 
 ```toml
 [mcp_servers.kubernetes]
@@ -60,7 +68,7 @@ url = "http://localhost:8001/mcp"
 allowed_tools = ["list_pods", "get_pod_logs"]
 ```
 
-`allowed_tools` 必须精确填写服务端工具原名。运行 `python -m microsre tools list` 核对注册结果，无需 `.env` 或模型服务。上例会在内置工具之后列出 `kubernetes__list_pods` 和 `kubernetes__get_pod_logs`。服务发现失败时命令会报错退出，避免在缺少工具的情况下继续调查。
+`allowed_tools` 必须精确填写服务端工具原名。运行 `python -m microsre tools list` 核对注册结果，无需 `.env` 或模型服务。上例会在系统工具和已启用的 Prometheus 工具之后列出 `kubernetes__list_pods` 和 `kubernetes__get_pod_logs`。服务发现失败时命令会报错退出。
 
 使用 `ask` 前，请确认允许把工具描述和查询结果发送给配置的模型服务。远端日志应在数据源侧脱敏。命名限制、调用示例和排查步骤见 [CLI 使用指南](docs/CLI.md#接入只读-mcp-工具)。
 
@@ -71,18 +79,18 @@ allowed_tools = ["list_pods", "get_pod_logs"]
 ```powershell
 python -m microsre ask "什么是微服务？"
 python -m microsre ask "请查询当前系统时间，并给出 Unix 时间戳。" -v
-python -m microsre ask "请根据模拟日志排查支付服务异常。" --verbose
-python -m microsre ask "从网关 502 开始，检查订单和支付服务的模拟数据。" --max-steps 5
+# 下一条命令需要先启用 Prometheus
+python -m microsre ask "请调用 list_metrics 列出 microsre_ 开头的指标名，说明结果是否截断。" -v --max-steps 5
 ```
 
-[`get_current_time`](microsre/tools/builtin/current_time.py) 读取系统时钟，返回 `source=system_clock`、`iso8601` 和以秒为单位的 `unix_timestamp`。内置日志、指标和服务状态来自[本地模拟数据](microsre/tools/builtin/data.py)，结果标有 `source=simulated` 和固定的 `as_of=2026-01-01T12:00:00Z`。查询“最近十分钟”时，模拟工具从这个固定时刻回溯。MCP 工具返回 `source=mcp`，数据范围和时间以相应服务为准。
+工具结果用 `source` 标明来源。`system_clock` 表示本机系统时间，`prometheus` 表示已配置的指标服务，`mcp` 结果还包含具体服务名和工具名。
 
 | 选项 | 作用 |
 | --- | --- |
 | `--verbose`、`-v` | 调查结束后显示脱敏工具记录、模型轮数与实际请求数、工具请求与执行数、重试次数、Token 用量、总耗时及停止原因。 |
 | `--max-steps` | 限制模型调用轮数，必须为正整数。命令行优先于 `.env` 中的 `AGENT_MAX_STEPS`，均未指定时为 10 轮。 |
 
-`ask` 的标准输出只包含最终回答，详细记录和错误写入标准错误。退出码 `0` 表示成功，`1` 表示模型请求失败或 MCP 连接、发现、注册失败，`2` 表示参数或配置错误，`3` 表示已达到最大轮数且调查未完成，`130` 表示用户中断。
+`ask` 的标准输出只包含最终回答，详细记录和错误写入标准错误。退出码 `0` 表示成功，`1` 表示工具装配或模型请求失败，`2` 表示参数或配置错误，`3` 表示已达到最大轮数且调查未完成，`130` 表示用户中断。
 
 ## 模型配置与文本问答
 
@@ -128,15 +136,14 @@ with OpenAICompatibleClient(settings=settings) as client:
 
 ## 工具调用
 
-在仓库根目录运行以下离线测试，从 `ask` 入口检查一次完整的两轮调查。测试使用真实 SDK 和 `httpx.MockTransport`，所有 HTTP 请求都由本地测试代码处理。
+在仓库根目录运行以下离线测试。它们使用测试替身和 `httpx.MockTransport`，验证指标发现、工具加载，以及模型下一轮收到的工具结果是否与原 `tool_call_id` 配对。
 
 ```powershell
+python -m pytest -v tests/test_prometheus.py tests/test_prometheus_loader.py
 python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payment_via_sdk
 ```
 
-第一轮，模拟模型请求 `query_logs` 查询 `payment` 服务。[内置工具](microsre/tools/builtin/tools.py)返回包含 `Redis connection refused` 的日志。第二轮，模拟模型从请求历史中读取与原 `tool_call_id` 匹配的日志，给出支付服务连接 Redis 被拒绝的诊断。更多数据和调用细节见[架构设计](docs/ARCHITECTURE.md)。
-
-要在 Python 中使用与 CLI 相同的工具配置，在 [`load_tool_registry()`](microsre/tools/loader.py) 的 `with` 块内完成调查。进入时发现已启用的 MCP 工具，退出时释放连接。以下示例需要启用 `query_logs`，会请求真实模型，可能产生费用。
+要在 Python 中使用与 CLI 相同的工具配置，在 [`load_tool_registry()`](microsre/tools/loader.py) 的 `with` 块内完成调查。退出时释放客户端和连接。以下示例需要[启用 Prometheus](#配置工具与数据源)，会请求真实模型，可能产生费用。
 
 ```python
 from microsre.agent.loop import AgentLoop
@@ -155,17 +162,17 @@ with load_tool_registry() as registry:
             max_steps=resolve_max_steps(),
             max_retries=settings.max_retries,
         )
-        result = agent.run("请根据模拟日志排查支付服务异常。")
+        result = agent.run("请用 list_metrics 查找 microsre_http_ 开头的指标名。")
         print(result.final_answer or result.stop_reason)
 ```
 
 也可用 `AgentLoop(llm=client, tools=[tool])` 直接注入符合 [Tool 接口](microsre/tools/base.py) 的本地工具。有工具时客户端设置 `tool_choice="auto"`，模型可以直接回答，也可以一次请求多个工具。工具返回内容会发送给配置的模型服务，请先脱敏。
 
-四个内置工具和不同 MCP 会话之间可以并发。同一 MCP 会话内的调用按原顺序串行。自定义工具默认独占执行，只有确认线程安全后才应声明 `supports_concurrency = True`。例如同轮先请求日志、再请求指标，即使指标先返回，模型仍按日志、指标的顺序收到结果。
+`get_current_time`、`list_metrics` 和不同 MCP 会话之间可以并发。同一 MCP 会话内的调用按原顺序串行。自定义工具默认独占执行，只有确认线程安全后才应声明 `supports_concurrency = True`。
 
 客户端支持 `tool_calls`，旧版 `function_call` 会触发 `LLMUnsupportedToolError`。调用标识重复、参数无法解析为 JSON 对象等协议错误会触发 `LLMInvalidResponseError`。如果参数是合法对象但不符合工具要求，循环会回填 `invalid_arguments` 供模型修正。
 
-判重按请求顺序跨轮进行。同名同参的连续请求从第 4 次起收到 `duplicate_call`。调整服务名或查询时间窗口即可发起不同查询。以下命令可离线检查并发上限、同一会话排队及最后一轮的回填顺序。
+判重按请求顺序跨轮进行。同名同参的连续请求从第 4 次起收到 `duplicate_call`。遇到截断时，可缩小查询范围，例如将前缀从 `microsre_` 细化为 `microsre_http_`。以下命令可离线检查并发上限、同一会话排队及最后一轮的回填顺序。
 
 ```powershell
 python -m pytest -v tests/test_concurrency.py tests/test_mcp_concurrency.py
@@ -174,7 +181,7 @@ python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_las
 
 ## 微服务实验环境
 
-[lab/](lab/) 用 Docker Compose 启动 Gateway、Order、Payment、PostgreSQL 和 Redis。可以结账、查单、重放请求，在 Grafana 中对照 Prometheus 指标、Loki 业务日志和 Tempo 调用链，定位单笔请求失败的环节。Payment 只模拟支付，不扣款。**Agent 尚未接入实验环境**，启停容器不会改变内置样本。
+[lab/](lab/) 用 Docker Compose 启动 Gateway、Order、Payment、PostgreSQL 和 Redis。可以结账、查单、重放请求，在 Grafana 中对照 Prometheus 指标、Loki 业务日志和 Tempo 调用链，定位单笔请求失败的环节。Payment 只模拟支付，不扣款。Agent 可通过显式配置的 Prometheus 发现指标名，不读取 `lab/runs/` 演练报告。
 
 在仓库根目录打开 PowerShell，启动 Docker，使用支持 `--wait` 的 Docker Compose。第一次运行时用 Python 在已忽略的 `lab/.env` 中生成随机数据库密码。后续沿用该文件，不要提交、展示或覆盖它。
 
@@ -260,7 +267,7 @@ Agent 源码位于 [microsre/](microsre/)，测试位于 [tests/](tests/)。Agen
 | [config](microsre/config/) | 读取当前目录的 `.env` 和 `tools.toml`，校验轮数、模型和工具设置 |
 | [agent](microsre/agent/) | 同步执行循环、消息、统计与系统提示词 |
 | [llm](microsre/llm/) | 模型接口、OpenAI 兼容客户端与协议转换 |
-| [tools](microsre/tools/) | 加载内置工具和 MCP 工具、注册工具、校验参数并执行调用 |
+| [tools](microsre/tools/) | 按配置加载系统、Prometheus 和 MCP 工具，管理连接，统一注册、校验和执行 |
 
 在仓库根目录运行 Agent 离线测试并查看覆盖率。默认不收集 `lab/tests/`，无需安装实验服务依赖。
 
@@ -289,7 +296,7 @@ python -m mypy lab
 
 ### 可选的在线测试
 
-文本问答和工具调用两项在线测试默认跳过。配置好 `.env` 后，以下命令会访问真实模型服务，可能产生费用。工具调用测试仍使用本地模拟日志，不连接监控系统。
+文本问答和工具调用两项在线测试默认跳过。配置好 `.env` 后，以下命令会访问真实模型服务，可能产生费用。工具调用测试注入 `FakeTool`，不连接监控系统。
 
 ```powershell
 python -m pytest -v tests/integration/test_llm_live.py --run-llm-live

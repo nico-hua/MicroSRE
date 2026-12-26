@@ -9,10 +9,11 @@ from mcp import types
 from microsre.agent.messages import ToolCall
 from microsre.agent.stats import ExecutionStats
 from microsre.config.tools import ToolConfigurationError, load_tool_settings
-from microsre.tools.builtin.tools import GetServiceStatus, QueryLogs, QueryMetrics
+from microsre.tools.builtin.current_time import GetCurrentTime
 from microsre.tools.loader import load_tool_registry
+from tests.fakes import FakeTool
 
-ALL_NAMES = ["get_current_time", "query_logs", "query_metrics", "get_service_status"]
+ALL_NAMES = ["get_current_time"]
 
 
 @pytest.fixture
@@ -104,38 +105,38 @@ def test_invalid_concurrency_is_redacted_before_loading(config_file: Path, value
     assert "private-marker" not in message and "private.invalid" not in message
 
 
-@pytest.mark.parametrize("names", [[], ["get_current_time"]])
-def test_unselected_data_source_is_never_created(config_file: Path, names: list[str]) -> None:
-    """禁用全部工具或只查当前时间时不初始化模拟数据源。"""
-    config_file.write_text(f"[tools]\nbuiltin = {names!r}", encoding="utf-8")
+def test_disabled_builtin_is_not_constructed(config_file: Path) -> None:
+    """关闭全部系统工具后不初始化时钟工具，错误结果仍与原始调用正确配对。"""
+    config_file.write_text("[tools]\nbuiltin = []", encoding="utf-8")
     with (
-        patch("microsre.tools.builtin.SimulatedDataSource", side_effect=AssertionError),
+        patch.object(GetCurrentTime, "__init__", side_effect=AssertionError),
         load_tool_registry() as registry,
     ):
-        assert registry.list_names() == names
-        denied = registry.execute(ToolCall(tool_call_id="off", name="query_logs"))
+        assert registry.list_names() == []
+        denied = registry.execute(ToolCall(tool_call_id="off", name="get_current_time"))
         assert denied.error_code == "unknown_tool" and denied.tool_call_id == "off"
 
 
 def test_selection_is_ordered_lazy_and_isolated(config_file: Path) -> None:
-    """按配置顺序装配，禁用的工具不构造，两次加载也不共享样本实例。"""
-    config_file.write_text(
-        '[tools]\nbuiltin = ["get_service_status", "query_logs"]', encoding="utf-8"
-    )
+    """用额外测试工厂验证按配置顺序装配，禁用的工具不构造，两次加载不共享实例。"""
+    config_file.write_text('[tools]\nbuiltin = ["fake_b", "fake_a"]', encoding="utf-8")
+    factories = {
+        "get_current_time": GetCurrentTime,
+        "fake_a": lambda: FakeTool({}, name="fake_a"),
+        "fake_b": lambda: FakeTool({}, name="fake_b"),
+    }
     with (
-        patch.object(QueryMetrics, "__init__", side_effect=AssertionError),
+        patch("microsre.tools.loader.builtin_factories", return_value=factories),
+        patch.object(GetCurrentTime, "__init__", side_effect=AssertionError),
         load_tool_registry() as registry,
     ):
-        assert registry.list_names() == ["get_service_status", "query_logs"]
-        assert registry.get("query_metrics") is None
-        status, logs = registry.get("get_service_status"), registry.get("query_logs")
-        assert status and isinstance(status.tool, GetServiceStatus)
-        assert logs and isinstance(logs.tool, QueryLogs)
-        assert status.tool.data_source is logs.tool.data_source
+        assert registry.list_names() == ["fake_b", "fake_a"]
+        assert registry.get("get_current_time") is None
+        item = registry.get("fake_b")
+        assert item and isinstance(item.tool, FakeTool)
         with load_tool_registry() as second:
-            other = second.get("query_logs")
-        assert other and isinstance(other.tool, QueryLogs)
-        assert other.tool.data_source is not logs.tool.data_source
+            other = second.get("fake_b")
+        assert other and other.tool is not item.tool
 
 
 @pytest.mark.parametrize(
@@ -146,12 +147,12 @@ def test_selection_is_ordered_lazy_and_isolated(config_file: Path) -> None:
         ("[tools]\nbuiltins = []", "builtin"),
         ("[other]\nbuiltin = []", "tools"),
         ("tools = false", "tools"),
-        ('[tools]\nbuiltin = "query_logs"', "builtin"),
-        ('[tools]\nbuiltin = ["query_logs", 4]', "builtin"),
+        ('[tools]\nbuiltin = "get_current_time"', "builtin"),
+        ('[tools]\nbuiltin = ["get_current_time", 4]', "builtin"),
         ("[tools]\nbuiltin = [true]", "builtin"),
         ('[tools]\nbuiltin = ["  "]', "builtin"),
-        ('[tools]\nbuiltin = ["query_logs", "unavailable"]', "unavailable"),
-        ('[tools]\nbuiltin = ["query_logs", "query_logs"]', "重复"),
+        ('[tools]\nbuiltin = ["get_current_time", "unavailable"]', "unavailable"),
+        ('[tools]\nbuiltin = ["get_current_time", "get_current_time"]', "重复"),
     ],
 )
 def test_invalid_selection_fails_before_creating_tools(
@@ -159,10 +160,22 @@ def test_invalid_selection_fails_before_creating_tools(
 ) -> None:
     """拼写、类型和名称错误必须在调用任何已选工厂之前暴露。"""
     config_file.write_text(content, encoding="utf-8")
-    with patch.object(QueryLogs, "__init__", side_effect=AssertionError):
+    with patch.object(GetCurrentTime, "__init__", side_effect=AssertionError):
         with pytest.raises(ToolConfigurationError) as error, load_tool_registry():
             pytest.fail("非法配置不应生成注册器")
     assert "tools.toml" in str(error.value) and hint in str(error.value)
+
+
+@pytest.mark.parametrize("removed", ["query_logs", "query_metrics", "get_service_status"])
+def test_removed_tool_requires_config_change(config_file: Path, removed: str) -> None:
+    """旧工具名称须明确报错，不能静默忽略、自动映射或只加载部分工具。"""
+    config_file.write_text(
+        f'[tools]\nbuiltin = ["get_current_time", "{removed}"]', encoding="utf-8"
+    )
+    with pytest.raises(ToolConfigurationError) as caught, load_tool_registry():
+        pytest.fail("已移除工具的配置不应被接受")
+    message = str(caught.value)
+    assert "tools.builtin" in message and removed in message and "get_current_time" in message
 
 
 def test_unreadable_configuration_never_enables_tools(config_file: Path) -> None:

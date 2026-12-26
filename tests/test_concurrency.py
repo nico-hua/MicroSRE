@@ -51,7 +51,7 @@ def test_invalid_registry_concurrency(bad: Any) -> None:
 
 
 def test_builtin_metadata_is_local() -> None:
-    """四个内置工具都允许并发，模型只看到原有定义。"""
+    """内置系统工具允许并发，模型只看到原有定义。"""
     registry = ToolRegistry(factory() for factory in builtin_factories().values())
     assert registry.max_concurrency == 4
     assert registry.execute_batch([]) == []
@@ -110,7 +110,7 @@ def test_custom_tool_is_serial_by_default() -> None:
 
     jobs = calls("first", "second", "third", "fourth")
     for item in jobs[1:3]:
-        item.name = "query_logs"
+        item.name = "fake_logs"
     registry = ToolRegistry([Probe(record), SerialTool({})])
     results = registry.execute_batch(jobs)
     assert order == ["first", "second", "third", "fourth"]

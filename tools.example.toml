@@ -1,18 +1,17 @@
-# 复制为当前工作目录下的 tools.toml，自定义内置工具和远端 MCP 服务。
-# 文件或 builtin 字段缺失时启用全部内置工具。builtin = [] 仅关闭内置工具。
+# 复制为当前工作目录下的 tools.toml。未配置时只启用系统内置工具。
 [tools]
-# 同一轮内置工具和 MCP 工具合计的最大并发数，须为正整数。设为 1 按请求顺序串行执行。
+# 所有工具共享的并发上限，设为 1 时按请求顺序串行执行。
 max_concurrency = 4
-builtin = [
-    "get_current_time",   # 系统当前 UTC 时间
-    "query_logs",         # 模拟日志
-    "query_metrics",      # 模拟指标
-    "get_service_status", # 模拟服务状态
-]
+# 缺省启用全部系统工具。空数组只关闭系统工具，不影响其他数据源。
+builtin = ["get_current_time"]
 
-# MCP 服务默认关闭。确认服务地址可信、下列工具只读后，再将 enabled 改为 true。
-# 按服务分别列出精确的原始工具名，不添加服务名前缀，不使用通配符。
-[mcp_servers.kubernetes]
+# 启用后自动注册 list_metrics。实验环境默认端口为 9090，独立演练示例为 19090。
+[prometheus]
 enabled = false
-url = "http://localhost:8001/mcp"
-allowed_tools = ["list_pods", "get_pod_logs"]
+url = "http://127.0.0.1:9090"
+
+# 启用前确认服务可信，并填写非空的只读工具白名单，使用精确的原始工具名。
+[mcp_servers.example]
+enabled = false
+url = "http://127.0.0.1:8001/mcp"
+allowed_tools = []

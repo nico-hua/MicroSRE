@@ -2,13 +2,15 @@
 
 import re
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from microsre.config.tools import MCPServerSettings, ToolConfigurationError, load_tool_settings
 from microsre.tools.base import Tool
 from microsre.tools.builtin import builtin_factories
 from microsre.tools.mcp.adapter import MCPTool
 from microsre.tools.mcp.client import MCPClient, mcp_connections
+from microsre.tools.prometheus.client import PrometheusClient
+from microsre.tools.prometheus.tools import ListMetrics
 from microsre.tools.registry import ToolRegistry
 
 
@@ -77,12 +79,17 @@ def load_tool_registry() -> Iterator[ToolRegistry]:
     """全部工具成功装配后才交给命令，未启用 MCP 时无需启动事件循环。"""
     settings = load_tool_settings()
     registry = ToolRegistry(_builtins(settings.builtin), max_concurrency=settings.max_concurrency)
-    enabled = [(name, cfg) for name, cfg in settings.mcp_servers.items() if cfg.enabled]
-    if not enabled:
-        yield registry
-        return
+    with ExitStack() as stack:
+        if settings.prometheus.enabled:
+            try:
+                client = stack.enter_context(PrometheusClient(settings.prometheus.url))
+                registry.register(ListMetrics(client))
+            except Exception:
+                raise ToolLoadError("Prometheus 客户端或指标工具初始化失败。") from None
 
-    with mcp_connections() as connect:
-        for name, config in enabled:
-            _register_server(registry, name, config, connect)
+        enabled = [(name, cfg) for name, cfg in settings.mcp_servers.items() if cfg.enabled]
+        if enabled:
+            connect = stack.enter_context(mcp_connections())
+            for name, config in enabled:
+                _register_server(registry, name, config, connect)
         yield registry

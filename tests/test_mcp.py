@@ -108,10 +108,12 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeMCP:
 
 def test_mixed_calls_and_retry_receive_paired_results(server: FakeMCP) -> None:
     """重试与多轮复用会话和工具定义，验证实际回传给模型的消息。"""
-    Path("tools.toml").write_text('[tools]\nbuiltin=["query_logs"]\n' + SERVER, encoding="utf-8")
+    Path("tools.toml").write_text(
+        '[tools]\nbuiltin=["get_current_time"]\n' + SERVER, encoding="utf-8"
+    )
     calls = [
         ToolCall(tool_call_id="p", name="cluster__pods", arguments={"limit": 2}),
-        ToolCall(tool_call_id="l", name="query_logs", arguments={"service": "payment"}),
+        ToolCall(tool_call_id="t", name="get_current_time"),
     ]
     model = FakeLLM(
         Message(role="assistant", tool_calls=calls),
@@ -125,7 +127,7 @@ def test_mixed_calls_and_retry_receive_paired_results(server: FakeMCP) -> None:
     assert server.discoveries == 1 and server.calls == [("pods", {"limit": 2}, 30)]
     assert model.tools[0] == model.tools[1] == model.tools[2]
     assert [tool["name"] for tool in model.tools[0]] == [
-        "query_logs",
+        "get_current_time",
         "cluster__pods",
         "cluster__logs",
     ]
@@ -138,8 +140,8 @@ def test_mixed_calls_and_retry_receive_paired_results(server: FakeMCP) -> None:
         "tool": "pods",
         "content": {"pods": ["order"]},
     }
-    assert second and second.tool_call_id == "l" and isinstance(second.result, dict)
-    assert second.result["source"] == "simulated"
+    assert second and second.tool_call_id == "t" and isinstance(second.result, dict)
+    assert second.result["source"] == "system_clock"
     assert result.stats.tool_execution_count == result.stats.tool_call_count == 2
     assert result.stats.retry_count == 1
 

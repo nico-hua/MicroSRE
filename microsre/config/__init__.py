@@ -4,6 +4,7 @@ from microsre.config.agent import resolve_max_steps
 from microsre.config.llm import LLMSettings, load_llm_settings
 from microsre.config.tools import (
     MCPServerSettings,
+    PrometheusSettings,
     ToolConfigurationError,
     ToolSettings,
     load_tool_settings,
@@ -16,6 +17,7 @@ __all__ = [
     "CONFIG_KEYS",
     "LLMSettings",
     "MCPServerSettings",
+    "PrometheusSettings",
     "ToolConfigurationError",
     "ToolSettings",
     "load_llm_settings",

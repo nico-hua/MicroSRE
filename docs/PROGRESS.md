@@ -2,6 +2,8 @@
 
 ## 2026-12-27
 
+- Phase 4.1 移除内置模拟查询，默认只启用系统时间。通过 `tools.toml` 独立启用 [Prometheus 指标发现](CLI.md#验证指标发现)，保留 MCP 和原有执行规则。
+- 在独立实验项目的 `19090` 端口发现 7 个 `microsre_` 指标名，验证了前缀转义、空结果和截断。508 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
 - Phase 3.1 用 Compose 搭建[微服务实验环境](LAB.md)，按 `X-Request-ID` 关联 Gateway、Order 和 Payment 日志。
 - Phase 3.2 接入 PostgreSQL 和 Redis。6 个同键并发请求只创建 1 笔订单，重建容器后仍可查。
 - Phase 3.3 新增[本机流量工具](LAB.md#本机流量工具)，支持限速、并发控制和分接口统计。
@@ -11,7 +13,7 @@
 - 5 RPS 演练中，Loki 和 Grafana 同时停机时业务、指标、追踪正常。单独停止 Collector 时业务和指标正常。另停 Tempo 验证 50 次请求全部成功。
 - Phase 3.7 新增[自动故障演练](LAB.md#自动故障演练)，复用同一订单池，分开统计稳定期与切换期，按运行标识生成 JSON 报告。
 - 独立项目以 5 RPS 演练，每阶段 45 秒。Redis、Payment 停机仅影响新结账，PostgreSQL 停机还影响查单。Grafana 已核对三种故障的指标、日志和调用链，恢复期合计 675 次请求全部成功。
-- Agent 432 项和实验环境 230 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
+- Phase 3 验收时，Agent 432 项和实验环境 230 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
 
 ## 2026-12-26
 

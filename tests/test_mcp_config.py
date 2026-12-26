@@ -26,7 +26,8 @@ def test_mcp_defaults_and_example_are_disabled(config_file: Path) -> None:
     example = Path(__file__).resolve().parents[1] / "tools.example.toml"
     config_file.write_bytes(example.read_bytes())
     servers = load_tool_settings().mcp_servers
-    assert "kubernetes" in servers and not any(item.enabled for item in servers.values())
+    assert "example" in servers and not any(item.enabled for item in servers.values())
+    assert servers["example"].allowed_tools == []
 
 
 def test_mcp_preserves_order_and_independent_builtin_selection(config_file: Path) -> None:

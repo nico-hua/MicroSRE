@@ -17,7 +17,7 @@ from microsre.tools.loader import ToolLoadError, load_tool_registry
 from microsre.tools.registry import ToolRegistry
 
 app = typer.Typer(add_completion=False, rich_markup_mode=None, pretty_exceptions_show_locals=False)
-tools_app = typer.Typer(help="查看当前目录启用的内置和 MCP 工具。", no_args_is_help=True)
+tools_app = typer.Typer(help="查看当前目录启用的系统和数据源工具。", no_args_is_help=True)
 app.add_typer(tools_app, name="tools")
 
 

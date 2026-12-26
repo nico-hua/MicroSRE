@@ -20,12 +20,12 @@ def test_model_errors_only_display_known_configuration_keys() -> None:
 def test_trace_pairs_by_id_within_each_round(capsys: pytest.CaptureFixture[str]) -> None:
     """同轮结果乱序且跨轮复用标识时，仍按请求顺序展示各自的状态。"""
     call = ToolCall(
-        tool_call_id="reused", name="query_logs", arguments={"service": "order", "limit": 3}
+        tool_call_id="reused", name="fake_logs", arguments={"service": "order", "limit": 3}
     )
     other = ToolCall(
         tool_call_id="second",
-        name="query_metrics",
-        arguments={"service": "payment", "window_minutes": 5},
+        name="list_metrics",
+        arguments={"prefix": "private-marker", "limit": 5},
     )
     failed = ToolResult(
         tool_call_id="reused", status="error", error_code="execution_error", error="异常原文"
@@ -51,14 +51,17 @@ def test_trace_pairs_by_id_within_each_round(capsys: pytest.CaptureFixture[str])
             elapsed_seconds=1.25,
         ),
     )
-    show_trace(result, {"query_logs", "query_metrics"})
+    show_trace(result, {"fake_logs", "list_metrics"})
     trace = capsys.readouterr().err
     assert "1.25" in trace and "异常原文" not in trace and "结论" not in trace
-    assert "limit=3" in trace and "window_minutes=5" in trace
-    first, second, third = [line for line in trace.splitlines() if "query_" in line]
-    assert "query_logs" in first and "失败" in first
-    assert "query_metrics" in second and "成功" in second
-    assert "query_logs" in third and "成功" in third
+    assert "limit=3" in trace and "limit=5" in trace
+    assert "private-marker" not in trace and "service=" not in trace and "其余已隐藏" in trace
+    first, second, third = [
+        line for line in trace.splitlines() if "fake_logs" in line or "list_metrics" in line
+    ]
+    assert "fake_logs" in first and "失败" in first
+    assert "list_metrics" in second and "成功" in second
+    assert "fake_logs" in third and "成功" in third
 
 
 def test_trace_omits_arbitrary_model_input(capsys: pytest.CaptureFixture[str]) -> None:
@@ -76,7 +79,7 @@ def test_trace_omits_arbitrary_model_input(capsys: pytest.CaptureFixture[str]) -
         stop_reason="max_steps",
         stats=ExecutionStats(model_call_count=1, model_request_count=1, tool_call_count=1),
     )
-    show_trace(result, {"query_logs"})
+    show_trace(result, {"fake_logs"})
     trace = capsys.readouterr().err
     assert "secret" not in trace and "未知工具" in trace
 

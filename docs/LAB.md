@@ -1,6 +1,6 @@
 # 微服务实验环境设计
 
-结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。用[本机流量工具](#本机流量工具)产生请求，在 [Grafana](#grafana-关联查询) 中从 Prometheus 的错误率和延迟找到异常时段，再从 Loki 的错误日志进入 Tempo，定位单笔结账失败的环节。Payment 不扣款，实验无需模型。实验服务与 Agent 互不导入，容器故障不会改变 Agent 的[内置样本](../microsre/tools/builtin/data.py)。
+结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。用[本机流量工具](#本机流量工具)产生请求，在 [Grafana](#grafana-关联查询) 中从 Prometheus 的错误率和延迟找到异常时段，再从 Loki 的错误日志进入 Tempo，定位单笔结账失败的环节。Payment 不扣款，实验无需模型。实验服务与 Agent 互不导入，Agent 可通过 [Prometheus](#prometheus-监控) 发现指标名。
 
 ## 启动与数据保留
 
@@ -361,6 +361,8 @@ up{job="microsre"}
 ```
 
 先确认三个 `instance` 的 `up` 值均为 1。`up` 由 Prometheus 生成，只表示上次抓取成功与否。即使 Redis 停机，只要三个应用的 `/metrics` 仍能正常响应，三条序列就应保持为 1。若某个目标为 0 或缺失，先排查抓取，避免把缺少错误样本解读为业务正常。
+
+也可在宿主机[直接调用 `list_metrics`](CLI.md#验证指标发现) 发现 `microsre_` 开头的指标名，无需模型。在 Agent 当前工作目录的 `tools.toml` 中，将 `[prometheus]` 下的 `enabled` 设为 `true`，`url` 填写 `http://127.0.0.1:9090` 或[独立演练示例](#启动独立演练项目)的 `http://127.0.0.1:19090`。`LAB_PROMETHEUS_PORT` 只控制 Compose 端口映射。名称可能来自历史序列，实际数值和当前抓取状态仍需在 Prometheus 或 Grafana 核对。
 
 ### 指标定义
 

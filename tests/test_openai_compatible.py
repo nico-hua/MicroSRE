@@ -6,6 +6,7 @@ import subprocess
 import sys
 import traceback
 from collections.abc import Callable
+from contextlib import nullcontext
 from copy import deepcopy
 from importlib import import_module
 from pathlib import Path
@@ -30,6 +31,8 @@ from microsre.llm.exceptions import (
 )
 from microsre.llm.openai_compatible import OpenAICompatibleClient
 from microsre.tools.base import ToolDefinition
+from microsre.tools.builtin.current_time import GetCurrentTime
+from microsre.tools.registry import ToolRegistry
 from tests.fakes import FakeClock, FakeTool
 
 MARKER = "offline-only-marker"
@@ -338,7 +341,7 @@ def test_invalid_response_is_not_an_answer(response: httpx.Response) -> None:
 
 
 def function_call(
-    call_id: str = "c1", arguments: str = "{}", name: str = "query_logs"
+    call_id: str = "c1", arguments: str = "{}", name: str = "fake_logs"
 ) -> dict[str, object]:
     """构造模型返回的单个 function 请求，参数保留为协议中的字符串。"""
     return {
@@ -450,7 +453,7 @@ def test_payment_investigation_with_function_calling() -> None:
             {
                 "type": "function",
                 "function": {
-                    "name": "query_logs",
+                    "name": "fake_logs",
                     "description": "查询指定服务的日志",
                     "parameters": tool.parameters.model_json_schema()
                     | {"additionalProperties": False},
@@ -469,7 +472,7 @@ def test_payment_investigation_with_function_calling() -> None:
     assert result.messages[2] == Message(
         role="assistant",
         tool_calls=[
-            ToolCall(tool_call_id="pay-7", name="query_logs", arguments={"service": "payment"})
+            ToolCall(tool_call_id="pay-7", name="fake_logs", arguments={"service": "payment"})
         ],
     )
     assert tool.calls == [{"service": "payment", "limit": 10}]
@@ -479,8 +482,11 @@ def test_payment_investigation_with_function_calling() -> None:
 
 
 def test_cli_investigates_payment_via_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
-    """从 CLI 发起调查，验证内置日志工具的模拟证据经 SDK 回填后才得到诊断。"""
+    """从 CLI 发起调查，验证 FakeTool 的日志证据经 SDK 回填后才得到诊断。"""
     question = "支付服务为什么出现错误？"
+    evidence = "Redis connection refused"
+    tool = FakeTool({"payment": evidence})
+    registry = ToolRegistry([GetCurrentTime(), tool])
     call = function_call("log-7", '{"service":"payment"}')
     diagnosis = "支付服务连接 Redis 被拒绝，建议核查 Redis 实例状态。"
 
@@ -492,15 +498,11 @@ def test_cli_investigates_payment_via_sdk(monkeypatch: pytest.MonkeyPatch) -> No
                 {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
             )
         feedback = json.loads(last["content"])
-        logs = feedback["result"]
         matched = (
             last["role"] == "tool"
             and last["tool_call_id"] == feedback["tool_call_id"] == "log-7"
             and feedback["status"] == "success"
-            and isinstance(logs, dict)
-            and logs.get("source") == "simulated"
-            and logs.get("as_of") == "2026-01-01T12:00:00Z"
-            and "Redis connection refused" in json.dumps(logs)
+            and feedback["result"] == evidence
         )
         return completion({"role": "assistant", "content": diagnosis if matched else "证据不足。"})
 
@@ -512,6 +514,7 @@ def test_cli_investigates_payment_via_sdk(monkeypatch: pytest.MonkeyPatch) -> No
         return OpenAICompatibleClient(settings=settings, transport=api.transport)
 
     monkeypatch.setattr(cli, "OpenAICompatibleClient", offline_client)
+    monkeypatch.setattr(cli, "load_tool_registry", lambda: nullcontext(registry))
     args = ["ask", question, "--verbose", "--max-steps", "5"]
     result = CliRunner().invoke(cli.app, args)
 
@@ -522,16 +525,13 @@ def test_cli_investigates_payment_via_sdk(monkeypatch: pytest.MonkeyPatch) -> No
     assert any("\u4e00" <= char <= "\u9fff" for char in system["content"])
     assert user == {"role": "user", "content": question}
     functions = [item["function"] for item in first["tools"]]
-    assert [function["name"] for function in functions] == [
-        "get_current_time",
-        "query_logs",
-        "query_metrics",
-        "get_service_status",
-    ]
-    assert all("模拟" in function["description"] for function in functions[1:])
+    assert [function["name"] for function in functions] == ["get_current_time", "fake_logs"]
+    assert functions[1]["description"] == tool.description
+    assert tool.calls == [{"service": "payment", "limit": 10}]
+    assert second["tools"] == first["tools"]
     assert second["messages"][-2]["tool_calls"] == [call]
     assert diagnosis in result.output
-    assert "query_logs" in result.output
+    assert "fake_logs" in result.output
     assert MARKER not in result.output
     assert "authorization" not in result.output.lower()
 
@@ -562,7 +562,7 @@ def test_multiple_calls_keep_text_and_send_each_error_to_model() -> None:
     assert order.calls == [{"service": "order", "limit": 10}]
     first, second = [json.loads(request.content) for request in api.requests]
     assert [tool["function"]["name"] for tool in first["tools"]] == [
-        "query_logs",
+        "fake_logs",
         "query_order_logs",
     ]
     assert second["tools"] == first["tools"]
