@@ -33,6 +33,17 @@ flowchart TD
 
 `AgentResult` 包含完整历史 `messages`、最终回答 `final_answer`、停止原因 `stop_reason`、模型调用次数 `model_call_count` 和工具请求次数 `tool_call_count`。每个工具请求都计数，包括找不到工具、参数无效和执行失败的请求。
 
+## OpenAI 兼容文本客户端
+
+[OpenAICompatibleClient](../src/microsre/llm/openai_compatible.py) 实现 `LLMClient.chat`。调用方创建客户端后，用 `AgentLoop(llm=client)` 注入，保持工具列表为空。执行循环通过 `Message` 收发消息，不依赖供应商 SDK。
+
+1. 构造客户端时，[配置模块](../src/microsre/config.py)才从工作目录的 `.env` 读取四个模型配置项。`LLMSettings` 只使用文件内容，禁用变量插值，系统变量无法覆盖或补齐字段。密钥用 `SecretStr` 保存，仅在初始化 SDK 时提取。导入模块、启动 CLI 和使用 `FakeLLM` 均不加载配置。
+2. 每次 `AgentLoop.run` 通过 `chat` 传递历史。适配层将 `system`、`user`、`assistant` 转换为独立的文本消息列表，复用同步 SDK 实例调用 `chat.completions.create`。`stream=False` 关闭流式输出，`max_retries=0` 关闭 SDK 重试。退出 `with` 时关闭连接池。
+3. 工具列表非空、历史包含工具请求或结果时，客户端在发送前拒绝请求。返回数据中出现工具调用或旧版 `function_call` 时，同样抛出 `LLMUnsupportedToolError`。正常响应中第一条候选消息必须是非空的助手文本，转换为项目的 `Message` 后交给循环。
+4. [模型异常](../src/microsre/llm/exceptions.py)统一继承 `LLMError`，分别表示配置、认证、连接、超时、限流、服务、无效响应和不支持的工具调用。适配层不转发原始请求头、响应正文或 SDK 异常文本。模型错误会传递给调用方，和工具执行错误的回填流程分开。
+
+[客户端离线测试](../tests/test_openai_compatible.py) 注入 `httpx.MockTransport` 模拟 HTTP 服务，验证 SDK 实际发送的请求和响应处理。[真实模型集成测试](../tests/integration/test_llm_live.py) 默认跳过，仅用 `--run-llm-live` 显式开启。配置和使用示例见 [README](../README.md#模型配置与文本问答)。
+
 ## 模型与工具交互时序
 
 以下用支付服务日志的[离线测试](../tests/test_agent_loop.py)说明一轮工具请求如何进入下一轮模型输入。[FakeLLM 和 FakeTool](../tests/fakes.py) 模拟模型和日志系统。第二轮回复由实际收到的日志决定。
