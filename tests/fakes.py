@@ -1,0 +1,57 @@
+"""仅在测试中使用的离线模型和日志查询工具。"""
+
+from collections.abc import Callable, Sequence
+from copy import deepcopy
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from microsre.agent.messages import Message
+from microsre.tools.base import ToolDefinition
+
+
+class FakeLLM:
+    """按轮返回预设消息，或根据本轮实际输入生成回复。"""
+
+    def __init__(self, *replies: Message | Callable[[Sequence[Message]], Message]) -> None:
+        """准备回复脚本，并为每次模型请求保留独立快照。"""
+        self.replies = iter(replies)
+        self.histories: list[list[Message]] = []
+        self.tools: list[list[ToolDefinition]] = []
+
+    def chat(self, messages: Sequence[Message], tools: Sequence[ToolDefinition]) -> Message:
+        """在返回回复前记录输入，避免后续追加消息影响早期断言。"""
+        self.histories.append(deepcopy(list(messages)))
+        self.tools.append(deepcopy(list(tools)))
+        reply = next(self.replies, None)
+        if reply is None:
+            raise AssertionError("发生了预期之外的模型调用")
+        return reply(messages) if callable(reply) else reply
+
+
+class LogQuery(BaseModel):
+    """日志查询必须指定服务，最多返回 100 条记录。"""
+
+    service: str = Field(min_length=1)
+    limit: int = Field(default=10, ge=1, le=100)
+
+
+class FakeTool:
+    """按服务名返回本地日志或触发指定的工具异常。"""
+
+    description = "查询指定服务的日志"
+    parameters: type[BaseModel] = LogQuery
+
+    def __init__(self, logs: dict[str, str | Exception], name: str = "query_logs") -> None:
+        """初始化日志样例和实际执行记录。"""
+        self.name = name
+        self.logs = logs
+        self.calls: list[dict[str, Any]] = []
+
+    def execute(self, arguments: dict[str, Any]) -> str:
+        """记录已校验的参数，并模拟一次只读查询。"""
+        self.calls.append(arguments)
+        response = self.logs[arguments["service"]]
+        if isinstance(response, Exception):
+            raise response
+        return response

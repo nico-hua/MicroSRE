@@ -1,0 +1,71 @@
+"""一次调查中模型、工具和调用方共享的数据结构。"""
+
+from typing import Literal, Self
+
+from pydantic import BaseModel, Field, JsonValue, model_validator
+
+
+class ToolCall(BaseModel, extra="forbid"):
+    """模型提出的工具请求，参数由对应工具的参数模型校验。"""
+
+    tool_call_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    arguments: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class ToolResult(BaseModel, extra="forbid"):
+    """携带原调用标识的执行结果，失败时提供错误分类和说明。"""
+
+    tool_call_id: str = Field(min_length=1)
+    status: Literal["success", "error"]
+    result: JsonValue = None
+    error_code: Literal["unknown_tool", "invalid_arguments", "execution_error"] | None = None
+    error: str | None = None
+
+    @model_validator(mode="after")
+    def validate_status(self) -> Self:
+        """成功时允许空结果，失败时必须有明确的错误分类和说明。"""
+        if self.status == "success":
+            if self.error_code is not None or self.error is not None:
+                raise ValueError("成功结果不能包含错误")
+        elif self.result is not None or self.error_code is None or not self.error:
+            raise ValueError("失败时应仅提供错误分类和说明")
+        return self
+
+
+class Message(BaseModel, extra="forbid"):
+    """一条对话消息，助手可请求工具，工具通过结构化结果回复。"""
+
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str | None = None
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    tool_result: ToolResult | None = None
+
+    @model_validator(mode="after")
+    def validate_role(self) -> Self:
+        """按角色约束消息内容，保证同一轮的请求可以逐一配对。"""
+        if self.role == "tool":
+            if self.tool_result is None or self.content is not None or self.tool_calls:
+                raise ValueError("工具消息只能携带结构化执行结果")
+            return self
+
+        if self.tool_result is not None:
+            raise ValueError("只有工具消息可以携带执行结果")
+        if self.tool_calls:
+            if self.role != "assistant":
+                raise ValueError("只有助手可以请求工具")
+            if len({call.tool_call_id for call in self.tool_calls}) != len(self.tool_calls):
+                raise ValueError("同一轮的工具调用标识不能重复")
+        elif not self.content or not self.content.strip():
+            raise ValueError("没有工具请求时必须提供文本内容")
+        return self
+
+
+class AgentResult(BaseModel, extra="forbid"):
+    """一次调查的完整记录，轮数耗尽时没有最终回答。"""
+
+    final_answer: str | None
+    messages: list[Message]
+    model_call_count: int
+    tool_call_count: int
+    stop_reason: Literal["final_answer", "max_steps"]
