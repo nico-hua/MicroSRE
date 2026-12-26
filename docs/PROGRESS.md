@@ -3,11 +3,12 @@
 ## 2026-12-27
 
 - Phase 3.1 用 Compose 搭建[微服务实验环境](LAB.md)，按 `X-Request-ID` 关联 Gateway、Order 和 Payment 日志。
-- Phase 3.2 接入 PostgreSQL 订单存储和 Redis 支付幂等。实测 6 个同键并发请求只创建 1 笔订单，重建容器后仍可查。验证了三项下游依赖的故障传播与恢复。
-- Phase 3.3 新增[本机流量工具](LAB.md#本机流量工具)，支持限速、并发控制和分接口统计。60 秒故障演练中 77 次结账返回 504，61 次查单均成功。
-- Phase 3.4 接入 [Prometheus](LAB.md#prometheus-监控)，每 5 秒抓取三项服务的请求量、耗时、在途数和直接依赖错误。
-- 5 RPS 实测正常、Redis 停机、恢复三个 30 秒窗口。结账 5xx 比例为 0% → 100% → 0%，Redis 错误频率为 0 → 3.84 → 0 次/秒。查单正常，三个目标的 `up` 均为 1。
-- Agent 432 项和实验环境 121 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
+- Phase 3.2 接入 PostgreSQL 和 Redis。6 个同键并发请求只创建 1 笔订单，重建容器后仍可查。
+- Phase 3.3 新增[本机流量工具](LAB.md#本机流量工具)，支持限速、并发控制和分接口统计。
+- Phase 3.4 接入 [Prometheus](LAB.md#prometheus-监控)。Redis 停启演练中结账 5xx 比例为 0% → 100% → 0%，查单正常，三个抓取目标始终可用。
+- Phase 3.5 接入 [OpenTelemetry 和 Tempo](LAB.md#分布式追踪)。根据日志回查结账链，正常和恢复后均为 8 个 Span，Redis 超时链有 7 个，未发生订单回写。
+- 5 RPS 演练中验证 Collector 停机时业务和指标正常。另停 Tempo 验证 50 次请求全部成功。
+- Agent 432 项和实验环境 131 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
 
 ## 2026-12-26
 

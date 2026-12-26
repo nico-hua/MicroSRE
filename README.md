@@ -174,9 +174,11 @@ python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_las
 
 ## 微服务实验环境
 
-[lab/](lab/) 用 Docker Compose 启动 Gateway、Order、Payment、PostgreSQL、Redis 和 Prometheus。可以结账、查单、重放请求，观察依赖故障如何影响各跳的错误率与延迟。Payment 只模拟支付，不扣款。**Agent 尚未接入实验环境**，启停容器不会改变内置样本。
+[lab/](lab/) 用 Docker Compose 启动 Gateway、Order、Payment、PostgreSQL 和 Redis。可以结账、查单、重放请求，用 Prometheus 观察错误率与延迟，再通过 OpenTelemetry Collector 和 Tempo 追踪一笔请求经过的服务与存储操作。Payment 只模拟支付，不扣款。**Agent 尚未接入实验环境**，启停容器不会改变内置样本。
 
-在仓库根目录打开 PowerShell，启动 Docker，使用支持 `--wait` 的 Docker Compose。第一次运行时用 Python 在已忽略的 `lab/.env` 中生成随机数据库密码。后续沿用该文件，不要提交、展示或覆盖它。Gateway 和 Prometheus 仅绑定 `127.0.0.1`，默认端口分别为 18080 和 9090。如有冲突，启动前可设置 `$env:LAB_GATEWAY_PORT = '18081'` 和 `$env:LAB_PROMETHEUS_PORT = '19090'`。
+在仓库根目录打开 PowerShell，启动 Docker，使用支持 `--wait` 的 Docker Compose。第一次运行时用 Python 在已忽略的 `lab/.env` 中生成随机数据库密码。后续沿用该文件，不要提交、展示或覆盖它。
+
+Gateway、Prometheus 和 Tempo 查询接口只绑定 `127.0.0.1`，默认端口依次为 18080、9090 和 3200。如有冲突，启动前可在当前窗口设置 `$env:LAB_GATEWAY_PORT`、`$env:LAB_PROMETHEUS_PORT` 或 `$env:LAB_TEMPO_PORT`。Compose 默认启用追踪，可在启动前设置 `$env:LAB_TRACING_ENABLED = 'false'` 关闭应用追踪。
 
 ```powershell
 if (-not (Test-Path -LiteralPath lab/.env)) {
@@ -203,13 +205,15 @@ Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
 
 Prometheus 每 5 秒抓取三个应用的 `/metrics`。在[目标页](http://127.0.0.1:9090/targets)确认三个目标均为 `UP`，再到[查询页](http://127.0.0.1:9090/query)执行[监控示例](docs/LAB.md#prometheus-监控)。若已改端口，请替换链接中的 9090。`UP` 只说明能抓取指标，依赖故障时仍要查看业务错误率。
 
+启用追踪后，从 Gateway 结账日志复制 `trace_id`，通过 Tempo 的 `GET /api/traces/{trace_id}` 回查调用树。首次启动请先等 [Tempo 就绪](http://127.0.0.1:3200/ready)，批量导出也需要几秒。可直接使用[PowerShell 查询示例](docs/LAB.md#从日志查询-tempo)查看每一跳的父节点、耗时和错误类型。
+
 本机 Python 环境有 HTTPX 时，可用[流量工具](docs/LAB.md#本机流量工具)生成一分钟混合流量，**会写入实验订单**。要对比 Redis 停机前后的结账与查单结果，请按[独立项目演练步骤](docs/LAB.md#持续流量下停止和恢复-redis)操作。
 
 ```powershell
 python -m lab.traffic --port $port --rps 5 --duration 60
 ```
 
-实验结束后执行以下命令。PostgreSQL 订单和 Prometheus 监控历史分别保留在独立命名卷中，Redis 的临时回执会丢失。
+实验结束后执行以下命令。PostgreSQL 订单、Prometheus 指标和 Tempo 追踪数据分别保留在独立命名卷中，Redis 的临时回执会丢失。
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml down

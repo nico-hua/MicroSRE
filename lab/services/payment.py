@@ -9,6 +9,7 @@ from fastapi import APIRouter, FastAPI, Request
 from lab.services.common import create_service, failure
 from lab.services.models import PaymentRequest, PaymentResult, ReceiptStore
 from lab.services.receipts import open_receipts
+from lab.services.tracing import storage_span
 
 router = APIRouter()
 
@@ -19,7 +20,8 @@ async def pay(body: PaymentRequest, request: Request) -> PaymentResult:
     store: ReceiptStore = request.app.state.store
     request.state.diagnostics.update(order_id=str(body.order_id), dependency="redis")
     candidate = PaymentResult(payment_id=uuid4(), status="paid", **body.model_dump())
-    receipt = await store.save_or_get(candidate)
+    with storage_span(request, "redis", "SET"):
+        receipt = await store.save_or_get(candidate)
     if (receipt.amount_cents, receipt.currency) != (body.amount_cents, body.currency):
         raise failure(request, 409, "payment_conflict", "payment")
     return receipt

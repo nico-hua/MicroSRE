@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import AnyHttpUrl, ValidationError
 from starlette.middleware.base import RequestResponseEndpoint
 
+from lab.services import tracing
 from lab.services.metrics import ServiceMetrics
 from lab.services.models import (
     CheckoutRequest,
@@ -72,17 +73,19 @@ def create_service(
                 )
             if storage_factory is not None:
                 app.state.store = await stack.enter_async_context(storage_factory())
+            await stack.enter_async_context(tracing.open_tracing(app))
             yield
 
     app = FastAPI(title=name, lifespan=lifespan)
     app.state.downstream = downstream
+    app.state.tracer_provider = None
     metrics = ServiceMetrics(name)
     app.add_api_route("/metrics", metrics.scrape, methods=["GET"], include_in_schema=False)
 
     @app.exception_handler(DependencyError)
     async def dependency_error(request: Request, exc: DependencyError) -> JSONResponse:
         """仅暴露失效的依赖与错误类别，驱动异常正文不进入响应或日志。"""
-        code = "dependency_timeout" if exc.timeout else "dependency_unavailable"
+        code = exc.code
         metrics.dependency_error(exc.dependency, code)
         request.state.diagnostics.update(dependency=exc.dependency, error_code=code)
         return JSONResponse(
@@ -102,8 +105,12 @@ def create_service(
         status = 500
         route = metrics.begin_request(request)
         try:
-            response = await call_next(request)
-            status = response.status_code
+            with tracing.server_span(request, route) as span:
+                try:
+                    response = await call_next(request)
+                    status = response.status_code
+                finally:
+                    tracing.http_status(span, status, request.state.diagnostics.get("error_code"))
             response.headers["X-Request-ID"] = request_id
             # 支付结果未知时也可按订单号查询，调用方无需记录幂等键到日志。
             if "order_id" in request.state.diagnostics:
@@ -165,19 +172,22 @@ async def _request(
     headers = {"X-Request-ID": request.state.request_id}
     if key is not None:
         headers["Idempotency-Key"] = key
-    try:
-        if payload is None:
-            response = await client.get(path, headers=headers)
-        else:
-            response = await client.post(
-                path, json=payload.model_dump(mode="json"), headers=headers
-            )
-    except httpx.TimeoutException:
-        raise failure(request, 504, "downstream_timeout", downstream) from None
-    except httpx.NetworkError:
-        raise failure(request, 503, "downstream_unavailable", downstream) from None
-    except httpx.RequestError:
-        raise failure(request, 502, "downstream_error", downstream) from None
+    method, route = ("GET", "/orders/{order_id}") if payload is None else ("POST", path)
+    with tracing.downstream_span(request, method, route, headers) as span:
+        try:
+            if payload is None:
+                response = await client.get(path, headers=headers)
+            else:
+                response = await client.post(
+                    path, json=payload.model_dump(mode="json"), headers=headers
+                )
+        except httpx.TimeoutException:
+            raise failure(request, 504, "downstream_timeout", downstream) from None
+        except httpx.NetworkError:
+            raise failure(request, 503, "downstream_unavailable", downstream) from None
+        except httpx.RequestError:
+            raise failure(request, 502, "downstream_error", downstream) from None
+        tracing.http_status(span, response.status_code)
 
     diagnostics["downstream_status"] = response.status_code
     if "order_id" not in diagnostics and "X-Order-ID" in response.headers:

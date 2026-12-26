@@ -11,6 +11,12 @@ import pytest_asyncio
 from lab.tests.fakes import URLS, Lab
 
 
+@pytest.fixture(autouse=True)
+def tracing_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """不继承宿主机的追踪开关，专项测试显式启用内存导出。"""
+    monkeypatch.setenv("LAB_TRACING_ENABLED", "false")
+
+
 @pytest_asyncio.fixture
 async def lab(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Lab]:
     """使用各服务自己的生命周期和 HTTP 客户端，仅替换网络传输层。"""

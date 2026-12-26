@@ -1,5 +1,9 @@
 name: microsre-lab
 
+x-tracing: &tracing
+  LAB_TRACING_ENABLED: ${LAB_TRACING_ENABLED:-true}
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
+
 x-service: &service
   build: .
   healthcheck:
@@ -22,6 +26,7 @@ services:
     ports:
       - "127.0.0.1:${LAB_GATEWAY_PORT:-18080}:8000"
     environment:
+      <<: *tracing
       ORDER_URL: http://order:8000
     depends_on:
       order:
@@ -31,6 +36,7 @@ services:
     <<: *service
     command: ["lab.services.order:app"]
     environment:
+      <<: *tracing
       PAYMENT_URL: http://payment:8000
       PGHOST: postgres
       PGPORT: "5432"
@@ -48,6 +54,7 @@ services:
     <<: *service
     command: ["lab.services.payment:app"]
     environment:
+      <<: *tracing
       REDIS_HOST: redis
       REDIS_PORT: "6379"
     networks: [default, payments]
@@ -83,6 +90,23 @@ services:
       timeout: 2s
       retries: 10
 
+  otel-collector:
+    image: otel/opentelemetry-collector:0.137.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./observability/otel-collector/config.yaml:/etc/otelcol/config.yaml:ro
+    networks: [default]
+
+  tempo:
+    image: grafana/tempo:2.9.0
+    command: ["-config.file=/etc/tempo.yaml"]
+    ports:
+      - "127.0.0.1:${LAB_TEMPO_PORT:-3200}:3200"
+    volumes:
+      - ./observability/tempo/tempo.yaml:/etc/tempo.yaml:ro
+      - tempodata:/var/tempo
+    networks: [default]
+
   prometheus:
     image: prom/prometheus:v3.5.1
     ports:
@@ -106,3 +130,4 @@ networks:
 volumes:
   pgdata:
   promdata:
+  tempodata:

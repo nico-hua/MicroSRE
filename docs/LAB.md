@@ -1,6 +1,6 @@
 # 微服务实验环境设计
 
-结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。可单笔操作，也可用[本机流量工具](#本机流量工具)和 [Prometheus 监控](#prometheus-监控)观察故障对结账和查单的不同影响。Payment 不扣款，实验无需模型。实验服务与 Agent 互不导入，容器故障不会改变 Agent 的[内置样本](../microsre/tools/builtin/data.py)。
+结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。用[本机流量工具](#本机流量工具)产生请求，在 [Prometheus](#prometheus-监控) 中观察错误率和延迟，再用[分布式追踪](#分布式追踪)定位单笔结账失败的环节。Payment 不扣款，实验无需模型。实验服务与 Agent 互不导入，容器故障不会改变 Agent 的[内置样本](../microsre/tools/builtin/data.py)。
 
 ## 启动与数据保留
 
@@ -9,11 +9,12 @@
 - 首次创建的 `lab/.env` 只保存实验用 `LAB_POSTGRES_PASSWORD`。保留原文件，避免同名环境变量覆盖它。不要打印该文件或包含密码的完整 Compose 配置。
 - [Compose](../lab/compose.yaml) 在空的 `pgdata` 命名卷上初始化 PostgreSQL，并执行 [orders.sql](../lab/sql/orders.sql)。重启或重建容器会复用已有数据，修改 SQL 或密码文件不会自动修改现有数据库。
 - Prometheus 在独立的 `promdata` 命名卷中保存抓取历史。应用进程重启会重置自身计数器，Prometheus 中的历史样本仍在。
+- Tempo 使用独立的 `tempodata` 命名卷保存追踪数据，块保留期为 24 小时。过期数据由后台任务清理。
 - Redis 关闭快照和追加日志，数据只驻留内存。停止 Redis 会丢失所有临时回执，以下故障实验只应在本地实验环境执行。
 
 ## 服务拓扑与部署
 
-三个应用共用 [Dockerfile](../lab/Dockerfile) 和[实验依赖](../lab/requirements.txt)，由 Uvicorn 加载各模块的 `app`，在容器内监听 8000。宿主机仅通过回环地址访问 Gateway（默认 `127.0.0.1:18080`）和 Prometheus（默认 `127.0.0.1:9090`）。启动前可分别设置 `LAB_GATEWAY_PORT` 和 `LAB_PROMETHEUS_PORT`。
+三个应用共用 [Dockerfile](../lab/Dockerfile) 和[实验依赖](../lab/requirements.txt)，由 Uvicorn 加载各模块的 `app`，在容器内监听 8000。Gateway、Prometheus 和 Tempo 查询接口仅绑定宿主机 `127.0.0.1`，默认端口依次为 18080、9090 和 3200。可在启动前分别设置 `LAB_GATEWAY_PORT`、`LAB_PROMETHEUS_PORT` 和 `LAB_TEMPO_PORT`。
 
 | 服务 | 接口或地址 | 职责 |
 | --- | --- | --- |
@@ -23,8 +24,10 @@
 | PostgreSQL | `postgres:5432`，镜像 `postgres:17.12-bookworm` | 在内部网络 `orders` 为 Order 保存订单 |
 | Redis | `redis:6379`，镜像 `redis:7.4-alpine` | 在内部网络 `payments` 为 Payment 缓存回执 |
 | Prometheus | `prometheus:9090`，镜像 `prom/prometheus:v3.5.1` | 在默认网络抓取三个应用的 `/metrics`，不接入 `orders` 或 `payments` 网络 |
+| [OpenTelemetry Collector](../lab/observability/otel-collector/config.yaml) | `otel-collector:4318`，镜像 `otel/opentelemetry-collector:0.137.0` | 接收应用导出的 OTLP/HTTP 数据，批量转发给 Tempo |
+| [Tempo](../lab/observability/tempo/tempo.yaml) | `tempo:4317` 接收 OTLP/gRPC，`tempo:3200` 提供查询 | 镜像 `grafana/tempo:2.9.0`，单体运行，使用本地存储 |
 
-Compose 启动时等待各自的直接依赖健康。运行中，应用的 `GET /health` 只检查本进程能否响应。即使支付或查单失败，Gateway 仍可返回 `{"service":"gateway","status":"ok"}`。
+应用启动时等待直接业务依赖健康，无需等待追踪后端。运行中，应用的 `GET /health` 只检查本进程能否响应。即使支付或查单失败，Gateway 仍可返回 `{"service":"gateway","status":"ok"}`。
 
 ## 一次结账如何完成
 
@@ -129,6 +132,8 @@ docker compose --env-file lab/.env -f lab/compose.yaml exec -T redis redis-cli T
 
 每次请求结束都输出 JSON 日志。按 `request_id` 对照 `timestamp`（UTC）、`service`、`method`、`path`、`status_code` 和 `duration_ms`。上游耗时已包含等待下游的时间。通过 `downstream` 和 `downstream_status` 追踪 HTTP 调用，再看 `dependency` 和 `error_code` 识别依赖故障。用 `order_id` 关联同一订单的不同尝试，避免将幂等键写入日志。
 
+启用追踪后，同一调用链各跳的业务日志共享 `trace_id`，每跳的 `span_id` 对应本服务接收请求的 SERVER Span。用 `request_id` 筛选日志，用 `trace_id` [查询 Tempo](#分布式追踪)。两个追踪标识都不作为 Prometheus 标签。
+
 以下是本机 Compose 实测中的三次独立停机。客户端都收到了 504，但沿请求标识找到的最后一跳不同。其他环境也可能立即报告连接失败，此时按上表解读 503 和 502。
 
 | 停止的服务 | 最后收到该请求的应用 | 该应用记录的错误 | 对订单的影响 |
@@ -190,13 +195,90 @@ Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
 docker compose --env-file lab/.env -f lab/compose.yaml down
 ```
 
-上述命令移除容器和网络，保留 `pgdata` 和 `promdata`。不要加 `-v`，它会删除实验订单和监控历史。要验证持久化，在同一窗口重新启动并查原订单。
+上述命令移除容器和网络，保留 `pgdata`、`promdata` 和 `tempodata`。不要加 `-v`，它会删除实验订单、监控历史和追踪数据。要验证持久化，在同一窗口重新启动并查原订单。
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml up -d --wait
 Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
 docker compose --env-file lab/.env -f lab/compose.yaml down
 ```
+
+## 分布式追踪
+
+按 [README](../README.md#微服务实验环境) 启动后，Compose 默认开启追踪。要关闭应用埋点，设置 `$env:LAB_TRACING_ENABLED = 'false'` 并重新执行启动命令。恢复时改为 `'true'` 后再次启动。直接运行 Python 服务时，未设置开关则关闭追踪。
+
+一次请求及其子调用组成一条 Trace，每个 Span 记录其中一次操作。OTLP（OpenTelemetry 协议）接收端口只在 Compose 内部使用。[追踪数据流](ARCHITECTURE.md#追踪数据流)分两跳。
+
+1. 各服务的 [OpenTelemetry SDK](../lab/services/tracing.py) 默认全量采样。`BatchSpanProcessor` 最多缓存 2048 条 Span，每秒或满 256 条时在后台导出，退出时刷新队列。Compose 将 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 设为 `http://otel-collector:4318/v1/traces`。
+2. Collector 每秒或满 256 条触发转发，单批上限 512 条，发送队列容量为 128 批。Tempo 不可用时，单批重试时间上限为 30 秒。队列满或重试耗尽时可能丢失追踪数据，业务请求无需等待导出。
+
+### 读懂一次结账
+
+应用从 W3C `traceparent` 请求头提取父上下文。收到业务请求时创建 SERVER Span，访问下游时创建 CLIENT Span，并在出站 HTTP 请求中注入当前 CLIENT 的上下文。以一次成功的新订单为例，预期调用树包含 8 个 Span。
+
+```text
+gateway  SERVER  POST /checkout
+└─ gateway  CLIENT  POST /orders
+   └─ order    SERVER  POST /orders
+      ├─ order    CLIENT  postgresql create_or_get
+      ├─ order    CLIENT  POST /payments
+      │  └─ payment  SERVER  POST /payments
+      │     └─ payment  CLIENT  redis SET
+      └─ order    CLIENT  postgresql finish
+```
+
+存储 Span 按一次存储方法调用计数，`postgresql create_or_get` 可能包含多条 SQL，`redis SET` 对应原子写入或取回回执。重放已支付订单时，Order 只执行 `create_or_get`。查单时使用 `GET /orders/{order_id}` 模板，Order 只执行 `postgresql get`。这两条路径都不会访问 Payment 或 Redis。健康检查、指标抓取和未匹配路径不产生业务 Span。
+
+HTTP Span 记录方法、路由模板和响应状态，出站调用还记录目标服务。存储 Span 记录 `db.system.name` 和 `db.operation.name`。失败时用 `error.type` 区分本地依赖异常和上游传播错误。追踪数据不包含请求正文、幂等键、数据库凭据、SQL 参数、Redis 键值或原始异常文本。
+
+### 从日志查询 Tempo
+
+在运行了结账请求的 PowerShell 窗口中定义以下函数。它使用日志中的 32 位十六进制 `trace_id` 请求 `GET /api/traces/{trace_id}`，将返回的 Base64 Span 标识转换为十六进制，便于与日志对照。使用自定义端口时，确保当前窗口的 `LAB_TEMPO_PORT` 与启动值一致。
+
+```powershell
+function ConvertTo-LabSpanId([string]$Value) {
+    if (-not $Value -or $Value -match '^[0-9a-f]{16}$') { return $Value }
+    $bytes = [Convert]::FromBase64String($Value)
+    return [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+}
+
+function Get-LabTrace([string]$TraceId) {
+    if ($TraceId -notmatch '^[0-9a-f]{32}$') { throw '请输入日志中的 trace_id' }
+    $port = if ($env:LAB_TEMPO_PORT) { $env:LAB_TEMPO_PORT } else { '3200' }
+    $uri = "http://127.0.0.1:$port/api/traces/$TraceId"
+    $trace = Invoke-RestMethod -Uri $uri -Headers @{ Accept = 'application/json' }
+    foreach ($batch in $trace.batches) {
+        $service = $batch.resource.attributes | Where-Object key -eq 'service.name'
+        foreach ($span in $batch.scopeSpans.spans) {
+            $attrs = @{}
+            foreach ($attr in $span.attributes) { $attrs[$attr.key] = $attr.value }
+            [pscustomobject]@{
+                Service = $service.value.stringValue
+                Kind = $span.kind -replace '^SPAN_KIND_', ''
+                Span = $span.name
+                Id = ConvertTo-LabSpanId $span.spanId
+                Parent = ConvertTo-LabSpanId $span.parentSpanId
+                HTTP = $attrs['http.response.status_code'].intValue
+                Error = $attrs['error.type'].stringValue
+                Ms = [math]::Round(([long]$span.endTimeUnixNano - [long]$span.startTimeUnixNano) / 1e6, 2)
+            }
+        }
+    }
+}
+```
+
+从 Gateway 结账日志中选择一条请求。若使用下文的独立项目，给 `docker compose` 加上 `-p $project`。
+
+```powershell
+docker compose --env-file lab/.env -f lab/compose.yaml logs --no-color --no-log-prefix --tail 100 gateway |
+    Select-String -SimpleMatch '"/checkout"'
+$traceId = Read-Host '输入选中请求的 trace_id'
+Get-LabTrace $traceId | Format-Table -AutoSize -Wrap
+```
+
+按 `Parent` 与 `Id` 配对，每条业务日志的 `span_id` 应与对应服务的 SERVER 标识一致。查单时，Gateway 的入站和出站节点都叫 `GET /orders/{order_id}`，可通过 `Kind` 区分 SERVER 和 CLIENT。`Ms` 为该操作的起止时间差，父节点耗时已包含等待子调用的时间。
+
+新请求可能暂时返回 404 或缺少部分 Span，等待几秒后用同一 `trace_id` 重查。持续缺失时检查开关及 Collector、Tempo 的运行状态，单凭缺失的 Span 无法判断该操作是否执行。
 
 ## Prometheus 监控
 
@@ -332,32 +414,50 @@ python -m lab.traffic --port 18080 --rps 5 --duration 60 --concurrency 16 --time
 
 ### 持续流量下停止和恢复 Redis
 
-在仓库根目录打开两个新的 PowerShell 窗口。沿用 [README](../README.md#微服务实验环境) 创建的 `lab/.env`。窗口 A 使用独立的 Compose 项目、数据卷和端口，避免停止原环境的 Redis。若端口已被占用，选择空闲端口，同步修改窗口 B 的网关端口或浏览器中的监控地址。
+在仓库根目录打开两个新的 PowerShell 窗口。沿用 [README](../README.md#微服务实验环境) 创建的 `lab/.env`。在窗口 A 先复制运行[查询函数](#从日志查询-tempo)的定义，再启动独立的 Compose 项目。若端口已被占用，请改用空闲端口，并同步修改窗口 B 的网关端口或浏览器中的监控地址。
 
 ```powershell
 $project = 'microsre-traffic-' + [guid]::NewGuid().ToString('N')
 $env:LAB_GATEWAY_PORT = '18082'
 $env:LAB_PROMETHEUS_PORT = '19090'
+$env:LAB_TEMPO_PORT = '13200'
+$env:LAB_TRACING_ENABLED = 'true'
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project up --build -d --wait
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
+Invoke-RestMethod -Uri "http://127.0.0.1:$env:LAB_TEMPO_PORT/ready"
 ```
 
-在[本次实验的抓取目标页](http://127.0.0.1:19090/targets)确认三个目标都已成功抓取。在窗口 B 发出持续流量，全程保持运行。
+如果 `/ready` 在启动时暂时返回 503，稍等几秒再执行最后一行。确认 Tempo 就绪且[本次实验的抓取目标页](http://127.0.0.1:19090/targets)显示三个目标都已成功抓取后，在窗口 B 发出持续流量，全程保持运行。
 
 ```powershell
 python -m lab.traffic --port 18082 --duration 0 --rps 5 --query-ratio 0.2
 ```
 
-正常运行至少 45 秒，确认结账和查单都有成功记录。在[本次实验的查询页](http://127.0.0.1:19090/query)执行[上述 PromQL](#近-30-秒的-promql)，记录基线。回到窗口 A 停止 Redis，等待 45 秒后重复查询，再查看 Gateway 日志。
+正常运行至少 45 秒，确认结账和查单都有成功记录。在[本次实验的查询页](http://127.0.0.1:19090/query)执行[上述 PromQL](#近-30-秒的-promql)，记录基线。在窗口 A 取最近一笔流量工具发起的结账，按日志中的 `trace_id` 查询 Tempo，核对正常调用树。
+
+```powershell
+function Show-LabCheckoutTrace {
+    $line = docker compose --env-file lab/.env -f lab/compose.yaml -p $project logs --no-color --no-log-prefix --tail 100 gateway |
+        Where-Object { $_ -match '^\s*\{' -and $_.Contains('"/checkout"') -and $_.Contains('"traffic-') } |
+        Select-Object -Last 1
+    if (-not $line) { throw '未发现结账日志，请检查窗口 B 的流量' }
+    $entry = $line | ConvertFrom-Json
+    $entry | Format-List request_id, trace_id, span_id, status_code
+    Start-Sleep -Seconds 5
+    Get-LabTrace $entry.trace_id | Format-Table -AutoSize -Wrap
+}
+Show-LabCheckoutTrace
+```
+
+停止 Redis，等待 45 秒后重复查询指标和调用链。`redis SET` 的 `Error` 应显示 `dependency_timeout` 或 `dependency_unavailable`。沿 `Parent` 向上查看错误传播。例如，Redis 超时时，Payment 返回 504，Order 和 Gateway 的 SERVER Span 标记 `downstream_timeout`。支付结果未知时不会执行 `postgresql finish`。
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project stop redis
 Start-Sleep -Seconds 45
-docker compose --env-file lab/.env -f lab/compose.yaml -p $project logs --no-log-prefix --tail 100 gateway |
-    Select-String -SimpleMatch 'traffic-'
+Show-LabCheckoutTrace
 ```
 
-每个请求使用 `X-Request-ID: traffic-<run_id>-<序号>`，其中 `run_id` 见窗口 B 的启动输出。复制 Gateway 日志中一条失败结账的完整 `request_id`，在窗口 A 沿各跳查找同一请求并恢复 Redis。
+每个请求使用 `X-Request-ID: traffic-<run_id>-<序号>`，其中 `run_id` 见窗口 B 的启动输出。复制上一步失败结账的完整 `request_id`，在窗口 A 核对三跳的日志和 Span。恢复 Redis 后选择一笔新结账，确认 `redis SET` 成功且 `postgresql finish` 重新出现。
 
 ```powershell
 $requestId = Read-Host '输入失败结账的完整 request_id'
@@ -365,6 +465,7 @@ docker compose --env-file lab/.env -f lab/compose.yaml -p $project logs --no-log
     Select-String -SimpleMatch ('"' + $requestId + '"')
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project up -d --wait redis
 Start-Sleep -Seconds 45
+Show-LabCheckoutTrace
 ```
 
 恢复后再次查询。以下是三个稳定窗口的预期变化，先确认两个接口的 QPS 都大于 0，再比较错误率。
@@ -378,7 +479,24 @@ Start-Sleep -Seconds 45
 
 查单只读 PostgreSQL。对照 Payment 的 `dependency`、`error_code` 和 Gateway 的 502 或 504，按[错误映射](#连接超时与错误映射)判断结账失败的来源。停机期间留下的 `pending` 订单不会自动重试。
 
-在窗口 B 按 `Ctrl+C` 查看汇总。最后在窗口 A 关闭本次独立项目，以下命令保留其订单和监控数据卷。
+### 验证 Collector 停机
+
+沿用上一步的独立项目，保持流量运行。窗口 A 仅停止 Collector，等待一个稳定窗口。
+
+```powershell
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project stop otel-collector
+Start-Sleep -Seconds 45
+```
+
+确认窗口 B 中结账和查单都在成功完成。在本次实验的 Prometheus 查询页核对三个 `up` 均为 1、两个 Gateway 接口的 QPS 大于 0 且 5xx 比例为 0%。即使此时业务日志仍带有追踪标识，Tempo 也可能缺少这些请求。恢复 Collector 后，按新请求的标识检查追踪恢复。
+
+```powershell
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project start otel-collector
+Start-Sleep -Seconds 10
+Show-LabCheckoutTrace
+```
+
+在窗口 B 按 `Ctrl+C` 查看汇总。最后在窗口 A 关闭本次独立项目，以下命令保留其订单、监控和追踪数据卷。
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml -p $project down
@@ -390,6 +508,7 @@ docker compose --env-file lab/.env -f lab/compose.yaml -p $project down
 
 - [服务链路](../lab/tests/test_services.py)和[日志测试](../lab/tests/test_request_logs.py)在进程内调用 FastAPI 应用。
 - [指标测试](../lab/tests/test_metrics.py)直接读取各应用的 `/metrics`，验证计数、耗时、在途请求、标签和独立注册表，无需启动 Prometheus。
+- [追踪测试](../lab/tests/test_tracing.py)使用内存导出器核对出站 `traceparent`、父子关系、错误标记和日志关联，无需启动 Collector 或 Tempo。
 - [幂等测试](../lab/tests/test_idempotency.py)覆盖并发请求、明确失败和支付成功但订单回写失败后的手动重试。
 - [PostgreSQL](../lab/tests/test_postgres.py) 和 [Redis](../lab/tests/test_receipts.py) 测试替换驱动调用。容器网络、SQL 初始化和实际数据保留行为仍需用 Compose 验证。
 - 只检查流量工具时，运行 `python -m pytest -v lab/tests -k traffic`。测试用虚拟时钟和模拟 HTTP 响应验证调度、故障恢复、统计和取消，避免写入实验订单。

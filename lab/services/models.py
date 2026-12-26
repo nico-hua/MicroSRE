@@ -65,6 +65,11 @@ class DependencyError(Exception):
         self.dependency = dependency
         self.timeout = timeout
 
+    @property
+    def code(self) -> str:
+        """让响应、日志、指标和存储 Span 共用安全的直接依赖错误分类。"""
+        return "dependency_timeout" if self.timeout else "dependency_unavailable"
+
 
 class OrderStore(Protocol):
     """每次写入独立提交，不向 HTTP 调用方暴露事务或连接。"""
