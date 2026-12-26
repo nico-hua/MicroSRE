@@ -1,4 +1,4 @@
-"""在临时目录中验证模型配置加载、校验和脱敏。"""
+"""在临时目录中验证模型配置和调查轮数的加载、校验及脱敏。"""
 
 import os
 from pathlib import Path
@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from pydantic import AnyHttpUrl, SecretStr
 
-from microsre.config import LLMSettings, load_llm_settings
+from microsre.config import LLMSettings, load_llm_settings, resolve_max_steps
 from microsre.llm.exceptions import LLMConfigurationError
 
 
@@ -21,6 +21,39 @@ def isolate_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLM_BASE_URL", "https://system.invalid/v1")
     monkeypatch.setenv("LLM_MODEL", "system-model")
     monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "2.5")
+    monkeypatch.setenv("AGENT_MAX_STEPS", "42")
+
+
+def test_max_steps_defaults_without_system_fallback(tmp_path: Path) -> None:
+    """文件或字段缺失时均使用默认轮数，忽略系统变量。"""
+    assert resolve_max_steps() == 10
+    (tmp_path / ".env").write_text("LOG_LEVEL=INFO\n", encoding="utf-8")
+    assert resolve_max_steps() == 10
+
+
+def test_max_steps_are_independent_of_model_settings(tmp_path: Path) -> None:
+    """无需配置模型，命令行可覆盖文件中的轮数。"""
+    (tmp_path / ".env").write_text("AGENT_MAX_STEPS=3\n", encoding="utf-8-sig")
+    assert resolve_max_steps() == 3
+    assert resolve_max_steps(cli_value=1) == 1
+
+
+@pytest.mark.parametrize("cli_value", [0, -1, True])
+def test_invalid_cli_max_steps_do_not_fall_back(cli_value: int, tmp_path: Path) -> None:
+    """命令行已指定无效值时，不能悄悄使用文件配置。"""
+    (tmp_path / ".env").write_text("AGENT_MAX_STEPS=3\n", encoding="utf-8")
+    with pytest.raises(LLMConfigurationError, match="AGENT_MAX_STEPS"):
+        resolve_max_steps(cli_value)
+
+
+@pytest.mark.parametrize("value", ["", "0", "-1", "2.5", "private-marker", "${AGENT_MAX_STEPS}"])
+def test_invalid_dotenv_max_steps_can_be_overridden(tmp_path: Path, value: str) -> None:
+    """不展开变量或回显配置值，显式命令行参数可绕过文件中的错误。"""
+    (tmp_path / ".env").write_text(f"AGENT_MAX_STEPS={value}\n", encoding="utf-8")
+    with pytest.raises(LLMConfigurationError, match="AGENT_MAX_STEPS") as caught:
+        resolve_max_steps()
+    assert "private-marker" not in str(caught.value)
+    assert resolve_max_steps(2) == 2
 
 
 def test_only_current_dotenv_supplies_settings(tmp_path: Path) -> None:
@@ -30,6 +63,7 @@ def test_only_current_dotenv_supplies_settings(tmp_path: Path) -> None:
         "LLM_BASE_URL=http://localhost:8000/v1\n"
         "LLM_MODEL=file-model\n"
         "LLM_TIMEOUT_SECONDS=4\n"
+        "AGENT_MAX_STEPS=invalid\n"
         "LOG_LEVEL=INFO\n",
         encoding="utf-8",
     )
@@ -85,6 +119,10 @@ def test_invalid_dotenv_encoding_is_sanitized(tmp_path: Path) -> None:
     with pytest.raises(LLMConfigurationError) as caught:
         load_llm_settings()
     assert "offline-marker" not in str(caught.value)
+    with pytest.raises(LLMConfigurationError, match="AGENT_MAX_STEPS") as caught:
+        resolve_max_steps()
+    assert "offline-marker" not in str(caught.value)
+    assert resolve_max_steps(1) == 1
 
 
 @pytest.mark.parametrize(

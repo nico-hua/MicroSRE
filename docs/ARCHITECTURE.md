@@ -1,8 +1,27 @@
 # MicroSRE 架构
 
+## 从 CLI 发起问答
+
+[命令行入口](../src/microsre/cli.py)通过 Typer 根回调处理帮助和版本。只有执行 `ask` 才需要创建 `OpenAICompatibleClient`。
+
+1. `ask` 校验问题和选项，调用 [`resolve_max_steps`](../src/microsre/config.py) 确定最大轮数。优先采用 `--max-steps`，其次读取当前工作目录 `.env` 中的 `AGENT_MAX_STEPS`，两者均未指定时使用 10。轮数必须是正整数。
+2. 命令将客户端、[SRE 系统提示词](../src/microsre/prompts.py)和轮数上限传给 `AgentLoop`，调用 `run(question)`。普通问答不提供工具。指定 `--demo` 时，`create_demo_tools()` 提供三个只读工具。**演示工具读取本地模拟数据，问答仍会请求真实模型，可能产生费用。**
+3. `ask` 只把最终答案写入标准输出。演示提醒、调用记录和错误写入标准错误。若轮数耗尽仍无答案，命令提示调查未完成，不输出中间回答。
+
+启用 `--verbose` 或 `-v` 时，[展示模块](../src/microsre/display.py)在收到 `AgentResult` 后按轮回放脱敏记录，汇总模型与工具调用次数、总耗时和停止原因。每轮独立按 `tool_call_id` 匹配请求与结果，避免跨轮复用标识时发生误配。执行过程中不实时推送记录。
+
+## 演示调查的数据
+
+[演示工具](../src/microsre/tools/demo.py)把时钟固定在 `2026-01-01T12:00:00Z`，可查询 `gateway`、`order`、`payment` 和 `redis`。每个服务在 0、2、5、8、15 分钟前各有一组样本，最近 5 分钟的样本出现异常。
+
+- `query_logs` 返回日志，`query_metrics` 返回错误率和 P95 耗时。两者先按 `window_minutes` 回溯 1 至 60 分钟（含起点），再按时间倒序取至多 `limit` 条（1 至 100）。两项参数都默认为 10。
+- `get_service_status` 只需服务名，返回固定演示时刻的状态和探测详情。
+
+沿同一 `trace_id` 可以从网关的订单请求错误，追到订单服务收到的支付错误，再查到支付日志中的 `Redis connection refused`。Redis 数据来自独立的客户端连接探测，只能按时间关联。连接被立即拒绝时，探测耗时很短也可能伴随 100% 的失败率。这些样本无法说明 Redis 为何拒绝连接。
+
 ## Agent Loop 执行流程
 
-`AgentLoop(llm, tools=(), *, max_steps=10, system_prompt=None)` 接收模型客户端和可用工具，按同步方式执行。每次调用 `run(question)` 都新建消息历史和计数器。CLI 只提供帮助和版本查询，不启动调查。
+`AgentLoop(llm, tools=(), *, max_steps=10, system_prompt=None)` 接收模型客户端和可用工具，按同步方式执行。每次调用 `run(question)` 都新建消息历史和计数器。
 
 - [消息模型](../src/microsre/agent/messages.py)使用 Pydantic v2 校验角色和内容。同一条助手消息中的调用标识必须唯一。
 - [执行循环](../src/microsre/agent/loop.py)通过两个 Protocol（按方法和属性约定接口）调用[模型](../src/microsre/llm/base.py)和[工具](../src/microsre/tools/base.py)。构造时拒绝同名工具，按名称查找具体实现。
@@ -37,7 +56,7 @@ flowchart TD
 
 [OpenAICompatibleClient](../src/microsre/llm/openai_compatible.py) 实现 `LLMClient.chat`。用 `AgentLoop(llm=client)` 进行文本问答，用 `AgentLoop(llm=client, tools=[tool])` 提供工具。Function Calling 允许模型提出结构化调用请求，工具的查找、参数校验和串行执行仍由 `AgentLoop` 负责。
 
-构造客户端时，[配置模块](../src/microsre/config.py)才从工作目录的 `.env` 读取四个模型配置项。`LLMSettings` 禁用变量插值，系统变量无法覆盖或补齐字段。密钥用 `SecretStr` 保存，仅在初始化 SDK 时提取。导入模块、启动 CLI 和使用 `FakeLLM` 均不加载配置。
+构造客户端时，[配置模块](../src/microsre/config.py)才从工作目录的 `.env` 读取四个模型配置项。`LLMSettings` 禁用变量插值，系统变量无法覆盖或补齐字段。密钥用 `SecretStr` 保存，仅在初始化 SDK 时提取。导入模块、查看 CLI 帮助和版本、直接使用 `FakeLLM` 均不加载模型配置。
 
 客户端在 `chat` 中调用[协议转换模块](../src/microsre/llm/openai_protocol.py)构造请求并解析回复。请求通过校验后，客户端复用同步 SDK 实例调用一次 `chat.completions.create`。`stream=False` 关闭流式输出，`max_retries=0` 关闭 SDK 重试。退出 `with` 时关闭连接池。
 
@@ -84,11 +103,12 @@ sequenceDiagram
 
 循环只将补齐默认值的参数传给本地工具。上例中模型只指定了 `service`，所以第二轮历史中的原始请求仍不含 `limit`。参数严格按类型校验，拒绝未声明的字段。参数错误只返回字段路径和错误类型，执行异常只返回异常类型。循环不自动重试模型请求。
 
-[循环离线测试](../tests/test_agent_loop.py)直接注入 [FakeLLM 和 FakeTool](../tests/fakes.py)，由 `FakeLLM` 根据第二轮实际收到的日志决定回复。测试核对内部消息中的调用标识 `pay-7` 和对应的 Redis 日志。客户端测试还会核对第二轮 HTTP 请求中的调用标识和工具结果。两项测试均可在仓库根目录离线运行。
+[循环离线测试](../tests/test_agent_loop.py)直接注入 [FakeLLM 和 FakeTool](../tests/fakes.py)，由 `FakeLLM` 根据第二轮实际收到的日志决定回复。测试核对内部消息中的调用标识 `pay-7` 和对应的 Redis 日志。客户端测试还会核对第二轮 HTTP 请求中的调用标识和工具结果。第三项测试从 `ask --demo` 进入，用本地演示工具和模拟 HTTP 响应验证整个流程。三项测试均可在仓库根目录离线运行。
 
 ```powershell
 python -m pytest -v tests/test_agent_loop.py::test_payment_diagnosis_uses_log_returned_to_model
 python -m pytest -v tests/test_openai_compatible.py::test_payment_investigation_with_function_calling
+python -m pytest -v tests/test_openai_compatible.py::test_cli_demo_investigates_payment_via_sdk
 ```
 
 [真实模型集成测试](../tests/integration/test_llm_live.py)分别验证文本问答和工具调用，日志查询仍使用本地 `FakeTool`。两项测试默认跳过，只有显式传入 `--run-llm-live` 才会启用。配置和使用示例见 [README](../README.md#模型配置与文本问答)。

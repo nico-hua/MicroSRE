@@ -11,7 +11,9 @@ from pathlib import Path
 
 import httpx
 import pytest
+from typer.testing import CliRunner
 
+from microsre import cli
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
 from microsre.llm.exceptions import (
@@ -323,6 +325,53 @@ def test_payment_investigation_with_function_calling() -> None:
     assert (result.model_call_count, result.tool_call_count) == (2, 1)
     assert result.final_answer == "支付服务连接 Redis 被拒绝，需核查实例状态。"
     assert result.stop_reason == "final_answer"
+
+
+def test_cli_demo_investigates_payment_via_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """从 CLI 发起调查，验证演示工具的实际日志经 SDK 回填后才得到诊断。"""
+    question = "支付服务为什么出现错误？"
+    call = function_call("demo-7", '{"service":"payment"}')
+    diagnosis = "支付服务连接 Redis 被拒绝，建议核查 Redis 实例状态。"
+
+    def investigate(request: httpx.Request) -> httpx.Response:
+        """只有同一请求的成功结果含有支付日志证据时才给出诊断。"""
+        last = json.loads(request.content)["messages"][-1]
+        if last["role"] == "user":
+            return completion(
+                {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
+            )
+        feedback = json.loads(last["content"])
+        matched = (
+            last["role"] == "tool"
+            and last["tool_call_id"] == feedback["tool_call_id"] == "demo-7"
+            and feedback["status"] == "success"
+            and "Redis connection refused" in json.dumps(feedback["result"])
+        )
+        return completion({"role": "assistant", "content": diagnosis if matched else "证据不足。"})
+
+    api = MockAPI(investigate)
+    monkeypatch.setattr(
+        cli, "OpenAICompatibleClient", lambda: OpenAICompatibleClient(transport=api.transport)
+    )
+    args = ["ask", question, "--demo", "--verbose", "--max-steps", "5"]
+    result = CliRunner().invoke(cli.app, args)
+
+    assert result.exit_code == 0, result.output
+    first, second = [json.loads(request.content) for request in api.requests]
+    system, user = first["messages"]
+    assert system["role"] == "system"
+    assert any("\u4e00" <= char <= "\u9fff" for char in system["content"])
+    assert user == {"role": "user", "content": question}
+    assert {item["function"]["name"] for item in first["tools"]} == {
+        "query_logs",
+        "query_metrics",
+        "get_service_status",
+    }
+    assert second["messages"][-2]["tool_calls"] == [call]
+    assert diagnosis in result.output
+    assert "query_logs" in result.output
+    assert MARKER not in result.output
+    assert "authorization" not in result.output.lower()
 
 
 def test_multiple_calls_keep_text_and_send_each_error_to_model() -> None:

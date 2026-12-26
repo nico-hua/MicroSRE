@@ -1,4 +1,4 @@
-"""按需读取模型配置，导入模块时不访问凭据。"""
+"""按需读取模型配置和调查轮数，导入模块时不访问凭据。"""
 
 from typing import Annotated
 
@@ -22,6 +22,26 @@ from pydantic_settings import (
 from microsre.llm.exceptions import LLMConfigurationError
 
 
+def _read_dotenv() -> dict[str, str | None]:
+    """只读取当前目录的配置文件，禁用可能引入系统变量的插值。"""
+    return dotenv_values(".env", encoding="utf-8-sig", interpolate=False)
+
+
+def resolve_max_steps(cli_value: int | None = None) -> int:
+    """优先采用命令行轮数，未指定时读取 .env，缺省为 10 轮。"""
+    steps = cli_value
+    if steps is None:
+        try:
+            value = _read_dotenv().get("AGENT_MAX_STEPS", "10")
+            steps = int(value) if value and value.isdecimal() else None
+        except (OSError, ValueError):
+            raise LLMConfigurationError("无法读取 AGENT_MAX_STEPS，请检查 .env 文件") from None
+
+    if type(steps) is not int or steps < 1:
+        raise LLMConfigurationError("AGENT_MAX_STEPS 必须是正整数")
+    return steps
+
+
 class LLMSettings(BaseSettings):
     """模型配置仅来自当前工作目录的 .env。"""
 
@@ -42,8 +62,7 @@ class LLMSettings(BaseSettings):
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         """仅向设置模型提供文件中声明的 LLM 字段，不允许环境变量补缺。"""
-        # 默认的 dotenv 插值会间接读取进程环境，必须在解析文件时禁用。
-        values = dotenv_values(".env", encoding="utf-8-sig", interpolate=False)
+        values = _read_dotenv()
         fields = {}
         for name in settings_cls.model_fields:
             key = f"LLM_{name.upper()}"
