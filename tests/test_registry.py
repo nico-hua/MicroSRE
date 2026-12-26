@@ -5,9 +5,12 @@ from unittest.mock import patch
 import pytest
 from pydantic import Field, RootModel
 
+from microsre.agent.loop import AgentLoop
+from microsre.agent.messages import Message, ToolCall
+from microsre.agent.stats import ExecutionStats
 from microsre.tools.base import DEFAULT_TOOL_TIMEOUT_SECONDS, describe_tool
 from microsre.tools.registry import RegisteredTool, ToolRegistry
-from tests.fakes import FakeTool, LogQuery
+from tests.fakes import FakeClock, FakeLLM, FakeTool, LogQuery
 
 
 def test_empty_registry_and_unknown_lookup() -> None:
@@ -155,3 +158,61 @@ def test_instances_have_independent_tools() -> None:
     assert right_entry is not None and right_entry.tool is second
     assert right.get("extra") is None
     assert right.list_names() == [second.name]
+
+
+def test_injected_registry_reuses_definitions_and_isolates_each_run() -> None:
+    """同一注册器跨调查复用工具和 Schema，每次调查都可重新执行三次相同查询。"""
+    tool = FakeTool({"order": "OK"})
+    calls = [
+        ToolCall(tool_call_id=str(i), name=tool.name, arguments={"service": "order"})
+        for i in range(4)
+    ]
+    batch = Message(role="assistant", tool_calls=calls)
+    llm = FakeLLM(batch, batch)
+    with patch.object(LogQuery, "model_json_schema", wraps=LogQuery.model_json_schema) as build:
+        registry = ToolRegistry([tool])
+        agent = AgentLoop(llm, registry=registry, max_steps=1)
+        first = agent.run("第一次")
+        second = agent.run("第二次")
+        build.assert_called_once()
+    assert len(tool.calls) == 6
+    assert first.stats is not second.stats
+    for result in (first, second):
+        assert (result.stats.tool_call_count, result.stats.tool_execution_count) == (4, 3)
+        feedback = [m.tool_result for m in result.messages if m.tool_result]
+        assert [item.tool_call_id for item in feedback] == ["0", "1", "2", "3"]
+        assert [item.error_code for item in feedback] == [None, None, None, "duplicate_call"]
+    assert llm.tools[0] == llm.tools[1] == registry.get_definitions()
+
+
+def test_run_clocks_and_statistics_do_not_overwrite_one_another() -> None:
+    """从同一注册器创建两个调查，交错执行时只有第一个时钟走到超时。"""
+    first_clock, second_clock = FakeClock(), FakeClock()
+
+    class SlowLog(FakeTool):
+        """仅推进第一项调查使用的时钟。"""
+
+        def execute(self, arguments: dict[str, object]) -> str:
+            """模拟查询耗尽默认超时。"""
+            first_clock.sleep(30)
+            return "OK"
+
+    registry = ToolRegistry([SlowLog({})])
+    first_stats, second_stats = ExecutionStats(), ExecutionStats()
+    first = registry.for_run(first_stats, clock=first_clock)
+    second = registry.for_run(second_stats, clock=second_clock)
+    call = ToolCall(tool_call_id="a", name="query_logs", arguments={"service": "order"})
+    assert first.execute(call).error_code == "tool_timeout"
+    assert second.execute(call).result == "OK"
+    assert first.execute(call).error_code == "tool_timeout"
+    assert first_stats.tool_call_count == first_stats.tool_execution_count == 2
+    assert second_stats.tool_call_count == second_stats.tool_execution_count == 1
+
+
+@pytest.mark.parametrize("tools", [[], [FakeTool({})]])
+def test_explicit_tools_and_registry_cannot_silently_override_each_other(
+    tools: list[FakeTool],
+) -> None:
+    """两种注入方式同时指定时应在模型请求前报告冲突。"""
+    with pytest.raises(ValueError, match="registry"):
+        AgentLoop(FakeLLM(), tools=tools, registry=ToolRegistry())

@@ -7,7 +7,6 @@ from pydantic import JsonValue, field_validator
 
 from microsre.agent.messages import ToolCall, ToolResult
 from microsre.agent.stats import ExecutionStats
-from microsre.tools.executor import ToolExecutor
 from microsre.tools.registry import ToolRegistry
 from tests.fakes import FakeClock, FakeTool, LogQuery
 
@@ -35,11 +34,11 @@ def test_success_uses_defaults_without_mutating_nested_arguments() -> None:
     tool = FakeTool({"payment": "OK"})
     tool.parameters = TaggedQuery
     stats = ExecutionStats()
-    executor = ToolExecutor(ToolRegistry([tool]), stats)
+    session = ToolRegistry([tool], stats=stats)
     call = log_call("log-1", service="payment", tags=["test"])
     original = call.model_copy(deep=True)
 
-    result = executor.execute(call)
+    result = session.execute(call)
 
     assert result == ToolResult(tool_call_id="log-1", status="success", result="OK")
     assert tool.calls == [{"service": "payment", "limit": 10, "tags": ["test", "validated"]}]
@@ -50,8 +49,8 @@ def test_success_uses_defaults_without_mutating_nested_arguments() -> None:
 def test_unknown_tool_only_counts_as_request() -> None:
     """工具未注册时原样关联调用 ID，不回显参数。"""
     stats = ExecutionStats()
-    executor = ToolExecutor(ToolRegistry(), stats)
-    result = executor.execute(log_call("missing", service="private-marker"))
+    session = ToolRegistry(stats=stats)
+    result = session.execute(log_call("missing", service="private-marker"))
     assert result.tool_call_id == "missing" and result.error_code == "unknown_tool"
     assert "private-marker" not in result.model_dump_json()
     assert (stats.tool_call_count, stats.tool_execution_count) == (1, 0)
@@ -71,8 +70,8 @@ def test_invalid_arguments_never_reach_tool(arguments: dict[str, JsonValue]) -> 
     """严格拒绝缺字段、类型错误、越界和额外参数。"""
     tool = FakeTool({})
     stats = ExecutionStats()
-    executor = ToolExecutor(ToolRegistry([tool]), stats)
-    result = executor.execute(log_call("bad", **arguments))
+    session = ToolRegistry([tool], stats=stats)
+    result = session.execute(log_call("bad", **arguments))
     assert result.status == "error" and result.error_code == "invalid_arguments"
     assert result.tool_call_id == "bad" and "private-marker" not in result.model_dump_json()
     assert not tool.calls
@@ -102,8 +101,8 @@ def test_validator_errors_are_sanitized_before_execution(error: type[Exception],
     tool = FakeTool({})
     tool.parameters = BrokenQuery
     stats = ExecutionStats()
-    executor = ToolExecutor(ToolRegistry([tool]), stats)
-    result = executor.execute(log_call("validator", service="private-marker"))
+    session = ToolRegistry([tool], stats=stats)
+    result = session.execute(log_call("validator", service="private-marker"))
     assert result.tool_call_id == "validator" and result.error_code == code
     assert (
         result.error
@@ -118,9 +117,9 @@ def test_failed_tool_does_not_block_the_next_request() -> None:
     """进入工具后抛错计入执行次数，后续请求仍然成功。"""
     tool = FakeTool({"payment": RuntimeError("private-marker"), "order": "OK"})
     stats = ExecutionStats()
-    executor = ToolExecutor(ToolRegistry([tool]), stats)
-    failed = executor.execute(log_call("fail", service="payment"))
-    success = executor.execute(log_call("next", service="order"))
+    session = ToolRegistry([tool], stats=stats)
+    failed = session.execute(log_call("fail", service="payment"))
+    success = session.execute(log_call("next", service="order"))
     assert failed.tool_call_id == "fail" and failed.error_code == "execution_error"
     assert failed.error and "private-marker" not in failed.error
     assert success == ToolResult(tool_call_id="next", status="success", result="OK")
@@ -131,14 +130,14 @@ def test_three_timeouts_then_duplicate_keep_all_ids_and_counts() -> None:
     """补齐默认值、忽略键顺序与调用 ID 后，前三次超时，第四次只回填重复错误。"""
     tool = FakeTool({"payment": TimeoutError("private-marker")})
     stats = ExecutionStats()
-    executor = ToolExecutor(ToolRegistry([tool]), stats)
+    session = ToolRegistry([tool], stats=stats)
     calls = [
         log_call("a", service="payment"),
         log_call("b", limit=10, service="payment"),
         log_call("c", service="payment", limit=10),
         log_call("d", service="payment"),
     ]
-    results = [executor.execute(call) for call in calls]
+    results = [session.execute(call) for call in calls]
 
     assert [(r.tool_call_id, r.error_code) for r in results] == [
         ("a", "tool_timeout"),
@@ -151,14 +150,14 @@ def test_three_timeouts_then_duplicate_keep_all_ids_and_counts() -> None:
     assert stats.tool_execution_count == len(tool.calls) == 3
 
 
-def test_duplicate_state_is_local_to_executor_and_resets_on_change() -> None:
-    """共用注册中心的执行器独立判重，修改参数或更换工具后重新计数。"""
+def test_duplicate_state_is_local_to_run_and_resets_on_change() -> None:
+    """复用注册记录的调查独立判重，修改参数或更换工具后重新计数。"""
     logs = FakeTool({"order": "OK"})
     other = FakeTool({"order": "other"}, name="other")
     registry = ToolRegistry([logs, other])
     first_stats, second_stats = ExecutionStats(), ExecutionStats()
-    first = ToolExecutor(registry, first_stats)
-    second = ToolExecutor(registry, second_stats)
+    first = registry.for_run(first_stats)
+    second = registry.for_run(second_stats)
     call = log_call("same", service="order")
 
     for _ in range(3):
@@ -191,11 +190,11 @@ def test_default_timeout_discards_late_data_and_errors(late: str | Exception) ->
 
     tool = SlowTool({"payment": late, "order": "OK"})
     stats = ExecutionStats()
-    executor = ToolExecutor(ToolRegistry([tool]), stats, clock=clock)
-    result = executor.execute(log_call("slow", service="payment"))
+    session = ToolRegistry([tool], stats=stats, clock=clock)
+    result = session.execute(log_call("slow", service="payment"))
     assert result.tool_call_id == "slow" and result.error_code == "tool_timeout"
     assert result.result is None and "private-marker" not in result.model_dump_json()
-    assert executor.execute(log_call("fast", service="order")).result == "OK"
+    assert session.execute(log_call("fast", service="order")).result == "OK"
     assert stats.tool_execution_count == len(tool.calls) == 2
 
 
@@ -230,9 +229,9 @@ def test_timeout_aware_tool_uses_registered_timeout_after_validation() -> None:
     registry = ToolRegistry([tool])
     tool.timeout_seconds = 60.0
     stats = ExecutionStats()
-    executor = ToolExecutor(registry=registry, stats=stats, clock=clock)
-    assert executor.execute(log_call("fast", service="order")).result == "OK"
-    late = executor.execute(log_call("slow", service="payment"))
+    session = registry.for_run(stats, clock=clock)
+    assert session.execute(log_call("fast", service="order")).result == "OK"
+    late = session.execute(log_call("slow", service="payment"))
     assert late.error_code == "tool_timeout" and late.result is None
     assert received == [2.5, 2.5]
     assert stats.tool_call_count == stats.tool_execution_count == 2
@@ -249,7 +248,7 @@ def test_keyboard_interrupt_propagates() -> None:
             raise KeyboardInterrupt
 
     stats = ExecutionStats()
-    executor = ToolExecutor(ToolRegistry([InterruptedTool({})]), stats)
+    session = ToolRegistry([InterruptedTool({})], stats=stats)
     with pytest.raises(KeyboardInterrupt):
-        executor.execute(log_call("interrupt", service="order"))
+        session.execute(log_call("interrupt", service="order"))
     assert stats.tool_call_count == stats.tool_execution_count == 1

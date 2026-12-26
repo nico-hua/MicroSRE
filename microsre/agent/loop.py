@@ -9,7 +9,6 @@ from microsre.agent.stats import ExecutionStats
 from microsre.llm.base import LLMClient
 from microsre.llm.exceptions import LLMError
 from microsre.tools.base import Tool
-from microsre.tools.executor import ToolExecutor
 from microsre.tools.registry import ToolRegistry
 
 
@@ -19,15 +18,18 @@ class AgentLoop:
     def __init__(
         self,
         llm: LLMClient,
-        tools: Sequence[Tool] = (),
+        tools: Sequence[Tool] | None = None,
         *,
+        registry: ToolRegistry | None = None,
         max_steps: int = 10,
         max_retries: int = 2,
         system_prompt: str | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        """设定模型轮数和每轮额外重试次数，时钟和等待函数均以秒为单位。"""
+        """注入工具序列或已装配的注册器，时钟和等待函数均以秒为单位。"""
+        if registry is not None and tools is not None:
+            raise ValueError("不能同时指定 tools 和 registry")
         if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
             raise ValueError("max_steps 必须为正整数")
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
@@ -38,14 +40,13 @@ class AgentLoop:
         self._clock = clock
         self._sleep = sleep
         self._system_prompt = system_prompt
-        self._registry = ToolRegistry(tools)
+        self._registry = registry if registry is not None else ToolRegistry(tools or ())
 
     def run(self, question: str) -> AgentResult:
         """运行一次调查，最后一轮也完整回填所有工具结果。"""
         started = self._clock()
         stats = ExecutionStats()
-        # 每次调查复用注册中心，执行器只在本次调查的各轮之间共享。
-        executor = ToolExecutor(self._registry, stats, clock=self._clock)
+        registry = self._registry.for_run(stats, clock=self._clock)
         messages: list[Message] = []
         if self._system_prompt is not None:
             messages.append(Message(role="system", content=self._system_prompt))
@@ -54,7 +55,7 @@ class AgentLoop:
         final_answer = None
         for _ in range(self._max_steps):
             stats.model_call_count += 1
-            assistant = self._request_model(messages, stats)
+            assistant = self._request_model(messages, stats, registry)
             if assistant.role != "assistant":
                 raise ValueError("模型必须返回 assistant 消息")
             messages.append(assistant)
@@ -64,7 +65,7 @@ class AgentLoop:
                 break
 
             for call in assistant.tool_calls:
-                result = executor.execute(call)
+                result = registry.execute(call)
                 messages.append(Message(role="tool", tool_result=result))
 
         stats.elapsed_seconds = self._clock() - started
@@ -77,14 +78,16 @@ class AgentLoop:
             stats=stats,
         )
 
-    def _request_model(self, messages: list[Message], stats: ExecutionStats) -> Message:
+    def _request_model(
+        self, messages: list[Message], stats: ExecutionStats, registry: ToolRegistry
+    ) -> Message:
         """仅重试本轮请求，不重复追加助手消息或执行上一轮工具。"""
         attempt = 0
         delay = 1.0
         while True:
             # 每次尝试使用独立副本，避免客户端修改历史或后续请求中的工具定义。
             history = deepcopy(messages)
-            definitions = self._registry.get_definitions()
+            definitions = registry.get_definitions()
             stats.model_request_count += 1
             if attempt:
                 stats.retry_count += 1

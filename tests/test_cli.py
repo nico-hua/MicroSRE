@@ -21,6 +21,7 @@ from tests.fakes import FakeClock, FakeLLM
 
 # 包级 app 是 Typer 应用，替换依赖时必须定位到定义命令的模块。
 cli = import_module("microsre.cli.app")
+BUILTIN_NAMES = ["get_current_time", "query_logs", "query_metrics", "get_service_status"]
 
 
 def write_model_config(tmp_path: Path, extra: str = "") -> None:
@@ -71,6 +72,7 @@ def test_help_describes_project_and_version_option() -> None:
     assert "故障诊断" in result.output
     assert "--version" in result.output
     assert "ask" in result.output
+    assert "tools" in result.output
 
 
 def test_no_arguments_shows_help() -> None:
@@ -123,19 +125,78 @@ def test_namespace_and_module_entrypoint() -> None:
     assert import_module("microsre.__main__").app is app
 
 
-def test_help_and_version_never_create_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    """帮助和版本不加载模型配置，子命令帮助说明演示仍会调用真实模型。"""
+def test_help_and_version_never_create_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """帮助和版本不加载模型配置，工具配置损坏时仍可使用。"""
+    (tmp_path / "tools.toml").write_text("[tools", encoding="utf-8")
     factory = MagicMock(side_effect=AssertionError("不应初始化客户端"))
     loader = MagicMock(side_effect=AssertionError("不应加载模型配置"))
     monkeypatch.setattr(cli, "load_llm_settings", loader)
     monkeypatch.setattr(cli, "OpenAICompatibleClient", factory)
-    for args in ([], ["--version"], ["--help"], ["ask", "--help"]):
+    for args in ([], ["--version"], ["--help"], ["tools", "list", "--help"], ["ask", "--help"]):
         result = CliRunner().invoke(app, args)
         assert result.exit_code == 0
-    for option in ("--demo", "--verbose", "-v", "--max-steps", "真实模型"):
+    for option in ("--verbose", "-v", "--max-steps"):
         assert option in result.output
     factory.assert_not_called()
     loader.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("config", "names"),
+    [
+        (None, BUILTIN_NAMES),
+        ("[tools]", BUILTIN_NAMES),
+        ('[tools]\nbuiltin = ["get_current_time"]', ["get_current_time"]),
+        ('[tools]\nbuiltin = ["get_service_status"]', ["get_service_status"]),
+        (
+            '[tools]\nbuiltin = ["query_logs", "get_current_time"]',
+            ["query_logs", "get_current_time"],
+        ),
+        ("[tools]\nbuiltin = []", []),
+    ],
+)
+def test_tools_list_respects_config_without_model(
+    config: str | None, names: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """列出工具时无需模型配置，按注册顺序展示名称和说明。"""
+    directory = tmp_path / "without-model"
+    directory.mkdir()
+    monkeypatch.chdir(directory)
+    if config is not None:
+        (directory / "tools.toml").write_text(config, encoding="utf-8")
+    factory = MagicMock(side_effect=AssertionError("列出工具无需创建模型客户端"))
+    monkeypatch.setattr(cli, "OpenAICompatibleClient", factory)
+    reader = MagicMock(side_effect=AssertionError("列出工具不应读取 .env"))
+    monkeypatch.setattr("microsre.config.loader.dotenv_values", reader)
+    result = CliRunner().invoke(app, ["tools", "list"])
+
+    assert result.exit_code == 0, result.output
+    factory.assert_not_called()
+    reader.assert_not_called()
+    if not names:
+        assert result.stdout.strip() == "未启用任何工具。"
+        return
+    shown = [name for name in BUILTIN_NAMES if name in result.stdout]
+    assert sorted(shown, key=result.stdout.index) == names
+    assert ("模拟" in result.stdout) == bool(set(names) - {"get_current_time"})
+    assert ("UTC" in result.stdout) == ("get_current_time" in names)
+
+
+@pytest.mark.parametrize("args", [["ask", "支付异常"], ["tools", "list"]])
+def test_invalid_tools_config_fails_before_dotenv(
+    args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """工具配置无效时，两条命令都应先提示文件名，不读取凭据。"""
+    (tmp_path / "tools.toml").write_text('[tools]\nbuiltin = ["unknown_tool"]', encoding="utf-8")
+    reader = MagicMock(side_effect=AssertionError("不应读取 .env"))
+    monkeypatch.setattr("microsre.config.loader.dotenv_values", reader)
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == 2 and not result.stdout
+    assert "tools.toml" in result.stderr
+    reader.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -163,8 +224,9 @@ def test_invalid_ask_fails_before_opening_client(
     factory.assert_not_called()
 
 
-def test_ask_injects_prompt_without_tools(monkeypatch: pytest.MonkeyPatch) -> None:
-    """普通问答只显示答案，不传入演示工具或额外调查记录。"""
+def test_ask_injects_prompt_without_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """显式关闭全部工具后仍传入系统提示，默认只显示答案。"""
+    (tmp_path / "tools.toml").write_text("[tools]\nbuiltin = []", encoding="utf-8")
     answer = "微服务可以按业务边界独立部署。"
     model = FakeLLM(Message(role="assistant", content=answer))
     client = use_model(monkeypatch, model)
@@ -181,8 +243,10 @@ def test_ask_injects_prompt_without_tools(monkeypatch: pytest.MonkeyPatch) -> No
     client.__exit__.assert_called_once()
 
 
-def test_demo_tools_do_not_leak_into_the_next_ask(monkeypatch: pytest.MonkeyPatch) -> None:
-    """同进程先调查再普通问答，后者不创建演示工具集，也不继承工具或历史。"""
+def test_ask_reloads_tools_without_leaking_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同进程修改配置后再次提问，不继承先前的工具或历史。"""
     request = Message(
         role="assistant",
         tool_calls=[
@@ -198,38 +262,41 @@ def test_demo_tools_do_not_leak_into_the_next_ask(monkeypatch: pytest.MonkeyPatc
     )
     use_model(monkeypatch, model)
     runner = CliRunner()
-    demo = runner.invoke(app, ["ask", "排查 Redis", "--demo"])
-    assert demo.exit_code == 0 and "模拟数据" in demo.stderr
-    assert [item["name"] for item in model.tools[0]] == [
-        "query_logs",
-        "query_metrics",
-        "get_service_status",
-    ]
+    investigation = runner.invoke(app, ["ask", "排查 Redis"])
+    assert investigation.exit_code == 0 and investigation.stdout.strip() == "已检查 Redis。"
+    assert [item["name"] for item in model.tools[0]] == BUILTIN_NAMES
     assert model.tools[1] == model.tools[0]
     result = model.histories[1][-1].tool_result
     assert result and result.tool_call_id == "probe" and result.status == "success"
 
-    def unexpected_demo() -> None:
-        """普通问答连演示数据源也不应初始化。"""
-        pytest.fail("普通问答创建了演示工具集")
-
-    monkeypatch.setattr(cli, "DemoToolset", unexpected_demo)
+    (tmp_path / "tools.toml").write_text("[tools]\nbuiltin = []", encoding="utf-8")
     plain = runner.invoke(app, ["ask", "什么是微服务？"])
     assert plain.exit_code == 0 and plain.stdout.strip() == "这是普通回答。"
     assert not plain.stderr and model.tools[2] == []
     system, user = model.histories[2]
-    assert system.content and "模拟数据" not in system.content
+    assert system.role == "system" and system.content
     assert user == Message(role="user", content="什么是微服务？")
 
 
-def test_demo_notice_is_independent_of_verbose(monkeypatch: pytest.MonkeyPatch) -> None:
-    """模型直接回答时也提醒演示会调用真实模型，默认不输出执行统计。"""
-    model = FakeLLM(Message(role="assistant", content="请补充异常发生时间。"))
+def test_ask_uses_selected_tools_in_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """选用部分工具时保留配置顺序，当前时间来自系统时钟，默认不输出执行统计。"""
+    (tmp_path / "tools.toml").write_text(
+        '[tools]\nbuiltin = ["query_metrics", "get_current_time"]', encoding="utf-8"
+    )
+    call = ToolCall(tool_call_id="now", name="get_current_time")
+    model = FakeLLM(
+        Message(role="assistant", tool_calls=[call]),
+        Message(role="assistant", content="已获取当前时间。"),
+    )
     use_model(monkeypatch, model)
-    result = CliRunner().invoke(app, ["ask", "排查订单服务异常", "--demo"])
+    result = CliRunner().invoke(app, ["ask", "现在几点？"])
     assert result.exit_code == 0
-    assert result.stdout.strip() == "请补充异常发生时间。"
-    assert "模拟数据" in result.stderr and "真实模型" in result.stderr
+    assert result.stdout.strip() == "已获取当前时间。"
+    assert [tool["name"] for tool in model.tools[0]] == ["query_metrics", "get_current_time"]
+    feedback = model.histories[1][-1].tool_result
+    assert feedback and feedback.status == "success" and feedback.tool_call_id == "now"
+    assert isinstance(feedback.result, dict) and feedback.result["source"] == "system_clock"
+    assert feedback.result["iso8601"] and "unix_timestamp" in feedback.result
     assert "调用次数" not in result.output
 
 
@@ -243,7 +310,7 @@ def test_reasoning_alone_is_not_an_answer(monkeypatch: pytest.MonkeyPatch) -> No
     assert "响应无效" in result.stderr
 
 
-def test_demo_follows_the_evidence_and_shows_only_safe_activity(
+def test_ask_follows_the_evidence_and_shows_only_safe_activity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """从订单日志追查支付依赖，记录调用顺序、错误和统计，隐藏模型中间文本。"""
@@ -284,17 +351,14 @@ def test_demo_follows_the_evidence_and_shows_only_safe_activity(
 
     model = FakeLLM(first, follow_order, diagnose)
     use_model(monkeypatch, model)
-    result = CliRunner().invoke(app, ["ask", "排查订单", "--demo", "-v"])
+    result = CliRunner().invoke(app, ["ask", "排查订单", "-v"])
     assert result.exit_code == 0, result.exception
     assert result.stdout.strip() == "支付连接 Redis 被拒绝，订单请求受影响。"
     assert len(model.histories) == 3
-    assert all(
-        {t["name"] for t in tools} == {"query_logs", "query_metrics", "get_service_status"}
-        for tools in model.tools
-    )
-    assert "模拟" in (model.histories[0][0].content or "")
+    assert all([t["name"] for t in tools] == BUILTIN_NAMES for tools in model.tools)
+    prompt = model.histories[0][0].content
+    assert prompt and "模拟" in prompt and "source" in prompt and "as_of" in prompt
     trace = result.stderr
-    assert "模拟数据" in trace and "真实模型" in trace
     assert (
         trace.index("query_logs") < trace.index("query_metrics") < trace.index("get_service_status")
     )
@@ -333,7 +397,7 @@ def test_max_steps_stops_without_exposing_partial_answer(
     request = Message(role="assistant", content="中间回答", tool_calls=[call])
     model = FakeLLM(*([request] * expected))
     client = use_model(monkeypatch, model)
-    result = CliRunner().invoke(app, ["ask", "排查", "--demo", "--verbose", *options])
+    result = CliRunner().invoke(app, ["ask", "排查", "--verbose", *options])
     assert result.exit_code == 3 and not result.stdout
     assert len(model.histories) == expected
     assert "调查未完成" in result.stderr and "max_steps" in result.stderr
@@ -405,7 +469,7 @@ def test_old_limits_do_not_interrupt_investigation(
         )
 
     use_model(monkeypatch, FakeLLM(message, answer))
-    result = CliRunner().invoke(app, ["ask", "排查", "--demo", "-v"])
+    result = CliRunner().invoke(app, ["ask", "排查", "-v"])
     assert result.exit_code == 0 and result.stdout.strip() == "调查结果"
     assert "停止原因 final_answer" in result.stderr and "中间回答" not in result.output
     assert "工具执行次数 2" in result.stderr and "总耗时 180.00 秒" in result.stderr

@@ -478,10 +478,10 @@ def test_payment_investigation_with_function_calling() -> None:
     assert result.stop_reason == "final_answer"
 
 
-def test_cli_demo_investigates_payment_via_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
-    """从 CLI 发起调查，验证演示工具的实际日志经 SDK 回填后才得到诊断。"""
+def test_cli_investigates_payment_via_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """从 CLI 发起调查，验证内置日志工具的模拟证据经 SDK 回填后才得到诊断。"""
     question = "支付服务为什么出现错误？"
-    call = function_call("demo-7", '{"service":"payment"}')
+    call = function_call("log-7", '{"service":"payment"}')
     diagnosis = "支付服务连接 Redis 被拒绝，建议核查 Redis 实例状态。"
 
     def investigate(request: httpx.Request) -> httpx.Response:
@@ -492,11 +492,15 @@ def test_cli_demo_investigates_payment_via_sdk(monkeypatch: pytest.MonkeyPatch) 
                 {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
             )
         feedback = json.loads(last["content"])
+        logs = feedback["result"]
         matched = (
             last["role"] == "tool"
-            and last["tool_call_id"] == feedback["tool_call_id"] == "demo-7"
+            and last["tool_call_id"] == feedback["tool_call_id"] == "log-7"
             and feedback["status"] == "success"
-            and "Redis connection refused" in json.dumps(feedback["result"])
+            and isinstance(logs, dict)
+            and logs.get("source") == "simulated"
+            and logs.get("as_of") == "2026-01-01T12:00:00Z"
+            and "Redis connection refused" in json.dumps(logs)
         )
         return completion({"role": "assistant", "content": diagnosis if matched else "证据不足。"})
 
@@ -508,7 +512,7 @@ def test_cli_demo_investigates_payment_via_sdk(monkeypatch: pytest.MonkeyPatch) 
         return OpenAICompatibleClient(settings=settings, transport=api.transport)
 
     monkeypatch.setattr(cli, "OpenAICompatibleClient", offline_client)
-    args = ["ask", question, "--demo", "--verbose", "--max-steps", "5"]
+    args = ["ask", question, "--verbose", "--max-steps", "5"]
     result = CliRunner().invoke(cli.app, args)
 
     assert result.exit_code == 0, result.output
@@ -517,11 +521,14 @@ def test_cli_demo_investigates_payment_via_sdk(monkeypatch: pytest.MonkeyPatch) 
     assert system["role"] == "system"
     assert any("\u4e00" <= char <= "\u9fff" for char in system["content"])
     assert user == {"role": "user", "content": question}
-    assert {item["function"]["name"] for item in first["tools"]} == {
+    functions = [item["function"] for item in first["tools"]]
+    assert [function["name"] for function in functions] == [
+        "get_current_time",
         "query_logs",
         "query_metrics",
         "get_service_status",
-    }
+    ]
+    assert all("模拟" in function["description"] for function in functions[1:])
     assert second["messages"][-2]["tool_calls"] == [call]
     assert diagnosis in result.output
     assert "query_logs" in result.output

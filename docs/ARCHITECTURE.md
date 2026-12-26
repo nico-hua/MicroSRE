@@ -4,58 +4,67 @@
 
 仓库根目录的 [microsre/](../microsre/) 是隐式命名空间包。setuptools 从仓库根目录发现 `microsre` 和它的子包，构建结果包含 [`__main__.py`](../microsre/__main__.py)，不会打包同级的测试和文档。模块入口和 `microsre.cli:app` 脚本入口都启动 [cli 包](../microsre/cli/__init__.py)导出的同一个 Typer 应用。
 
-[cli/app.py](../microsre/cli/app.py) 的根回调处理帮助和版本。只有 `ask` 在校验问题和参数后才读取配置、组装客户端和运行调查。
+[cli/app.py](../microsre/cli/app.py) 的根回调处理帮助和版本。`tools list` 和 `ask` 每次运行都用 [load_tool_registry()](../microsre/tools/loader.py) 加载工具。`tools list` 按注册顺序显示名称和说明，无需 `.env`，也不调用模型。**`ask` 会请求真实模型，即使工具只读取本地样本，也可能产生费用。**
 
 1. [config/loader.py](../microsre/config/loader.py) 按需读取当前工作目录的 `.env`，兼容 UTF-8 BOM。关闭变量插值，系统环境变量不能覆盖或补齐字段。
 2. [config/agent.py](../microsre/config/agent.py) 的 `resolve_max_steps()` 优先采用正整数 `--max-steps`，其次读取 `AGENT_MAX_STEPS`，均未指定时使用 10。命令行已指定轮数时不校验被覆盖的文件值。
-3. [config/llm.py](../microsre/config/llm.py) 的 `load_llm_settings()` 校验密钥、地址、模型名称、请求超时和重试次数。CLI 将配置交给 `OpenAICompatibleClient`，把轮数、重试次数、客户端和[系统提示词](../microsre/agent/prompts.py)传给 `AgentLoop`。普通问答不注册工具。只有 `ask --demo` 会调用 `collect_tools([DemoToolset()])`，向循环注入三个只读工具。**演示数据来自本地，问答仍会请求真实模型，可能产生费用。**
-4. `ask` 在上下文管理器内调用 `run(question)`，退出时释放连接。最终答案写入标准输出，演示提醒、调查记录和错误写入标准错误。轮数用完仍无终答时以退出码 3 结束，不展示中间回答。
+3. [config/llm.py](../microsre/config/llm.py) 的 `load_llm_settings()` 校验密钥、地址、模型名称、请求超时和重试次数。`ask` 据此创建 `OpenAICompatibleClient`，把客户端、注册器、轮数、重试次数和[系统提示词](../microsre/agent/prompts.py)传给 `AgentLoop`。
+4. `ask` 在上下文管理器内调用 `run(question)`，退出时释放连接。最终答案写入标准输出，调查记录和错误写入标准错误。轮数用完仍无终答时以退出码 3 结束，不展示中间回答。
 
 启用 `--verbose` 或 `-v` 时，[cli/display.py](../microsre/cli/display.py) 根据 `AgentResult` 按轮展示脱敏记录和统计。每轮独立按 `tool_call_id` 匹配请求与结果，避免跨轮复用标识时发生误配。
 
-## 工具集的组装
+## 内置工具加载
 
-[tools/toolset.py](../microsre/tools/toolset.py) 用 `Protocol` 定义 `Toolset` 接口。每个工具集提供名称 `name`、说明 `description` 和方法 `get_tools() -> Sequence[Tool]`。
+内置工具显式继承 [`Tool`](../microsre/tools/base.py)，各自实现 `execute(arguments)`。该方法是抽象方法，子类遗漏实现时无法实例化。`Tool` 保留 `Protocol` 的结构化类型检查，测试中仍可直接注入满足接口的 `FakeTool`。
 
-`collect_tools(toolsets)` 按传入顺序将各组展开成一个工具元组，保留组内顺序和原工具实例。同一次组装中，工具集名称不能为空白或重复，即使组内没有工具也要检查。组内和跨组的工具重名都由 `ToolRegistry` 在注册时检查。传给模型的工具定义不包含工具集的名称和说明。
+`load_tool_registry()` 调用 [load_tool_settings()](../microsre/config/tools.py) 读取当前工作目录的 `tools.toml`。文件的 `[tools]` 表通过 `builtin` 选择工具，示例见 [tools.example.toml](../tools.example.toml)。[builtin_factories()](../microsre/tools/builtin/__init__.py) 为每次加载创建一张工具名称到工厂函数的映射表。加载器只调用选中的工厂，将返回的工具逐个注册。
 
-每个 [DemoToolset](../microsre/tools/demo/toolset.py) 实例创建一个 [DemoDataSource](../microsre/tools/demo/data.py)，供组内[三个工具](../microsre/tools/demo/tools.py)共享。重复调用 `get_tools()` 会返回原有工具，不同实例的工具和数据源彼此隔离。[microsre.tools.demo](../microsre/tools/demo/__init__.py) 保留 `ServiceName` 和 `create_demo_tools()`，后者每次调用都会创建独立的一组工具。相关用例见[工具集测试](../tests/test_toolset.py)。
+| `tools.toml` 配置 | 注册行为 |
+| --- | --- |
+| 文件不存在或未指定 `builtin` | 按工厂表的声明顺序注册全部内置工具。 |
+| `builtin = []` | 不注册工具，`ask` 仍可进行文本问答。 |
+| `builtin = ["query_logs", "get_current_time"]` | 只注册所列工具，保留数组顺序。 |
+| 配置不合法，如工具名未知或重复 | 在读取模型配置前报错，命令以退出码 2 结束。 |
 
-## 演示调查的数据
+### 数据来源与时间基准
 
-演示时钟固定在 `2026-01-01T12:00:00Z`，可查询 `gateway`、`order`、`payment` 和 `redis`。每个服务在 0、2、5、8、15 分钟前各有一组样本，最近 5 分钟的样本出现异常。
+[get_current_time](../microsre/tools/builtin/current_time.py) 读取本机系统时钟，返回 `source="system_clock"`、ISO 8601 时间 `iso8601` 和以秒为单位的 `unix_timestamp`。仅启用这个工具时不会创建模拟数据源。
+
+同一次加载中，首个[模拟查询工具](../microsre/tools/builtin/tools.py)创建时才初始化 [SimulatedDataSource](../microsre/tools/builtin/data.py)，其余模拟工具共享该实例。三个模拟工具都返回 `source="simulated"` 和固定的 `as_of="2026-01-01T12:00:00Z"`。分析模拟故障时以 `as_of` 为查询基准，不能用本机当前时间判断样本新旧。
 
 - `query_logs` 返回日志，`query_metrics` 返回错误率和 P95 耗时。两者先按 `window_minutes` 回溯 1 至 60 分钟（含起点），再按时间倒序取至多 `limit` 条（1 至 100）。两项参数都默认为 10。
-- `get_service_status` 只需服务名，返回固定演示时刻的状态和探测详情。
+- `get_service_status` 只需服务名，返回 `as_of` 时刻的状态和探测详情。
 
-沿同一 `trace_id` 可以从网关的订单请求错误，追到订单服务收到的支付错误，再查到支付日志中的 `Redis connection refused`。Redis 数据来自独立的客户端连接探测，只能按时间关联。连接被立即拒绝时，探测耗时很短也可能伴随 100% 的失败率。这些样本无法说明 Redis 为何拒绝连接。
+模拟数据覆盖 `gateway`、`order`、`payment` 和 `redis`，每个服务在 0、2、5、8、15 分钟前各有一组样本，最近 5 分钟出现异常。沿同一 `trace_id` 可以从网关追到订单服务，再查到支付日志中的 `Redis connection refused`。Redis 的独立连接探测只能按时间关联，连接立即被拒绝时耗时很短也可能伴随 100% 的失败率。这些样本无法说明 Redis 为何拒绝连接。
 
-## 工具注册与查找
+## 工具注册与调查状态
 
-调用方用 `AgentLoop(llm, tools=[...])` 注入工具。每个循环实例持有一个 [ToolRegistry](../microsre/tools/registry.py)，多次调查复用同一份注册记录。注册中心按名称保存 `RegisteredTool`，只管理工具实例、模型定义和本地超时。
+CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](../microsre/tools/registry.py)。也可用 `AgentLoop(llm, tools=[...])` 直接传入工具，由循环构造注册器。`tools` 和 `registry` 不能同时提供。
 
 | 操作 | 行为 |
 | --- | --- |
 | `ToolRegistry(tools)`、`register(tool)` | 批量初始化和单个注册共用同一路径。拒绝空白名称和重复名称，超时与参数 Schema 校验全部通过后才写入字典。失败不会占用名称或覆盖已有记录。 |
 | `list_names()` | 按注册顺序返回新的名称列表。 |
-| `get(name)` | 返回包含原工具实例与本地超时的注册记录，不复制工具。未知名称返回 `None`，由 `ToolExecutor` 转为 `unknown_tool`。 |
+| `get(name)` | 返回原工具的注册记录，名称未知时返回 `None`。 |
+| `for_run(stats, clock=clock)` | 浅拷贝注册表，复用已注册的工具实例、定义缓存和超时配置。为本次调查单独维护执行统计与连续调用记录。 |
 | `get_definitions()` | 按注册顺序返回仅含名称、描述及参数 Schema 的定义副本。 |
+| `execute(call)` | 处理一个请求，返回与原 `tool_call_id` 配对的 `ToolResult`。 |
 
-[工具定义](../microsre/tools/base.py)由 `describe_tool()` 在注册时生成一次。`RegisteredTool.definition` 在读取时深拷贝定义，包括嵌套字典和列表。每次模型请求（含重试）都通过 `get_definitions()` 取得新副本，循环直接传给客户端。客户端改写参数默认值不会影响同轮重试、后续轮次或其他调查。
+[工具定义](../microsre/tools/base.py)由 `describe_tool()` 在注册时生成一次。每次模型请求（含重试）都通过 `get_definitions()` 取得定义的深拷贝。客户端改写嵌套参数的默认值不会影响同轮重试、后续轮次或其他调查。
 
 ## Agent Loop 执行流程
 
-每次 [AgentLoop.run()](../microsre/agent/loop.py) 都新建消息历史、[ExecutionStats](../microsre/agent/stats.py) 和 [ToolExecutor](../microsre/tools/executor.py)。循环通过 `ToolExecutor(registry, stats, clock)` 把注册中心、本次调查的统计对象和时钟交给执行器。
+每次 [AgentLoop.run()](../microsre/agent/loop.py) 新建消息历史和 [ExecutionStats](../microsre/agent/stats.py)，调用 `registry.for_run(stats, clock=clock)` 取得本次调查的注册器。各轮共用它的判重状态和计数，下一次调查重新开始。
 
-- `AgentLoop` 负责模型轮数、重试、Token 统计和消息历史。每次请求都把历史和工具定义的副本传给 [LLMClient](../microsre/llm/base.py)，保存完整的助手消息副本后，再依次调用 `executor.execute(call)`，将每个 `ToolResult` 写入一条 `tool` 消息。
-- `ToolExecutor` 一次处理一个请求，记录工具请求和实际执行次数。内部的 `ConsecutiveCalls` 在同一次调查的各轮之间保留判重状态。执行器不调用模型，也不保存消息历史。
+循环负责轮数、模型重试、Token 统计和消息回填。每次请求把历史和工具定义的副本传给 [LLMClient](../microsre/llm/base.py)。保存完整的助手消息副本后，依次调用注册器的 `execute(call)`，将每个结果写入一条 `tool` 消息。
 
 ```mermaid
 flowchart TD
-    Start["创建消息历史、统计和 ToolExecutor"] --> Steps{"还有模型轮数？"}
+    Start["创建消息历史与统计"] --> Scope["ToolRegistry.for_run 创建独立的调查状态"]
+    Scope --> Steps{"还有模型轮数？"}
     Steps -->|否| Stop["返回 max_steps，保留历史和统计"]
     Steps -->|是| Round["开始一轮，模型轮数加一"]
-    Round --> Definitions["从 ToolRegistry 取得本次请求的工具定义副本"]
+    Round --> Definitions["调用 get_definitions 取得工具定义副本"]
     Definitions --> Chat["发送请求，记录实际请求次数"]
     Chat --> Outcome{"请求成功？"}
     Outcome -->|否| Retry{"可恢复且还有重试次数？"}
@@ -66,8 +75,8 @@ flowchart TD
     Save --> Calls{"有工具请求？"}
     Calls -->|否| Final["返回 final_answer 和统计"]
     Calls -->|是| Next["按顺序取一条工具请求"]
-    subgraph Executor["ToolExecutor.execute(call)"]
-        Lookup["请求次数加一，从 ToolRegistry 查找工具"] --> Check{"查找、参数校验和判重通过？"}
+    subgraph Registry["ToolRegistry.execute(call)"]
+        Lookup["请求次数加一，按名称查找工具"] --> Check{"查找、参数校验和判重通过？"}
         Check -->|否| Failure["生成结构化错误"]
         Check -->|是| Tool["执行次数加一，按工具时限调用并计时"]
         Tool -->|成功| Result["返回带原调用标识的 ToolResult"]
@@ -95,21 +104,21 @@ flowchart TD
 
 ### 工具执行与超时
 
-注册中心调用 [`resolve_tool_timeout()`](../microsre/tools/base.py) 解析类或实例的 `timeout_seconds` 属性。缺省时取 `DEFAULT_TOOL_TIMEOUT_SECONDS`（30 秒），显式值必须是有限正数，布尔值也会被拒绝。工具参数 Schema 的顶层必须描述 JSON 对象，不能把 `timeout_seconds` 声明为字段或别名。模型传入未声明的超时字段会收到 `invalid_arguments`。
+注册器调用 [`resolve_tool_timeout()`](../microsre/tools/base.py) 解析类或实例的 `timeout_seconds` 属性。缺省时取 `DEFAULT_TOOL_TIMEOUT_SECONDS`（30 秒），显式值必须是有限正数，布尔值也会被拒绝。工具参数 Schema 的顶层必须描述 JSON 对象，不能把 `timeout_seconds` 声明为字段或别名。模型传入未声明的超时字段会收到 `invalid_arguments`。
 
-`ToolExecutor.execute(call)` 查到工具后，深拷贝原始参数，用工具的 Pydantic 模型严格校验类型、拒绝额外字段并补齐默认值。`ConsecutiveCalls` 比较工具名和按键排序的参数 JSON，忽略调用 ID。实际执行其他工具或换用另一组参数会重新计数。
+[`ToolRegistry.execute(call)`](../microsre/tools/registry.py) 按名称查找工具，深拷贝原始参数，用工具的 Pydantic 模型严格校验类型、拒绝额外字段并补齐默认值，再按工具名和键排序后的参数 JSON 判重，忽略调用 ID。实际执行其他工具或换用另一组参数会重新计数。
 
-执行器用单调时钟为单次工具执行计时，参数校验耗时只计入调查总耗时。普通 [Tool](../microsre/tools/base.py) 实现 `execute(arguments)`。支持超时的 `TimeoutAwareTool` 通过 `execute_with_timeout(arguments, timeout_seconds=...)` 将时限传给底层 I/O。同步函数阻塞期间无法强制中断，控制权交还后才能检查耗时并丢弃迟到的结果。
+工具执行用单调时钟计时，参数校验耗时只计入调查总耗时。普通 [Tool](../microsre/tools/base.py) 实现 `execute(arguments)`。支持超时的 `TimeoutAwareTool` 通过 `execute_with_timeout(arguments, timeout_seconds=...)` 将时限传给底层 I/O。同步函数阻塞期间无法强制中断，控制权交还后才能检查耗时并丢弃迟到的结果。
 
-| 错误码 | 执行器的处理 |
+| 错误码 | 触发条件与处理 |
 | --- | --- |
-| `unknown_tool` | 注册中心未找到该名称，跳过执行。 |
+| `unknown_tool` | 注册器未找到该名称，跳过执行。 |
 | `invalid_arguments` | 参数校验失败，只报告字段路径和错误类型。 |
 | `duplicate_call` | 同名同参的工具已连续执行三次，拒绝后续重复请求。 |
 | `tool_timeout` | 工具抛出 `TimeoutError`，或返回、报错时已达到时限。 |
 | `execution_error` | 校验器或工具出现其他异常，只报告异常类型。 |
 
-进入工具实现后，即使报错或超时也计入执行次数。例如连续四次请求同一查询，前三次均返回 `tool_timeout`，第四次直接返回 `duplicate_call`。共计 4 次请求、3 次执行，循环按各自的 `tool_call_id` 回填 4 条结果。执行器不捕获用户中断（`KeyboardInterrupt`）。
+进入工具实现后，即使报错或超时也计入执行次数。例如连续四次请求同一查询，前三次均返回 `tool_timeout`，第四次直接返回 `duplicate_call`。共计 4 次请求、3 次执行，循环按各自的 `tool_call_id` 回填 4 条结果。用户中断（`KeyboardInterrupt`）直接向上传递。
 
 ### 统计口径
 
@@ -124,16 +133,17 @@ flowchart TD
 
 适配层从同一 HTTP 响应的原始 JSON 校验非负整数，避免 SDK 把布尔值或数字字符串转换为用量。下一轮历史不发送 `usage`。
 
-[执行器测试](../tests/test_executor.py)直接验证单次工具调用和连续判重。[循环测试](../tests/test_execution.py)用 `FakeClock` 验证轮数、超时、配对与状态隔离，模拟传输测试核对重试时的消息历史和 HTTP 超时。
+[工具执行测试](../tests/test_executor.py)通过注册器验证单次调用和连续判重。[循环测试](../tests/test_execution.py)用 `FakeClock` 验证轮数、超时、配对与状态隔离，模拟传输测试核对重试时的消息历史和 HTTP 超时。
 
 ```powershell
-python -m pytest -v tests/test_executor.py tests/test_execution.py
+python -m pytest -v tests/test_builtin.py tests/test_tool_loader.py
+python -m pytest -v tests/test_registry.py tests/test_executor.py tests/test_execution.py
 python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http_history_and_configured_timeout
 ```
 
 ## OpenAI 兼容客户端与 Function Calling
 
-[OpenAICompatibleClient](../microsre/llm/openai_compatible.py) 实现 `LLMClient.chat`。用 `AgentLoop(llm=client)` 进行文本问答，用 `AgentLoop(llm=client, tools=[tool])` 提供工具。Function Calling 允许模型提出结构化调用请求，`AgentLoop` 将请求按顺序交给 `ToolExecutor`。
+[OpenAICompatibleClient](../microsre/llm/openai_compatible.py) 实现 `LLMClient.chat`。Function Calling 允许模型提出结构化调用请求，`AgentLoop` 将请求按顺序交给本次调查的注册器。
 
 构造客户端时可以复用已校验的 `LLMSettings`，省略时才调用 `load_llm_settings()`。密钥用 `SecretStr` 保存，仅在初始化 SDK 时提取。导入模块、查看 CLI 帮助和版本、直接使用 `FakeLLM` 均无需模型配置。
 
@@ -147,7 +157,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http
 
 [模型异常](../microsre/llm/exceptions.py)统一继承 `LLMError`，涵盖配置、认证、连接、超时、限流、服务和协议错误。旧版 `function_call` 触发 `LLMUnsupportedToolError`。响应结构无效、参数无法解析为 JSON 对象、同轮调用 ID 重复，或服务标明工具调用被截断或过滤时，适配层抛出 `LLMInvalidResponseError`，整批工具都不会执行。
 
-上述协议错误直接交给调用方，不转发原始请求头、响应正文或 SDK 异常文本。若参数已是对象但不符合具体工具的约束，执行器返回 `invalid_arguments`，模型可以在下一轮调整参数。
+上述协议错误直接交给调用方，不转发原始请求头、响应正文或 SDK 异常文本。若参数已是对象但不符合具体工具的约束，注册器返回 `invalid_arguments`，模型可以在下一轮调整参数。
 
 ## 模型与工具交互时序
 
@@ -157,15 +167,16 @@ python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http
 sequenceDiagram
     participant Caller as 调用方
     participant A as AgentLoop
-    participant E as ToolExecutor
-    participant R as ToolRegistry
+    participant Base as 初始注册器
+    participant R as 本次调查的 ToolRegistry
     participant C as OpenAICompatibleClient
     participant M as MockTransport
     participant T as FakeTool
     Caller->>A: 创建循环，传入客户端和 FakeTool
-    A->>R: 注册工具，校验并缓存定义与超时
+    A->>Base: 注册工具，校验并缓存定义与超时
     Caller->>A: run(question)
-    A->>E: 创建本次调查的执行器，传入 registry、stats、clock
+    A->>Base: for_run(stats, clock=clock)
+    Base-->>A: 返回本次调查的注册器
     A->>R: get_definitions()
     R-->>A: 工具定义副本
     A->>C: chat(初始历史，工具描述)
@@ -173,13 +184,11 @@ sequenceDiagram
     M-->>C: 请求 query_logs，调用标识 pay-7
     C-->>A: 返回含 ToolCall 的 Message
     A->>A: 保存含工具请求的 assistant 消息
-    A->>E: execute(call)
-    E->>R: get("query_logs")
-    R-->>E: RegisteredTool
-    E->>E: 校验参数副本、补齐默认值并判重
-    E->>T: execute，service=payment，limit=10
-    T-->>E: Redis connection refused
-    E-->>A: ToolResult，tool_call_id 为 pay-7
+    A->>R: execute(call)
+    R->>R: 查找工具、校验参数副本、补齐默认值并判重
+    R->>T: execute，service=payment，limit=10
+    T-->>R: Redis connection refused
+    R-->>A: ToolResult，tool_call_id 为 pay-7
     A->>A: 追加 tool 消息，tool_call_id 为 pay-7
     A->>R: get_definitions()
     R-->>A: 新的工具定义副本
@@ -194,14 +203,14 @@ sequenceDiagram
 
 每个 `ToolCall` 对应一条 `tool` 消息。消息中的 `tool_result` 沿用 `ToolCall.tool_call_id`，用 `status` 标记状态。成功时提供 `result`，失败时提供 `error_code` 和 `error`。单个请求失败后，循环仍按顺序处理本轮其余请求。
 
-上例中模型只指定了 `service`。执行器仅在参数副本中补齐默认值 `limit=10`，第二轮历史中的原始请求仍不含 `limit`。
+上例中模型只指定了 `service`。默认值 `limit=10` 只在传给工具的参数副本中补齐，第二轮历史中的原始请求仍不含 `limit`。
 
-[循环离线测试](../tests/test_agent_loop.py)直接注入 [FakeLLM 和 FakeTool](../tests/fakes.py)，由 `FakeLLM` 根据第二轮实际收到的日志决定回复。测试核对内部消息中的调用标识 `pay-7` 和对应的 Redis 日志。客户端测试还会核对第二轮 HTTP 请求中的调用标识和工具结果。第三项测试从 `ask --demo` 进入，用本地演示工具和模拟 HTTP 响应验证整个流程。三项测试均可在仓库根目录离线运行。
+下面三项测试都可离线运行。[循环测试](../tests/test_agent_loop.py)用 [FakeLLM 和 FakeTool](../tests/fakes.py) 核对内部消息的调用标识和 Redis 日志。客户端测试核对第二轮 HTTP 请求中的工具结果。CLI 测试从 `ask` 进入，用内置模拟工具和模拟 HTTP 响应验证整个流程。
 
 ```powershell
 python -m pytest -v tests/test_agent_loop.py::test_payment_diagnosis_uses_log_returned_to_model
 python -m pytest -v tests/test_openai_compatible.py::test_payment_investigation_with_function_calling
-python -m pytest -v tests/test_openai_compatible.py::test_cli_demo_investigates_payment_via_sdk
+python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payment_via_sdk
 ```
 
 [真实模型集成测试](../tests/integration/test_llm_live.py)分别验证文本问答和工具调用，日志查询仍使用本地 `FakeTool`。两项测试默认跳过，只有显式传入 `--run-llm-live` 才会启用。配置和使用示例见 [README](../README.md#模型配置与文本问答)。

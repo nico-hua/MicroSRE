@@ -19,7 +19,7 @@ from microsre.llm.exceptions import (
     LLMTimeoutError,
     LLMUnsupportedToolError,
 )
-from microsre.tools.demo import create_demo_tools
+from microsre.tools.builtin import builtin_factories
 from tests.fakes import FakeClock, FakeLLM, FakeTool, LogQuery
 
 
@@ -54,9 +54,10 @@ def test_all_requests_run_even_when_last_batch_exceeds_thirty() -> None:
     assert [item.result for item in replies] == services
 
 
-def test_three_demo_tools_run_across_rounds() -> None:
+def test_three_simulated_tools_run_across_rounds() -> None:
     """上一轮已查日志，接下来仍可串行执行不同工具，并继续请求模型。"""
-    tools = create_demo_tools()
+    factories = builtin_factories()
+    tools = [factories[name]() for name in ("query_logs", "query_metrics", "get_service_status")]
     batch = Message(
         role="assistant",
         tool_calls=[

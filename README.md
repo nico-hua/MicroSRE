@@ -2,7 +2,7 @@
 
 MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目目标是让大模型按需调用只读工具，关联监控指标、分布式调用链和日志，生成附有证据的故障诊断报告。
 
-使用 `microsre ask` 进行单次问答，或加上 `--demo` 让模型调查一组可复现的模拟故障。**两种模式都会请求真实模型，可能产生费用。** 如果只想在本地验证流程，可以运行[离线调查测试](#工具调用)，无需密钥或监控服务。
+用 `microsre tools list` 可以离线查看可用工具。用 `microsre ask` 提问时，模型可以直接回答，也可以查询系统时间或调查一组可复现的模拟故障。**`ask` 会请求真实模型，可能产生费用。** 如果只想在本地验证流程，可以运行[离线调查测试](#工具调用)，无需密钥或监控服务。
 
 ## 安装
 
@@ -27,36 +27,42 @@ python -m pip install -e ".[dev]"
 ```powershell
 python -m microsre --help       # 查看帮助
 python -m microsre --version    # 查看已安装的版本
+python -m microsre tools list   # 查看当前启用的工具名称和说明
 python -m microsre ask --help   # 查看问答选项
 ```
 
 直接运行 `python -m microsre` 也会显示帮助。如果 Python 的脚本目录已在 PATH 中，可以使用 `microsre --help` 和 `microsre --version`。
 
-### 普通问答
+### 选择内置工具
 
-按[模型配置](#模型配置与文本问答)填写当前工作目录的 `.env` 后即可提问。每次执行都是独立的一次问答，默认不注册任何工具。
+`tools list` 和 `ask` 都从当前工作目录的 `tools.toml` 加载工具。没有该文件或未指定 `tools.builtin` 时，默认启用全部四个工具。可参考 [tools.example.toml](tools.example.toml) 按需选择。
+
+```toml
+[tools]
+builtin = ["get_current_time", "query_logs", "query_metrics", "get_service_status"]
+```
+
+只列出需要的名称即可按顺序加载。设置 `builtin = []` 可关闭全部工具，仅进行文本问答。修改后运行 `python -m microsre tools list` 核对配置，无需 `.env` 或模型服务。配置无效时，命令向标准错误输出中文提示，退出码为 `2`。
+
+### 提问与故障调查
+
+按[模型配置](#模型配置与文本问答)填写当前工作目录的 `.env`。启用工具时请选择支持 Chat Completions Function Calling（工具调用）的模型。每次执行都是独立的一次问答。
 
 ```powershell
 python -m microsre ask "什么是微服务？"
+python -m microsre ask "请查询当前系统时间，并给出 Unix 时间戳。" -v
+python -m microsre ask "请根据模拟日志排查支付服务异常。" --verbose
+python -m microsre ask "从网关 502 开始，检查订单和支付服务的模拟数据。" --max-steps 5
 ```
 
-### 模拟故障调查
-
-选择支持 Chat Completions Function Calling 的模型。`--demo` 提供三个本地只读工具，模型可以查询 Gateway、Order、Payment 和 Redis 的日志、指标和服务状态。模拟数据采用固定时间，便于复查同一次故障。工具选择和回答由模型决定，实际结果可能不同。
-
-```powershell
-python -m microsre ask "为什么订单服务请求失败？" --demo
-python -m microsre ask "排查支付服务异常" --demo --verbose
-python -m microsre ask "排查订单服务异常" --demo --max-steps 5
-```
+[`get_current_time`](microsre/tools/builtin/current_time.py) 读取系统时钟，返回 `source=system_clock`、`iso8601` 和以秒为单位的 `unix_timestamp`。日志、指标和服务状态来自[本地模拟数据](microsre/tools/builtin/data.py)，结果标有 `source=simulated` 和固定的 `as_of=2026-01-01T12:00:00Z`。查询“最近十分钟”时，模拟工具从这个固定时刻回溯。当前没有连接真实监控系统。
 
 | 选项 | 作用 |
 | --- | --- |
-| `--demo` | 启用 `query_logs`、`query_metrics`、`get_service_status`。模拟数据会随工具结果发给真实模型，不访问真实监控系统。 |
 | `--verbose`、`-v` | 调查结束后显示脱敏工具记录、模型轮数与实际请求数、工具请求与执行数、重试次数、Token 用量、总耗时及停止原因。 |
 | `--max-steps` | 限制模型调用轮数，必须为正整数。命令行优先于 `.env` 中的 `AGENT_MAX_STEPS`，均未指定时为 10 轮。 |
 
-标准输出只包含最终回答，演示提醒、详细记录和错误写入标准错误。退出码 `0` 表示已回答，`1` 表示模型调用失败，`2` 表示参数或配置错误，`3` 表示已达到最大轮数且调查未完成，`130` 表示用户中断。
+`ask` 的标准输出只包含最终回答，详细记录和错误写入标准错误。退出码 `0` 表示成功，`1` 表示模型调用失败，`2` 表示参数或配置错误，`3` 表示已达到最大轮数且调查未完成，`130` 表示用户中断。
 
 ## 模型配置与文本问答
 
@@ -75,7 +81,7 @@ python -m microsre ask "排查订单服务异常" --demo --max-steps 5
 
 调查只限制模型轮数。工具请求数、累计 Token 和总耗时仅用于统计。旧版 `.env` 中的这三项上限和全局工具超时配置会被忽略。
 
-以下 Python 示例会发出真实请求，可能产生费用。修改 `.env` 后，重新创建客户端即可加载新配置。
+以下 Python 示例只进行文本问答。`AgentLoop` 本身不会加载 `tools.toml`。运行示例会发出真实请求，可能产生费用。修改 `.env` 后，重新加载配置并创建客户端。
 
 ```python
 from microsre.agent.loop import AgentLoop
@@ -102,15 +108,38 @@ with OpenAICompatibleClient(settings=settings) as client:
 
 ## 工具调用
 
-在仓库根目录运行以下离线测试，从 `ask --demo` 入口检查一次完整的两轮调查。测试使用真实 SDK 和 `httpx.MockTransport`，所有 HTTP 请求都由本地测试代码处理。
+在仓库根目录运行以下离线测试，从 `ask` 入口检查一次完整的两轮调查。测试使用真实 SDK 和 `httpx.MockTransport`，所有 HTTP 请求都由本地测试代码处理。
 
 ```powershell
-python -m pytest -v tests/test_openai_compatible.py::test_cli_demo_investigates_payment_via_sdk
+python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payment_via_sdk
 ```
 
-第一轮，模拟模型请求 `query_logs` 查询 `payment` 服务。[演示工具](microsre/tools/demo/tools.py)返回包含 `Redis connection refused` 的日志。第二轮，模拟模型从请求历史中读取与原 `tool_call_id` 匹配的日志，给出支付服务连接 Redis 被拒绝的诊断。更多数据和调用细节见[架构设计](docs/ARCHITECTURE.md)。
+第一轮，模拟模型请求 `query_logs` 查询 `payment` 服务。[内置工具](microsre/tools/builtin/tools.py)返回包含 `Redis connection refused` 的日志。第二轮，模拟模型从请求历史中读取与原 `tool_call_id` 匹配的日志，给出支付服务连接 Redis 被拒绝的诊断。更多数据和调用细节见[架构设计](docs/ARCHITECTURE.md)。
 
-在 Python 中，通过 `AgentLoop(llm=client, tools=[tool])` 注入符合 [Tool 接口](microsre/tools/base.py) 的本地工具。客户端设置 `tool_choice="auto"`，模型可以直接回答，也可以一次请求多个工具。`AgentLoop` 按顺序将请求交给 [ToolExecutor](microsre/tools/executor.py)，再把每项结果或结构化错误写入消息历史。工具返回内容会发送给配置的模型服务，请先脱敏。
+要在 Python 中使用与 CLI 相同的工具配置，调用 [`load_tool_registry()`](microsre/tools/loader.py)，再将注册器传给循环。以下示例会请求真实模型，可能产生费用。
+
+```python
+from microsre.agent.loop import AgentLoop
+from microsre.agent.prompts import SYSTEM_PROMPT
+from microsre.config import load_llm_settings, resolve_max_steps
+from microsre.llm.openai_compatible import OpenAICompatibleClient
+from microsre.tools.loader import load_tool_registry
+
+registry = load_tool_registry()
+settings = load_llm_settings()
+with OpenAICompatibleClient(settings=settings) as client:
+    agent = AgentLoop(
+        llm=client,
+        registry=registry,
+        system_prompt=SYSTEM_PROMPT,
+        max_steps=resolve_max_steps(),
+        max_retries=settings.max_retries,
+    )
+    result = agent.run("请根据模拟日志排查支付服务异常。")
+    print(result.final_answer or result.stop_reason)
+```
+
+也可用 `AgentLoop(llm=client, tools=[tool])` 直接注入符合 [Tool 接口](microsre/tools/base.py) 的本地工具。有工具时客户端设置 `tool_choice="auto"`，模型可以直接回答，也可以一次请求多个工具。循环按顺序处理请求，把结果或结构化错误写入消息历史。工具返回内容会发送给配置的模型服务，请先脱敏。
 
 客户端支持 `tool_calls`，旧版 `function_call` 会触发 `LLMUnsupportedToolError`。调用标识重复、参数无法解析为 JSON 对象等协议错误会触发 `LLMInvalidResponseError`。如果参数是合法对象但不符合工具要求，循环会回填 `invalid_arguments` 供模型修正。
 
@@ -122,7 +151,7 @@ python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_las
 
 ## 本地开发
 
-源码位于 [microsre/](microsre/)，测试位于 [tests/](tests/)。项目依赖、命令行入口和工具配置统一在 [pyproject.toml](pyproject.toml) 中维护。`microsre` 是隐式命名空间包，根目录仅用 [`__main__.py`](microsre/__main__.py) 启动 CLI。
+源码位于 [microsre/](microsre/)，测试位于 [tests/](tests/)。项目依赖、命令行入口和开发检查配置统一在 [pyproject.toml](pyproject.toml) 中维护。`microsre` 是隐式命名空间包，根目录仅用 [`__main__.py`](microsre/__main__.py) 启动 CLI。
 
 | 子包 | 职责 |
 | --- | --- |
@@ -130,7 +159,7 @@ python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_las
 | [config](microsre/config/) | 读取当前目录的 `.env`，校验轮数和模型设置 |
 | [agent](microsre/agent/) | 同步执行循环、消息、统计与系统提示词 |
 | [llm](microsre/llm/) | 模型接口、OpenAI 兼容客户端与协议转换 |
-| [tools](microsre/tools/) | 工具集与共享数据源、工具注册、参数校验、判重、执行与超时处理 |
+| [tools](microsre/tools/) | 加载 `tools.toml`、提供内置工具、注册工具并校验参数 |
 
 在仓库根目录运行离线测试并查看覆盖率。
 

@@ -1,5 +1,6 @@
 """将模型可见的工具描述与本地执行接口分开。"""
 
+from abc import abstractmethod
 from sys import float_info
 from typing import Any, Protocol, TypedDict, runtime_checkable
 
@@ -17,12 +18,13 @@ class ToolDefinition(TypedDict):
 
 
 class Tool(Protocol):
-    """工具通过 Pydantic 模型声明输入参数，由 ToolExecutor 负责校验。"""
+    """内置工具显式继承此协议，注册器在执行前用参数模型校验输入。"""
 
     name: str
     description: str
     parameters: type[BaseModel]
 
+    @abstractmethod
     def execute(self, arguments: dict[str, Any]) -> JsonValue:
         """接收校验后包含默认值的参数，返回可序列化的查询结果。"""
         ...

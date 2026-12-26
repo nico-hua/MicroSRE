@@ -1,4 +1,4 @@
-"""演示环境固定时刻的服务样本和只读查询。"""
+"""固定采样时刻的模拟服务数据和只读查询。"""
 
 from datetime import UTC, datetime, timedelta
 from typing import Literal, NamedTuple
@@ -19,15 +19,15 @@ class _Sample(NamedTuple):
 
 
 def _timestamp(minutes_ago: int = 0) -> str:
-    """将演示时钟的相对分钟数转换成 UTC 时间戳。"""
+    """将相对固定采样时刻的分钟数转换成 UTC 时间戳。"""
     return (_AS_OF - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-class DemoDataSource:
-    """为同一组演示工具提供一致的日志、指标和状态快照。"""
+class SimulatedDataSource:
+    """为同一注册器中的三个模拟工具提供一致的日志、指标和状态快照。"""
 
     def __init__(self) -> None:
-        """为本工具集创建固定样本，查询时只返回新构造的结果。"""
+        """创建固定样本，查询时只返回新构造的结果。"""
         # 每组按时间倒序排列。Redis 数据来自客户端探测，连接被拒绝时也能记录失败耗时。
         self._samples: dict[ServiceName, tuple[_Sample, ...]] = {
             "gateway": (
@@ -79,7 +79,7 @@ class DemoDataSource:
             }
             for item in self._window(service, window_minutes, limit)
         ]
-        return {"service": service, "as_of": _timestamp(), "logs": logs}
+        return {"source": "simulated", "service": service, "as_of": _timestamp(), "logs": logs}
 
     def query_metrics(
         self, service: ServiceName, window_minutes: int, limit: int
@@ -93,11 +93,17 @@ class DemoDataSource:
             }
             for item in self._window(service, window_minutes, limit)
         ]
-        return {"service": service, "as_of": _timestamp(), "metrics": metrics}
+        return {
+            "source": "simulated",
+            "service": service,
+            "as_of": _timestamp(),
+            "metrics": metrics,
+        }
 
     def get_service_status(self, service: ServiceName) -> dict[str, JsonValue]:
-        """返回演示时刻的状态和最新探测详情。"""
+        """返回固定采样时刻的状态和最新探测详情。"""
         return {
+            "source": "simulated",
             "service": service,
             "as_of": _timestamp(),
             "status": "unavailable" if service == "redis" else "degraded",
