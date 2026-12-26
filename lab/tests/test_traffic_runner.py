@@ -7,7 +7,8 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from lab.traffic.runner import TrafficConfig, run_traffic
+from lab.traffic.runner import RequestResult, TrafficConfig, run_traffic
+from lab.traffic.workload import Workload
 
 pytestmark = pytest.mark.asyncio
 
@@ -109,6 +110,8 @@ async def test_full_capacity_skips_instead_of_queuing() -> None:
     """两个长期在途请求耗尽并发名额，释放后只处理未来时刻的请求。"""
     clock, release = Clock(), asyncio.Event()
     starts: list[float] = []
+    skipped: list[float] = []
+    results: list[RequestResult] = []
 
     async def block(request: httpx.Request) -> httpx.Response:
         """阻塞到指定的虚拟时刻，判断是否发生排队补发。"""
@@ -127,11 +130,16 @@ async def test_full_capacity_skips_instead_of_queuing() -> None:
         TrafficConfig(rps=4, duration=1.5, concurrency=2, query_ratio=0),
         clock=clock,
         sleep=advance,
+        on_result=results.append,
+        on_skip=lambda: skipped.append(clock()),
         emit=lambda _: None,
         transport=httpx.MockTransport(block),
     )
     assert starts == [1234, 1234.25, 1235, 1235.25]
     assert stats.skipped == 2 and stats.checkout.count == 4
+    assert skipped == [1234.5, 1234.75]
+    assert sorted(row.started for row in results) == starts
+    assert all(row.finished >= 1235 for row in results)
 
 
 async def test_failures_are_counted_once_and_traffic_continues() -> None:
@@ -140,6 +148,7 @@ async def test_failures_are_counted_once_and_traffic_continues() -> None:
     reports: list[str] = []
     ids: list[str] = []
     keys: list[str] = []
+    results: list[RequestResult] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         """每次返回不同结果，异常原文和响应正文均不应输出。"""
@@ -157,6 +166,7 @@ async def test_failures_are_counted_once_and_traffic_continues() -> None:
 
     stats = await run_traffic(
         TrafficConfig(duration=1, query_ratio=1),
+        on_result=results.append,
         clock=clock,
         sleep=clock.sleep,
         emit=reports.append,
@@ -168,12 +178,23 @@ async def test_failures_are_counted_once_and_traffic_continues() -> None:
     assert stats.checkout.statuses == {504: 1, 200: 2} and stats.query.count == 0
     assert len(reports) == 2 and "private-marker" not in str(reports)
     assert all(key not in str(reports) for key in keys)
+    assert [row.request_id for row in results] == ids
+    assert [(row.status, row.error) for row in results] == [
+        (None, "timeout"),
+        (None, "connection"),
+        (504, "http"),
+        (200, "invalid"),
+        (200, None),
+    ]
+    assert "private-marker" not in str(results) and all(key not in str(results) for key in keys)
 
 
-async def test_cancellation_closes_inflight_and_transport() -> None:
+@pytest.mark.parametrize("with_stop", [False, True])
+async def test_cancellation_closes_inflight_and_transport(with_stop: bool) -> None:
     """持续模式被取消时，先结束请求，再关闭复用的客户端，仍输出汇总。"""
     started, stopped, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     reports: list[str] = []
+    results: list[RequestResult] = []
 
     async def wait_for_cancel(request: httpx.Request) -> httpx.Response:
         """保留在途请求直到测试主动取消。"""
@@ -197,6 +218,8 @@ async def test_cancellation_closes_inflight_and_transport() -> None:
         run_traffic(
             TrafficConfig(duration=0, rps=0.1),
             transport=Transport(wait_for_cancel),
+            stop=asyncio.Event() if with_stop else None,
+            on_result=results.append,
             emit=reports.append,
         )
     )
@@ -206,6 +229,59 @@ async def test_cancellation_closes_inflight_and_transport() -> None:
         await task
     assert closed.is_set()
     assert "汇总" in reports[-1] and "取消=1" in reports[-1]
+    (result,) = results
+    assert result.error == "cancelled" and result.status is None
+
+
+async def test_stop_ends_wait_and_drains_inflight() -> None:
+    """低频等待中也能停止调度，仍完整接收当前请求的结果并复用传入的订单池。"""
+    workload = Workload(42, 1)
+    stop, waiting, interrupted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    results: list[RequestResult] = []
+
+    async def block(delay: float) -> None:
+        """模拟漫长的调度间隔，确认停止时唤醒并释放等待任务。"""
+        waiting.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            interrupted.set()
+
+    async def reply(request: httpx.Request) -> httpx.Response:
+        """结束调度后才返回订单，验证停止事件不会取消在途请求。"""
+        await waiting.wait()
+        stop.set()
+        await interrupted.wait()
+        return paid(request)
+
+    async with asyncio.timeout(2):
+        stats = await run_traffic(
+            TrafficConfig(rps=0.01, duration=0, query_ratio=1),
+            stop=stop,
+            workload=workload,
+            sleep=block,
+            transport=httpx.MockTransport(reply),
+            on_result=results.append,
+            emit=lambda _: None,
+        )
+    assert stats.checkout.count == 1 and not stats.checkout.failures
+    (result,) = results
+    assert result.request_id == f"traffic-{workload.run_id}-1"
+    assert result.endpoint == "checkout" and result.status == 200
+    assert workload.next_request().endpoint == "query"
+
+
+async def test_preexisting_stop_prevents_dispatch() -> None:
+    """已收到停止请求时不产生首笔业务写入。"""
+    stop = asyncio.Event()
+    stop.set()
+    stats = await run_traffic(
+        TrafficConfig(duration=0),
+        stop=stop,
+        transport=httpx.MockTransport(paid),
+        emit=lambda _: None,
+    )
+    assert stats.checkout.count == stats.query.count == stats.skipped == 0
 
 
 async def test_deadline_waits_for_last_request_up_to_timeout() -> None:

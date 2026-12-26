@@ -234,3 +234,6 @@ __marimo__/
 *.sqlite3-*
 logs/
 *.log.*
+
+# 本机故障演练报告与同项目互斥标记
+/lab/runs/

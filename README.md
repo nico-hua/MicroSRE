@@ -219,7 +219,7 @@ Prometheus 每 5 秒抓取三个应用的 `/metrics`。在[目标页](http://127
 
 启用追踪后，从 Gateway 结账日志复制 `trace_id`，通过 Tempo 的 `GET /api/traces/{trace_id}` 回查调用树。首次启动请先等 [Tempo 就绪](http://127.0.0.1:3200/ready)，批量导出也需要几秒。可直接使用[PowerShell 查询示例](docs/LAB.md#从日志查询-tempo)查看每一跳的父节点、耗时和错误类型。
 
-本机 Python 环境有 HTTPX 时，可用[流量工具](docs/LAB.md#本机流量工具)生成一分钟混合流量，**会写入实验订单**。要对比 Redis 停机前后的结账与查单结果，请按[独立项目演练步骤](docs/LAB.md#持续流量下停止和恢复-redis)操作。
+本机 Python 环境有 HTTPX 时，可用[流量工具](docs/LAB.md#本机流量工具)生成一分钟混合流量，**会写入实验订单**。
 
 ```powershell
 python -m lab.traffic --port $port --rps 5 --duration 60
@@ -229,6 +229,25 @@ python -m lab.traffic --port $port --rps 5 --duration 60
 
 ```powershell
 docker compose --env-file lab/.env -f lab/compose.yaml down
+```
+
+### 自动故障演练
+
+[演练工具](lab/scenarios/)仅操作显式指定的本地独立项目，拒绝默认项目 `microsre-lab`。在默认端口空闲时，可沿用上面的 `lab/.env`，在仓库根目录运行以下示例。**停止 Redis 会丢失该实验项目的临时支付回执。**
+
+```powershell
+python -m lab.scenarios list
+$project = 'microsre-drill-' + [guid]::NewGuid().ToString('N')
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project up --build -d --wait
+python -m lab.scenarios run redis-down --project $project
+```
+
+演练自动生成流量，正常、故障、恢复阶段默认各 60 秒。查看终端汇总和 `lab/runs/<run_id>.json`，确认恢复成功后，可将 `redis-down` 换为 `postgres-down` 或 `payment-down`。参见[场景对照与复现步骤](docs/LAB.md#自动故障演练)和[手动演练](docs/LAB.md#持续流量下停止和恢复-redis)。
+
+查看完 Grafana 后，在同一窗口关闭该独立项目并保留数据卷。
+
+```powershell
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project down
 ```
 
 ## 本地开发

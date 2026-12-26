@@ -49,6 +49,7 @@ def test_nearest_rank_uses_sorted_latencies_without_interpolation() -> None:
     stats = TrafficStats()
     for elapsed in range(100, 0, -1):
         stats.record("query", elapsed, 200, None)
+    assert stats.query.latency_ms() == {"mean": 50.5, "p95": 95, "p99": 99}
     assert "平均=50.50 P95=95.00 P99=99.00" in stats.format_report("累计", 10)
     stats.record("query", 101, None, "timeout")
     assert "平均=51.00 P95=96.00 P99=100.00" in stats.format_report("累计", 10)
@@ -63,6 +64,7 @@ def test_empty_window_and_zero_duration(seconds: float) -> None:
     assert "成功率=0.00%" in checkout and "平均=0.00" in checkout
     assert "完成=0 成功=0 失败=0 成功率=-" in query
     assert "平均=- P95=- P99=-" in query
+    assert stats.query.latency_ms() == {"mean": None, "p95": None, "p99": None}
     if seconds:
         assert "RPS=0.50" in checkout and "RPS=0.00" in query
     else:

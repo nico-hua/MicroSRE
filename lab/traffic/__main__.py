@@ -3,34 +3,9 @@
 import argparse
 import asyncio
 from collections.abc import Sequence
-from decimal import Decimal, InvalidOperation
 
+from lab.traffic.arguments import add_traffic_arguments, integer, number
 from lab.traffic.runner import TrafficConfig, run_traffic
-
-
-def _number(text: str) -> float:
-    """只接受没有空白和分隔符的数值。"""
-    if "_" in text or text != text.strip():
-        raise argparse.ArgumentTypeError("请输入不含空格或分隔符的数字")
-    try:
-        number = Decimal(text)
-        value = float(number)
-    except (ValueError, InvalidOperation):
-        raise argparse.ArgumentTypeError("请输入数字") from None
-    # --duration 0 会持续写入订单，不允许非零数值下溢成 0。
-    if value == 0 and not number.is_zero():
-        raise argparse.ArgumentTypeError("数值太小，无法表示")
-    return value
-
-
-def _integer(text: str) -> int:
-    """整数参数不得由浮点数截断得到。"""
-    if "_" in text or text != text.strip():
-        raise argparse.ArgumentTypeError("请输入整数")
-    try:
-        return int(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError("请输入整数") from None
 
 
 def parse_args(argv: Sequence[str] | None = None) -> TrafficConfig:
@@ -42,21 +17,12 @@ def parse_args(argv: Sequence[str] | None = None) -> TrafficConfig:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
         allow_abbrev=False,
     )
-    parser.add_argument("--rps", type=_number, default=defaults.rps, help="目标每秒请求数")
+    add_traffic_arguments(parser)
     parser.add_argument(
-        "--duration", type=_number, default=defaults.duration, help="持续秒数，0 表示持续运行"
+        "--duration", type=number, default=defaults.duration, help="持续秒数，0 表示持续运行"
     )
-    parser.add_argument(
-        "--concurrency", type=_integer, default=defaults.concurrency, help="最大并发请求数"
-    )
-    parser.add_argument(
-        "--timeout", type=_number, default=defaults.timeout, help="单次请求超时秒数"
-    )
-    parser.add_argument("--port", type=_integer, default=defaults.port, help="本机 Gateway 端口")
-    parser.add_argument(
-        "--query-ratio", type=_number, default=defaults.query_ratio, help="查单比例，范围 0 到 1"
-    )
-    parser.add_argument("--seed", type=_integer, default=defaults.seed, help="业务随机种子")
+    parser.add_argument("--timeout", type=number, default=defaults.timeout, help="单次请求超时秒数")
+    parser.add_argument("--port", type=integer, default=defaults.port, help="本机 Gateway 端口")
     args = parser.parse_args(argv)
     try:
         return TrafficConfig(**vars(args))

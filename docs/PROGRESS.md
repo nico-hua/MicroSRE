@@ -9,7 +9,9 @@
 - Phase 3.5 接入 [OpenTelemetry 和 Tempo](LAB.md#分布式追踪)。根据日志回查结账链，正常和恢复后均为 8 个 Span，Redis 超时链有 7 个，未发生订单回写。
 - Phase 3.6 接入 [Loki 和 Grafana](LAB.md#grafana-关联查询)。实测结账三跳、查单两跳，完成错误日志与 Tempo 调用链的双向跳转。
 - 5 RPS 演练中，Loki 和 Grafana 同时停机时业务、指标、追踪正常。单独停止 Collector 时业务和指标正常。另停 Tempo 验证 50 次请求全部成功。
-- Agent 432 项和实验环境 137 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
+- Phase 3.7 新增[自动故障演练](LAB.md#自动故障演练)，复用同一订单池，分开统计稳定期与切换期，按运行标识生成 JSON 报告。
+- 独立项目以 5 RPS 演练，每阶段 45 秒。Redis、Payment 停机仅影响新结账，PostgreSQL 停机还影响查单。Grafana 已核对三种故障的指标、日志和调用链，恢复期合计 675 次请求全部成功。
+- Agent 432 项和实验环境 230 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
 
 ## 2026-12-26
 

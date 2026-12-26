@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from lab.traffic.stats import ErrorKind, TrafficStats
+from lab.traffic.stats import Endpoint, ErrorKind, TrafficStats
 from lab.traffic.workload import RequestPlan, Workload
 
 _WINDOW_SECONDS = 10.0
@@ -46,6 +46,18 @@ class TrafficConfig:
             raise ValueError("--port 必须在 1 到 65535 之间")
 
 
+@dataclass(frozen=True, slots=True)
+class RequestResult:
+    """单次请求的安全统计，起止时刻为单调时钟秒数，供演练区分跨阶段请求。"""
+
+    endpoint: Endpoint
+    request_id: str
+    started: float
+    finished: float
+    status: int | None
+    error: ErrorKind | None
+
+
 async def _send(
     client: httpx.AsyncClient, plan: RequestPlan, workload: Workload, timeout: float
 ) -> tuple[int | None, ErrorKind | None]:
@@ -68,6 +80,26 @@ async def _send(
     return response.status_code, None
 
 
+async def _wait_until_next(
+    delay: float, sleep: Callable[[float], Awaitable[None]], stop: asyncio.Event | None
+) -> None:
+    """等待下个调度时刻或主动停止信号，及时回收另一个等待任务。"""
+    if stop is None:
+        await sleep(delay)
+        return
+
+    async def interval() -> None:
+        """允许外部替换调度时钟，演练测试无需真实等待。"""
+        await sleep(delay)
+
+    async with asyncio.TaskGroup() as tasks:
+        timer = tasks.create_task(interval())
+        stopping = tasks.create_task(stop.wait())
+        _, pending = await asyncio.wait((timer, stopping), return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+
+
 async def run_traffic(
     config: TrafficConfig,
     *,
@@ -75,9 +107,14 @@ async def run_traffic(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     emit: Callable[[str], None] = _print_report,
+    workload: Workload | None = None,
+    on_result: Callable[[RequestResult], None] | None = None,
+    on_skip: Callable[[], None] | None = None,
+    stop: asyncio.Event | None = None,
 ) -> TrafficStats:
-    """运行一次独立实验。到期等待在途请求，取消时先回收任务再关闭连接池。"""
-    workload = Workload(config.seed, config.query_ratio)
+    """按单次运行组织流量。到期或收到停止信号时等在途请求完成，取消时回收任务。"""
+    if workload is None:
+        workload = Workload(config.seed, config.query_ratio)
     total, window = TrafficStats(), TrafficStats()
     active = 0
     drained = asyncio.Event()
@@ -95,12 +132,17 @@ async def run_traffic(
         try:
             status, error = await _send(client, plan, workload, config.timeout)
         finally:
-            elapsed_ms = (clock() - sent) * 1000
+            finished = clock()
+            elapsed_ms = (finished - sent) * 1000
             total.record(plan.endpoint, elapsed_ms, status, error)
             window.record(plan.endpoint, elapsed_ms, status, error)
             active -= 1
             if not active:
                 drained.set()
+            if on_result is not None:
+                on_result(
+                    RequestResult(plan.endpoint, plan.request_id, sent, finished, status, error)
+                )
 
     async with httpx.AsyncClient(
         base_url=base_url,
@@ -130,7 +172,7 @@ async def run_traffic(
                         if next_report <= now:
                             next_report = now + _WINDOW_SECONDS
 
-                    if now >= deadline:
+                    if now >= deadline or (stop is not None and stop.is_set()):
                         if not active:
                             break
                         # 最后一批请求可能跨过下个窗口，继续报告但不再发起请求。
@@ -149,6 +191,8 @@ async def run_traffic(
                         else:
                             total.skipped += 1
                             window.skipped += 1
+                            if on_skip is not None:
+                                on_skip()
 
                         # 从固定起点推算发送时刻，落后一整拍时重置起点，丢弃错过的机会。
                         slot += 1
@@ -157,7 +201,7 @@ async def run_traffic(
                             anchor, slot = now, 1
                             next_send = now + 1 / config.rps
                     wake = min(deadline, next_send, next_report)
-                    await sleep(max(0.0, wake - clock()))
+                    await _wait_until_next(max(0.0, wake - clock()), sleep, stop)
         finally:
             emit(total.format_report("整体汇总", clock() - started))
     return total

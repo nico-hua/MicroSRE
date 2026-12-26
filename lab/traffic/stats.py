@@ -45,15 +45,24 @@ class EndpointStats:
             if index < _SAMPLE_LIMIT:
                 self._samples[index] = elapsed_ms
 
+    def latency_ms(self) -> dict[str, float | None]:
+        """以毫秒返回全量平均值和有界样本的最近秩分位数，空样本返回空值。"""
+        if not self.count:
+            return {"mean": None, "p95": None, "p99": None}
+        ordered = sorted(self._samples)
+        return {
+            "mean": self._total_ms / self.count,
+            "p95": ordered[ceil(len(ordered) * 0.95) - 1],
+            "p99": ordered[ceil(len(ordered) * 0.99) - 1],
+        }
+
     def _latency_report(self) -> str:
-        """平均耗时按全量计算，分位数取有序样本的最近秩。"""
+        """将结构化延迟统计格式化为终端摘要。"""
+        latency = self.latency_ms()
         if not self.count:
             return "平均=- P95=- P99=-"
-        ordered = sorted(self._samples)
-        p95 = ordered[ceil(len(ordered) * 0.95) - 1]
-        p99 = ordered[ceil(len(ordered) * 0.99) - 1]
         note = "（分位数为抽样估计）" if self.count > _SAMPLE_LIMIT else ""
-        return f"平均={self._total_ms / self.count:.2f} P95={p95:.2f} P99={p99:.2f}{note}"
+        return f"平均={latency['mean']:.2f} P95={latency['p95']:.2f} P99={latency['p99']:.2f}{note}"
 
     def format_report(self, name: str, seconds: float) -> str:
         """返回接口吞吐、延迟、响应状态码和失败分类，无法计算的值显示为短横线。"""

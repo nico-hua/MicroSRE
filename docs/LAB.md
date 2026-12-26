@@ -477,9 +477,9 @@ python -m lab.traffic --port 18080 --rps 5 --duration 60 --concurrency 16 --time
 
 单次请求失败后不重试，后续请求按计划继续。调度时长到期后停止发新请求，等待在途请求结束。总耗时包含这段收尾时间。按一次 `Ctrl+C` 会取消在途请求并汇总，以退出码 130 结束。客户端取消不能撤销已经提交的订单。
 
-### 持续流量下停止和恢复 Redis
+## 启动独立演练项目
 
-在仓库根目录打开两个新的 PowerShell 窗口。沿用 [README](../README.md#微服务实验环境) 创建的 `lab/.env`。在窗口 A 先复制运行[查询函数](#从日志查询-tempo)的定义，再启动独立的 Compose 项目。若端口已被占用，请改用空闲端口，并同步修改窗口 B 的网关端口或浏览器中的监控地址。
+自动和手动演练都可以使用下面的独立项目。在仓库根目录打开新的 PowerShell 窗口，沿用 [README](../README.md#微服务实验环境) 创建的 `lab/.env`。若端口已被占用，请改用空闲端口，并同步修改浏览器中的地址。若已按 [README 的演练示例](../README.md#自动故障演练)启动独立项目，可沿用其 `$project` 并跳过此代码块，注意使用该项目的端口。
 
 ```powershell
 $project = 'microsre-traffic-' + [guid]::NewGuid().ToString('N')
@@ -497,7 +497,83 @@ Invoke-RestMethod -Uri "http://127.0.0.1:$env:LAB_LOKI_PORT/ready"
 Invoke-RestMethod -Uri "http://127.0.0.1:$env:LAB_GRAFANA_PORT/api/health"
 ```
 
-如果 `/ready` 在启动时暂时返回 503，稍等几秒再检查。确认 Tempo、Loki、Grafana 就绪且[本次实验的抓取目标页](http://127.0.0.1:19090/targets)显示三个目标都已成功抓取后，在窗口 B 发出持续流量，全程保持运行。
+如果 `/ready` 在启动时暂时返回 503，稍等几秒再检查。确认 Tempo、Loki、Grafana 就绪且[本次实验的抓取目标页](http://127.0.0.1:19090/targets)显示三个目标均为 `UP`。选择下面的自动演练或[手动演练](#持续流量下停止和恢复-redis)，不要在同一项目中同时运行两种演练。
+
+## 自动故障演练
+
+[演练程序](../lab/scenarios/)在宿主机上自动生成混合流量，向[已启动的独立项目](#启动独立演练项目)注入一次故障并恢复。使用 Python 3.11+、HTTPX 和本机 Docker Compose，无需额外容器。**演练会写入实验订单，停止 Redis 会丢失该项目的全部临时支付回执。**
+
+| 场景 | 停止的服务 | 故障期预期业务表现 | 在 Grafana 中核对的证据 |
+| --- | --- | --- | --- |
+| `redis-down` | `redis` | 结账失败，已有订单可查 | Payment 的 Redis 依赖错误频率上升。日志中 `dependency=redis`，Trace 中 `redis SET` 失败 |
+| `postgres-down` | `postgres` | 结账和查单均失败 | Order 的 PostgreSQL 依赖错误频率上升。结账在 `postgresql create_or_get` 失败，查单在 `postgresql get` 失败 |
+| `payment-down` | `payment` | 结账失败，已有订单可查 | Payment 抓取状态变成 `DOWN`。Order 日志中 `downstream=payment`，对应出站 HTTP Span 失败 |
+
+在同一窗口列出场景并运行一次 Redis 停机演练。
+
+```powershell
+python -m lab.scenarios list
+python -m lab.scenarios run redis-down --project $project
+```
+
+每次只运行一个场景。确认上次演练结束、容器和业务均恢复后，按需执行其他场景。
+
+- 停止并恢复 PostgreSQL 用 `python -m lab.scenarios run postgres-down --project $project`。
+- 停止并恢复 Payment 用 `python -m lab.scenarios run payment-down --project $project`。
+
+正常、故障、恢复阶段默认各 60 秒。可单独调整各阶段时长，单位为秒，均须为有限正数。`--rps`、`--concurrency`、`--query-ratio` 和 `--seed` 沿用[流量工具](#本机流量工具)的默认值。演练需要两种请求，查单比例必须大于 0 且小于 1。
+
+```powershell
+python -m lab.scenarios run redis-down --project $project `
+    --normal-seconds 45 --fault-seconds 60 --recovery-seconds 45 `
+    --rps 5 --concurrency 16 --query-ratio 0.2 --seed 42
+```
+
+### 安全边界和恢复
+
+- `--project` 必须且只能指定一次。工具只通过本机 Unix 套接字或 Windows 命名管道连接 Docker，拒绝默认项目 `microsre-lab`。只能选择表中场景，不能指定任意容器或命令。
+- 启动前核对容器的项目名、当前仓库的 `lab/compose.yaml` 路径、运行与健康状态。工具从 Gateway 的端口映射确定 `127.0.0.1` 上的实际端口并检查 `/health`。演练期间请勿手动重建或启停容器。
+- 全程共用一个 `run_id` 和订单池。只有正常阶段两个接口都有样本、且所有请求均成功才会停止目标。若样本不足，检查流量与初始状态，延长正常阶段再试。
+- 停机后若遇到异常、超时或按一次 `Ctrl+C`，等待程序尝试恢复本次停止的服务。若报告为 `restore_failed`，核对原项目和目标容器后再执行 `manual_command`。恢复容器不会自动补偿 `pending` 订单。
+- 同一项目使用 `lab/runs/.<项目名>.lock` 防止重叠演练。若进程被强制终止，可能来不及恢复或写报告。先检查目标状态，确认没有演练进程运行且服务已恢复后，才可移除该项目遗留的标记。
+
+例如，若确认 `redis-down` 中断后原 Redis 容器仍处于停止状态，在原窗口中执行以下命令。其他场景只替换 `start` 后的服务名。
+
+```powershell
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project start redis
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project ps
+```
+
+### 阅读报告和核对故障
+
+每次演练生成终端汇总和独立的 `lab/runs/<run_id>.json` 报告。`phases` 中的 `normal`、`fault` 和 `recovery` 分别记录三个稳定阶段。确认目标已停止后才进入故障阶段，重新启动并通过健康检查后才进入恢复阶段。启停、等待健康、收尾期间的请求和跨阶段请求都归入 `transition`，避免污染稳定阶段的统计。
+
+```powershell
+$runId = Read-Host '输入终端中的 run_id'
+$report = Get-Content -LiteralPath "lab/runs/$runId.json" -Encoding UTF8 -Raw | ConvertFrom-Json
+$report | Format-List project, scenario, target, expected, status, message, injection, restoration
+$report.phases.fault.checkout | Format-List
+$report.phases.fault.checkout.request_ids.failure
+```
+
+`injection` 和 `restoration` 记录启停操作及状态确认的起止时间与结果。`restoration.succeeded` 只反映目标容器是否恢复健康，业务恢复还需检查 `phases.recovery`。故障期某接口的请求全部返回 5xx 才计作该接口的“服务失败”，客户端超时或连接异常单独分类。
+
+只有故障表现符合预期、恢复期两种请求均有样本且全部成功，演练才标记为 `completed` 并返回退出码 0。参数错误返回 2，用户中断返回 130，其他失败返回 1。若中断后无法确认恢复，优先处理 `restore_failed`。
+
+1. 分阶段对照 `checkout` 和 `query` 的请求量、状态码、错误分类及毫秒延迟。`success_rate` 的范围是 0 到 1，无样本时成功率和延迟均为 `null`。`skipped` 表示并发已满时跳过的发送机会。
+2. 在 [Grafana](http://127.0.0.1:13000/d/microsre-overview/microsre-overview) 选取报告对应时段，注意浏览器时区。比较三个阶段各自后半段的 QPS、5xx 比例及表中指标。每个阶段建议至少 45 秒，以容纳完整的 [30 秒查询窗口](#近-30-秒的-promql)。
+3. 将 `request_ids.failure` 中的一个完整标识代入 [LogQL](#logql-示例)，按[关联查询步骤](#grafana-关联查询)进入 Tempo。每个接口分别保留至多 3 条成功和 3 条失败标识。直接访问存储失败会出现 `dependency_timeout` 或 `dependency_unavailable`。遇到 `downstream_*` 时沿下游继续核对，避免仅凭网关状态码或 Span 数量归因。
+4. 恢复阶段重新核对各应用 `up`、新订单结账和已有订单查询。确认两种请求都有成功样本、错误率回落，再结束实验。报告中的注入目标仅用于实验侧对照，不进入服务遥测或 Agent。
+
+查看完结果，在同一窗口关闭本次独立项目并保留数据卷。演练程序本身不会关闭整个项目。
+
+```powershell
+docker compose --env-file lab/.env -f lab/compose.yaml -p $project down
+```
+
+## 持续流量下停止和恢复 Redis
+
+以下手动演练使用两个 PowerShell 窗口。窗口 A 按[独立项目启动步骤](#启动独立演练项目)完成准备，并复制运行[查询函数](#从日志查询-tempo)的定义。在仓库根目录新开窗口 B，按实际网关端口发出持续流量，全程保持运行。
 
 ```powershell
 python -m lab.traffic --port 18082 --duration 0 --rps 5 --query-ratio 0.2
@@ -608,3 +684,4 @@ docker compose --env-file lab/.env -f lab/compose.yaml -p $project down
 - [幂等测试](../lab/tests/test_idempotency.py)覆盖并发请求、明确失败和支付成功但订单回写失败后的手动重试。
 - [PostgreSQL](../lab/tests/test_postgres.py) 和 [Redis](../lab/tests/test_receipts.py) 测试替换驱动调用。容器网络、SQL 初始化和实际数据保留行为仍需用 Compose 验证。
 - 只检查流量工具时，运行 `python -m pytest -v lab/tests -k traffic`。测试用虚拟时钟和模拟 HTTP 响应验证调度、故障恢复、统计和取消，避免写入实验订单。
+- 只检查自动演练时，运行 `python -m pytest -v lab/tests -k scenario`。测试替换 Compose 调用和流量任务，无需启动或停止真实容器。
