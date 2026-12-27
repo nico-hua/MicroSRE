@@ -17,6 +17,7 @@ from pydantic import BaseModel, JsonValue, ValidationError
 
 from microsre.agent.messages import ToolCall, ToolErrorCode, ToolResult
 from microsre.agent.stats import ExecutionStats
+from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.base import (
     DEFAULT_MAX_CONCURRENCY,
     TimeoutAwareTool,
@@ -27,6 +28,7 @@ from microsre.tools.base import (
     resolve_tool_timeout,
     validate_tool_name,
 )
+from microsre.tools.evidence import ReadEvidence
 from microsre.tools.schema import compile_schema
 
 
@@ -37,6 +39,7 @@ class RegisteredTool:
     tool: Tool = field(repr=False)
     timeout_seconds: float
     supports_concurrency: bool
+    provides_evidence: bool
     concurrency_group: object | None = field(repr=False)
     _definition: ToolDefinition = field(repr=False)
     _validator: type[BaseModel] | Validator = field(repr=False)
@@ -66,12 +69,17 @@ class ToolRegistry:
         tools: Iterable[Tool] = (),
         *,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+        evidence_enabled: bool = False,
         stats: ExecutionStats | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """按输入顺序注册，直接调用 execute 时使用本实例的统计和单调时钟。"""
         if type(max_concurrency) is not int or max_concurrency < 1:
             raise ValueError("max_concurrency 必须是正整数")
+        if not isinstance(evidence_enabled, bool):
+            raise ValueError("evidence_enabled 必须是布尔值")
+        self.evidence_enabled = evidence_enabled
+        self.evidence_store: EvidenceStore | None = None
         self._max_concurrency = max_concurrency
         self._entries: dict[str, RegisteredTool] = {}
         self._stats = stats if stats is not None else ExecutionStats()
@@ -90,9 +98,21 @@ class ToolRegistry:
         self, stats: ExecutionStats, *, clock: Callable[[], float] = time.monotonic
     ) -> "ToolRegistry":
         """为本次调查隔离判重、统计和时钟，同时保留工具实例与已缓存的定义。"""
-        registry = ToolRegistry(max_concurrency=self.max_concurrency, stats=stats, clock=clock)
-        # 只复制名称映射，确保本次模型看到的工具和可执行的工具始终一致。
-        registry._entries = self._entries.copy()
+        registry = ToolRegistry(
+            max_concurrency=self.max_concurrency,
+            evidence_enabled=self.evidence_enabled,
+            stats=stats,
+            clock=clock,
+        )
+        # 不继承任何已绑定旧库的读取入口，包括调用方手动注入的实例。
+        registry._entries = {
+            name: entry
+            for name, entry in self._entries.items()
+            if not isinstance(entry.tool, ReadEvidence)
+        }
+        if self.evidence_enabled:
+            registry.evidence_store = EvidenceStore()
+            registry.register(ReadEvidence(registry.evidence_store))
         return registry
 
     def register(self, tool: Tool) -> None:
@@ -109,6 +129,7 @@ class ToolRegistry:
             tool=tool,
             timeout_seconds=timeout,
             supports_concurrency=getattr(tool, "supports_concurrency", False) is True,
+            provides_evidence=getattr(tool, "provides_evidence", False) is True,
             concurrency_group=getattr(tool, "concurrency_group", None),
             _definition=definition,
             _validator=(

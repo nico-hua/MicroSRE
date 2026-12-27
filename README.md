@@ -47,6 +47,7 @@ python -m microsre ask --help   # 查看问答选项
 [tools]
 max_concurrency = 4
 builtin = ["get_current_time"]
+evidence_enabled = false
 
 [prometheus]
 enabled = true
@@ -69,7 +70,8 @@ project = "microsre-lab"
 
 按上例运行 `python -m microsre tools list` 可依次看到 `get_current_time`、`list_metrics`、`query_prometheus`、`query_loki`、`search_traces`、`get_trace`、`get_containers`、`get_container_events`。可直接运行 [PromQL](docs/CLI.md#直接执行-promql)、[LogQL](docs/CLI.md#直接执行-logql)、[Tempo](docs/CLI.md#直接查询调用链) 和 [Docker 查询](docs/CLI.md#直接查询容器状态和事件)验证数据源，无需模型。
 
-- `builtin` 只选择系统工具，省略时全部启用。旧配置若报未知工具，请移除失效名称。`builtin = []` 仅关闭系统工具，纯文本问答还需禁用 Prometheus、Loki、Tempo、Docker 和所有 MCP 服务。
+- `builtin` 只选择系统工具，省略时全部启用。旧配置若报未知工具，请移除失效名称。纯文本问答使用 `builtin = []`，并关闭证据功能和所有数据源（含 MCP）。
+- 将 `evidence_enabled` 改为 `true`，可在一次调查内[按编号复核查询结果](docs/TOOLS.md#read_evidence)。`read_evidence` 仅在调查期间注册，`tools list` 显示的命令级清单不变。
 - `max_concurrency` 限制同一轮同时执行的工具调用数，须为正整数，默认 4。设为 1 时严格按请求顺序串行。整批结果始终按原始请求顺序回填。
 - `list_metrics` 按字面前缀筛选，默认最多返回 50 个名字。名称可能来自历史序列。
 - `query_prometheus` 默认查询当前值。可指定历史时刻、起止时间，或用 `window_minutes` 回看最近 1 到 60 分钟。默认最多返回 10 条序列。对照[实验查询示例](docs/LAB.md#近-30-秒的-promql)时请核对时间、单位和截断标志，空结果不能当作零值或健康证明。
@@ -108,6 +110,8 @@ python -m microsre ask "检查最近 10 分钟的结账错误率。若有异常�
 ```
 
 工具结果用 `source` 标明来源。`system_clock` 表示本机系统时间，`prometheus`、`loki` 和 `tempo` 分别表示指标、日志和调用链服务，`mcp` 结果还包含具体服务名和工具名。
+
+启用证据后，`ask -v` 会标出成功查询的编号，如 `E001`。需要复核时模型可按页读取本次调查的内存快照，无需再次访问数据源。每次 `ask` 重新编号，不保存到磁盘。原始查询已经截断的部分无法通过翻页补回。完整消息历史仍会发送给模型，复核也会占用输入 Token。
 
 | 选项 | 作用 |
 | --- | --- |
@@ -181,6 +185,7 @@ python -m pytest -v tests/test_prometheus_query.py tests/test_prometheus_results
 python -m pytest -v tests/test_loki.py tests/test_loki_loader.py
 python -m pytest -v tests/test_tempo.py tests/test_tempo_loader.py
 python -m pytest -v tests/test_docker.py tests/test_docker_loader.py
+python -m pytest -v tests/test_evidence.py tests/integration/test_evidence.py
 python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payment_via_sdk
 ```
 
@@ -188,20 +193,22 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 
 ```python
 from microsre.agent.loop import AgentLoop
-from microsre.agent.prompts import SYSTEM_PROMPT
+from microsre.agent.prompts import build_system_prompt
 from microsre.config import load_llm_settings, resolve_max_steps
 from microsre.llm.openai_compatible import OpenAICompatibleClient
 from microsre.tools.loader import load_tool_registry
 
 with load_tool_registry() as registry:
     settings = load_llm_settings()
+    steps = resolve_max_steps()
     with OpenAICompatibleClient(settings=settings) as client:
         agent = AgentLoop(
             llm=client,
             registry=registry,
-            system_prompt=SYSTEM_PROMPT,
-            max_steps=resolve_max_steps(),
+            system_prompt=build_system_prompt(steps, evidence_enabled=registry.evidence_enabled),
+            max_steps=steps,
             max_retries=settings.max_retries,
+            context_budget=settings.context_budget,
         )
         result = agent.run("先查找 microsre_http_ 开头的指标名，再用 PromQL 查询各接口 QPS。")
         print(result.final_answer or result.stop_reason)
@@ -310,6 +317,7 @@ Agent 源码位于 [microsre/](microsre/)，测试位于 [tests/](tests/)。Agen
 | [config](microsre/config/) | 读取当前目录的 `.env` 和 `tools.toml`，校验轮数、模型和工具设置 |
 | [agent](microsre/agent/) | 同步执行循环、消息、统计与系统提示词 |
 | [context](microsre/context/) | 构建每轮输入快照、离线估算 Token、检查可选的单轮预算 |
+| [diagnosis](microsre/diagnosis/) | 在一次调查内保存已脱敏的查询结果，提供证据索引和按编号读取 |
 | [llm](microsre/llm/) | 模型接口、OpenAI 兼容客户端与协议转换 |
 | [tools](microsre/tools/) | 按配置加载系统、Prometheus、Loki、Tempo、Docker 和 MCP 工具，管理连接，统一注册、校验和执行 |
 

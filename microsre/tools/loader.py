@@ -84,7 +84,11 @@ def _register_server(
 def load_tool_registry() -> Iterator[ToolRegistry]:
     """全部工具成功装配后才交给命令，未启用 MCP 时无需启动事件循环。"""
     settings = load_tool_settings()
-    registry = ToolRegistry(_builtins(settings.builtin), max_concurrency=settings.max_concurrency)
+    registry = ToolRegistry(
+        _builtins(settings.builtin),
+        max_concurrency=settings.max_concurrency,
+        evidence_enabled=settings.evidence_enabled,
+    )
     with ExitStack() as stack:
         if settings.prometheus.enabled:
             try:

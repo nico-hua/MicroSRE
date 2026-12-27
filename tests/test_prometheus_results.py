@@ -62,6 +62,17 @@ def test_result_type_preserves_samples(kind: str, samples: object, count: int) -
     assert result["truncated"] is False
 
 
+def test_sensitive_labels_and_text_are_masked_before_return() -> None:
+    """模型回填和证据快照都只能接收已清理的标签和文本。"""
+    labels = {"password": "private-marker", "service": "gateway"}
+    for kind, samples in [("vector", {"value": [1, "0"]}), ("matrix", {"values": [[1, "0"]]})]:
+        result = success(kind, [{"metric": labels, **samples}])
+        assert result["data"] == [
+            {"metric": {"password": "[已隐藏]", "service": "gateway"}, **samples}
+        ]
+    assert success("string", [1, "token=private-marker"])["data"] == [1, "token=[已隐藏]"]
+
+
 @pytest.mark.parametrize("size", [2, 3, 9])
 @pytest.mark.parametrize("kind", ["vector", "matrix"])
 def test_sequence_limit(kind: str, size: int) -> None:

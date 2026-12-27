@@ -43,7 +43,7 @@ Prometheus、Loki 和 Tempo 分别持有自己的连接池，共用[只读 HTTP 
 
 - **传输**　基础地址只取自 `tools.toml`，保留反向代理路径前缀。客户端不继承环境代理，不跟随重定向，不重试。工具超时默认 30 秒，逐次传入 HTTPX，执行 PromQL 时也传给服务端 `timeout`。只接受不超过 1 MiB 的未压缩 JSON。
 - **结果**　`list_metrics` 返回名称列表 `metrics`。名称可能来自历史序列，必须结合样本判断当前状态。`query_prometheus` 按实际 `resultType` 解析 `vector`、`matrix`、`scalar` 或 `string`，保留标签、时间戳和字符串样本值。遇到暂不支持的原生直方图样本时整次查询报错，避免漏掉部分序列。
-- **截断**　PromQL 查询默认返回至多 10 条序列，可设为 1 至 50。两种工具都向服务端多请求一项，以区分刚好达到上限和存在更多数据。结果的紧凑 UTF-8 JSON 至多 16 KiB，只保留完整名称或样本。`truncated=true` 时，即使 `count` 未达到数量上限，最后一条序列也可能只保留部分样本。
+- **脱敏与截断**　PromQL 查询默认返回至多 10 条序列，可设为 1 至 50。两种工具都向服务端多请求一项，以区分刚好达到上限和存在更多数据。指标名称、标签及文本样本先清理常见凭据，再按 16 KiB 紧凑 UTF-8 JSON 限制结果，只保留完整名称或样本。`truncated=true` 时，即使 `count` 未达到数量上限，最后一条序列也可能只保留部分样本。
 - **失败**　可识别的查询语法、参数或类型错误以 `invalid_arguments` 返回修正提示。请求超时、HTTP 408 或 504、API 的 `timeout` 错误均回填 `tool_timeout`。其他连接、HTTP、API 及响应格式错误回填 `execution_error`。不传递完整地址、原始响应或异常正文。
 
 ### Loki 日志与聚合查询
@@ -97,12 +97,21 @@ CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](..
 | `ToolRegistry(tools, max_concurrency=4)`、`register(tool)` | 批量初始化和单个注册共用同一路径。名称须唯一且匹配 `[A-Za-z0-9_-]{1,64}`。超时与参数 Schema 校验全部通过后才写入字典。 |
 | `list_names()` | 按注册顺序返回新的名称列表。 |
 | `get(name)` | 返回原工具的注册记录，名称未知时返回 `None`。 |
-| `for_run(stats, clock=clock)` | 保留并发上限，浅拷贝注册表，复用工具实例、定义缓存和超时配置。本次调查独立维护统计与连续调用记录。 |
+| `for_run(stats, clock=clock)` | 保留并发上限和证据开关，复用命令级工具实例、定义缓存和超时配置。隔离统计、判重和可选的证据库，不继承已绑定其他调查的读取工具。 |
 | `get_definitions()` | 按注册顺序返回仅含名称、描述及参数 Schema 的定义副本。 |
 | `execute_batch(calls) -> list[ToolResult]` | 处理一轮的全部请求。结果与输入等长、同序，成功和失败都保留原 `tool_call_id`。 |
 | `execute(call)` | 复用批处理逻辑，返回一条 `ToolResult`。 |
 
 注册时缓存[工具定义](../microsre/tools/base.py)。每个逻辑轮次通过 `get_definitions()` 取得定义副本。重试直接从同一轮的输入快照复制，客户端改写嵌套参数的默认值不会影响同轮重试、后续轮次或其他调查。
+
+### 调查级证据库
+
+`tools.toml` 中 `[tools]` 的 `evidence_enabled` 默认关闭。启用时，`for_run()` 创建 [EvidenceStore](../microsre/diagnosis/evidence.py)，将绑定该实例的 [read_evidence](TOOLS.md#read_evidence) 注册在本次调查的工具清单末尾。重名会在请求模型前报错。命令级注册器不持有调查数据，`tools list` 不创建证据库。
+
+1. 数据源工具通过本地属性 `provides_evidence` 声明可取证，注册器缓存该属性。模型参数、外部 Schema 或结果中的 `source` 都不能开启取证。
+2. `execute_batch()` 返回后，循环按原始请求顺序核对 `tool_call_id`。仅成功的数据源查询获得编号，空结果和截断结果也保留。每轮独立配对，重试不重放，最后一批即使没有下一轮仍保存。
+3. `Evidence` 保存编号、工具名、调用 ID、逻辑轮次、UTC 采集时间和经工具限量的结果快照。保存时复核脱敏，不复制调用参数或原始 HTTP 响应。`ToolResult.evidence_id` 与 `result` 同级，无编号时序列化省略该字段。
+4. 工作线程只能读取先前批次。`read_evidence` 沿用同一注册器的校验、判重、执行统计和错误通道。读取不访问外部客户端，也不产生新编号。`AgentResult.evidence_index` 只列元数据，`get_evidence(id)` 返回快照副本，未找到时返回 `None`。证据库留在本次结果对象中，不写入磁盘。
 
 ## Agent Loop 执行流程
 
@@ -113,7 +122,8 @@ CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](..
 ```mermaid
 flowchart TD
     Start["创建消息历史与统计"] --> Scope["ToolRegistry.for_run 创建独立的调查状态"]
-    Scope --> Steps{"还有模型轮数？"}
+    Scope --> Evidence["启用证据时创建独立内存库并注册 read_evidence"]
+    Evidence --> Steps{"还有模型轮数？"}
     Steps -->|否| Stop["返回 max_steps，保留历史和统计"]
     Steps -->|是| Round["开始一轮，模型轮数加一"]
     Round --> Definitions["调用 get_definitions 取得工具定义副本"]
@@ -135,7 +145,8 @@ flowchart TD
         Ready -->|否| Collect
     end
     Calls -->|是| Prepare
-    Collect --> Append["AgentLoop 按原顺序回填，保留 tool_call_id"]
+    Collect --> Capture["按请求顺序核对调用 ID，启用时为成功查询编号"]
+    Capture --> Append["AgentLoop 逐条回填，保留 tool_call_id"]
     Append --> Steps
     Run -->|用户中断| Cancel["停止调度，取消未开始的任务"]
     Cancel --> Close["等待已启动的任务结束，回收线程池后释放连接"]
@@ -145,7 +156,7 @@ flowchart TD
 
 ### 轮数和重试
 
-CLI 把同一个解析后的上限传给 `build_system_prompt(steps)` 和 `AgentLoop`。提示词提醒模型预留回答轮次、跨数据源使用相同的绝对时间。这些提示不能保证模型遵守时间范围，也不改变循环或工具调度。实际表现见[联合诊断验收](VALIDATION.md)。
+CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`。提示词提醒模型预留回答轮次、跨数据源使用相同的绝对时间。启用证据后，提示词引导模型优先使用已有信息，按需复核。实际表现仍需通过[联合诊断验收](VALIDATION.md)核实。
 
 只有 `max_steps` 限制调查轮数，默认 10。每轮模型可以请求多个工具，即使最后一轮也要为每个请求回填一条结果。没有工具请求时返回 `final_answer`。若最后一轮仍有工具请求，全部处理完后返回 `max_steps`，`final_answer` 字段为 `None`。模型异常和用户中断沿异常路径处理。
 
@@ -168,6 +179,7 @@ CLI 把同一个解析后的上限传给 `build_system_prompt(steps)` 和 `Agent
 | `get_current_time`、`list_metrics`、`query_prometheus`、`query_loki`、`search_traces`、`get_trace` | 均声明 `supports_concurrency = True`。指标、日志和调用链工具按数据源复用各自的同步 HTTPX 连接池，每次调用分别构造参数并传入超时，不修改客户端的共享配置。 |
 | 自定义工具 | 默认独占执行，前面的任务全部结束后才执行，后续任务等它返回。确认线程安全后可显式启用并发。 |
 | `get_containers`、`get_container_events` | 支持并发。每次调用独立管理端点、超时和子进程，不共享可变执行状态。 |
+| `read_evidence` | 可并发读取快照副本。整批收齐后才写入新编号，同批请求无法预读。 |
 | MCP 工具 | `MCPTool` 允许并发，`concurrency_group` 指向共享的 `MCPClient` 实例。同一会话只提交队首请求，排队不占用工作线程。不同会话可与系统、Prometheus、Loki、Tempo 和 Docker 工具并发，复用命令内的 AnyIO 事件循环。 |
 
 例如并发上限为 2，模型依次请求 `kubernetes__list_pods`、`kubernetes__get_pod_logs` 和 `get_current_time`。前两项共用会话，第二项等待第一项结束。第三项可以和第一项同时执行，即使最先完成，也排在第三条消息中。
@@ -185,7 +197,7 @@ CLI 把同一个解析后的上限传给 `build_system_prompt(steps)` 和 `Agent
 | 错误码 | 触发条件与处理 |
 | --- | --- |
 | `unknown_tool` | 注册器未找到该名称，跳过执行。 |
-| `invalid_arguments` | 本地参数校验失败或远端拒绝参数，不回显原始输入。只有后者计入执行次数。 |
+| `invalid_arguments` | 参数校验失败不计执行次数。进入工具后拒绝参数（如编号不存在或远端拒绝）则计入执行次数。 |
 | `duplicate_call` | 同名同参的连续请求只允许前三次进入执行阶段。 |
 | `tool_timeout` | 工具抛出 `TimeoutError`，或返回、报错时已达到时限。 |
 | `execution_error` | 校验器或工具出现其他异常，返回脱敏错误。 |

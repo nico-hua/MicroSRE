@@ -94,6 +94,7 @@ class QueryLoki(Tool):
     )
     parameters: type[BaseModel] = QueryLokiParams
     supports_concurrency = True
+    provides_evidence = True
 
     def __init__(self, client: LokiClient, *, clock: Callable[[], datetime] = utc_now) -> None:
         """注入只读客户端和可替换的 UTC 时钟。"""

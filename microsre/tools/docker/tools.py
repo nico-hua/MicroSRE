@@ -53,6 +53,7 @@ class GetContainers(Tool):
     )
     parameters: type[BaseModel] = GetContainersParams
     supports_concurrency = True
+    provides_evidence = True
 
     def __init__(self, client: DockerClient, *, clock: Callable[[], datetime] = utc_now) -> None:
         """注入只读客户端及快照时钟。"""
@@ -97,6 +98,7 @@ class GetContainerEvents(Tool):
     )
     parameters: type[BaseModel] = GetContainerEventsParams
     supports_concurrency = True
+    provides_evidence = True
 
     def __init__(self, client: DockerClient, *, clock: Callable[[], datetime] = utc_now) -> None:
         """注入只读客户端及执行时钟。"""

@@ -1,10 +1,11 @@
 """一次调查中模型、工具和调用方共享的数据结构。"""
 
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, Field, JsonValue, model_validator
+from pydantic import BaseModel, Field, JsonValue, PrivateAttr, model_validator
 
 from microsre.agent.stats import ExecutionStats, TokenUsage
+from microsre.diagnosis.evidence import EVIDENCE_ID_PATTERN, Evidence, EvidenceStore
 
 StopReason = Literal["final_answer", "max_steps"]
 ToolErrorCode = Literal[
@@ -32,6 +33,10 @@ class ToolResult(BaseModel, extra="forbid"):
     result: JsonValue = None
     error_code: ToolErrorCode | None = None
     error: str | None = None
+    # 未编号时只省略此字段，保持之前成功和失败消息的 null 字段及序列化顺序。
+    evidence_id: str | None = Field(
+        default=None, pattern=EVIDENCE_ID_PATTERN, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_status(self) -> Self:
@@ -39,7 +44,12 @@ class ToolResult(BaseModel, extra="forbid"):
         if self.status == "success":
             if self.error_code is not None or self.error is not None:
                 raise ValueError("成功结果不能包含错误")
-        elif self.result is not None or self.error_code is None or not self.error:
+        elif (
+            self.result is not None
+            or self.evidence_id is not None
+            or self.error_code is None
+            or not self.error
+        ):
             raise ValueError("失败时应仅提供错误分类和说明")
         return self
 
@@ -84,3 +94,13 @@ class AgentResult(BaseModel, extra="forbid"):
     tool_call_count: int
     stop_reason: StopReason
     stats: ExecutionStats = Field(default_factory=ExecutionStats)
+    _evidence_store: EvidenceStore | None = PrivateAttr(default=None)
+
+    def get_evidence(self, evidence_id: str) -> Evidence | None:
+        """按编号读取本次调查的快照副本，未知编号返回 None。"""
+        return self._evidence_store.get(evidence_id) if self._evidence_store else None
+
+    @property
+    def evidence_index(self) -> list[dict[str, Any]]:
+        """返回本次调查的证据索引，不向调用方开放写入接口。"""
+        return self._evidence_store.index() if self._evidence_store else []

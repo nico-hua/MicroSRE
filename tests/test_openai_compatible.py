@@ -33,6 +33,8 @@ from microsre.llm.exceptions import (
 from microsre.llm.openai_compatible import OpenAICompatibleClient
 from microsre.tools.base import ToolDefinition
 from microsre.tools.builtin.current_time import GetCurrentTime
+from microsre.tools.prometheus.client import PrometheusClient
+from microsre.tools.prometheus.tools import ListMetrics
 from microsre.tools.registry import ToolRegistry
 from tests.fakes import FakeClock, FakeTool
 
@@ -375,6 +377,53 @@ def test_tool_response_usage_stays_out_of_replayed_history() -> None:
     assert second.usage is None
     assistant = json.loads(api.requests[1].content)["messages"][1]
     assert assistant == {"role": "assistant", "content": None, "tool_calls": [call]}
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_evidence_in_http_request_and_estimate(enabled: bool) -> None:
+    """从实际 HTTP 正文核对读取定义与证据编号的估算，关闭时保留旧版空字段。"""
+    call = function_call(name="list_metrics", arguments='{"limit":1}')
+    responses = iter(
+        [
+            completion({"role": "assistant", "tool_calls": [call]}, "tool_calls"),
+            completion({"role": "assistant", "content": "完成"}),
+        ]
+    )
+    api = MockAPI(lambda _: next(responses))
+    prom = MockAPI(httpx.Response(200, json={"status": "success", "data": ["up", "more"]}))
+    with (
+        PrometheusClient("https://prom.invalid", transport=prom.transport) as source,
+        OpenAICompatibleClient(transport=api.transport) as client,
+    ):
+        registry = ToolRegistry([ListMetrics(source)], evidence_enabled=enabled)
+        result = AgentLoop(client, registry=registry).run("发现指标")
+    first, second = [json.loads(request.content) for request in api.requests]
+    assert first["tools"] == second["tools"]
+    names = [item["function"]["name"] for item in first["tools"]]
+    assert names == (["list_metrics", "read_evidence"] if enabled else ["list_metrics"])
+    assert "provides_evidence" not in str(first)
+    reply = second["messages"][-1]
+    payload = {
+        "tool_call_id": "c1",
+        "status": "success",
+        "result": {"source": "prometheus", "metrics": ["up"], "count": 1, "truncated": True},
+        "error_code": None,
+        "error": None,
+    }
+    if enabled:
+        payload["evidence_id"] = "E001"
+        assert result.get_evidence("E001").result == payload["result"]
+    else:
+        assert result.evidence_index == []
+    assert reply["content"] == json.dumps(payload, separators=(",", ":"))
+    estimator = HeuristicTokenEstimator()
+    row = result.stats.context_rounds[-1]
+    assert row.tool_result_tokens == estimator.estimate(
+        json.dumps(reply, ensure_ascii=False, separators=(",", ":"))
+    )
+    assert row.tool_definition_tokens == estimator.estimate(
+        json.dumps(second["tools"], ensure_ascii=False, separators=(",", ":"))
+    )
 
 
 def _run_retry_investigation(settings: LLMSettings) -> tuple[AgentResult, list[bytes]]:

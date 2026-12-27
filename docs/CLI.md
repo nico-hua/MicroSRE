@@ -25,7 +25,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 
 ## 查看和选择工具
 
-`python -m microsre tools list` 按注册顺序显示工具名称和描述。它不读取模型配置，不调用模型、Prometheus、Loki 或 Tempo，也不启动 Docker 子进程。若已启用 MCP，加载时会连接相应服务获取工具清单。
+`python -m microsre tools list` 按注册顺序显示命令级工具的名称和描述。它不读取模型配置，不调用模型、Prometheus、Loki 或 Tempo，也不启动 Docker 子进程。若已启用 MCP，加载时会连接相应服务获取工具清单。
 
 | 来源 | 工具 | 何时注册 |
 | --- | --- | --- |
@@ -40,6 +40,18 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 | MCP | `服务名__工具原名` | 启用对应服务后，按服务声明顺序和 `allowed_tools` 顺序注册 |
 
 缺少 `tools.toml` 时只会列出 `get_current_time`。可将 [tools.example.toml](../tools.example.toml) 复制为当前目录下的 `tools.toml`。若已有配置，请编辑相应表，避免重复声明。修改后重新运行命令生效。
+
+### 在一次调查中复核证据
+
+在 `tools.toml` 已有的 `[tools]` 下设置 `evidence_enabled = true`，默认关闭。开关只接受 TOML 布尔值。它不会启用外部数据源，也无需将 `read_evidence` 写进 `builtin`。只有开始调查时才注册[读取工具](TOOLS.md#read_evidence)，因此 `tools list` 中找不到它。
+
+例如，已启用 Loki 和 Tempo 时，可让模型从一次查询中挑选日志进行核对。以下命令会请求真实模型。
+
+```powershell
+python -m microsre ask "查看近 5 分钟的结账错误日志，选一条有 trace_id 的记录核对调用链。引用证据编号，必要时复核已查到的记录。" -v
+```
+
+成功查询后，工具记录可能显示 `query_loki 成功（E001）`。如果随后看到 `read_evidence 成功（E001）`，表示模型读取了同一份快照。每次 `ask` 都从空库开始，不能在下一个命令里读取上一次的编号。
 
 ### 启用 Prometheus
 
@@ -56,7 +68,7 @@ url = "http://127.0.0.1:9090"
 ```
 
 - `[prometheus]` 与 `[tools]` 同级。启用时必须填写 HTTP(S) 基础地址，可保留反向代理的路径前缀，省略 `/api/v1`。地址不能包含凭据、查询串或片段。默认实验端口为 `9090`，[独立演练示例](LAB.md#启动独立演练项目)使用 `http://127.0.0.1:19090`。宿主机端口改变时手动更新 `url`，Agent 不读取 Compose 环境变量。
-- `tools.builtin` 只控制系统工具。省略时全部启用，`builtin = []` 时全部关闭。若要纯文本问答，还需关闭 Prometheus、Loki、Tempo、Docker 和所有 MCP 服务。
+- `tools.builtin` 只控制系统工具。省略时全部启用，`builtin = []` 时全部关闭。若要纯文本问答，还需关闭证据功能、Prometheus、Loki、Tempo、Docker 和所有 MCP 服务。
 - 运行 `python -m microsre tools list`。按上面的配置且未启用 Loki、Tempo、Docker 或 MCP 时，应依次看到 `get_current_time`、`list_metrics`、`query_prometheus`。只想用 Prometheus 时，设置 `builtin = []`。不要将数据源工具名填入 `builtin`。
 - 旧配置若含失效工具名，命令会提示未知工具并返回退出码 `2`。从 `builtin` 移除相应名称后重试。
 
@@ -405,6 +417,7 @@ python -m microsre ask "结合最近 10 分钟的支付错误日志和 Redis 容
 `ask` 将最终回答写入标准输出（stdout），将详细记录和错误写入标准错误（stderr）。开启 `-v` 后，重点查看以下信息。
 
 - **工具记录**按模型请求顺序列出工具名、脱敏参数和状态。参数摘要仅展示请求中 1 到 100 的整数 `limit`，隐藏 `prefix`、`query` 等自由文本。工具请求次数包含无效参数和被拒绝的重复请求，实际执行次数只统计进入工具实现的调用。
+- **证据编号**仅在启用功能且成功保存或读取时出现在状态栏。详细记录不打印证据正文。读取也计入工具统计，模型最终回答可能引用证据中的信息。
 - **模型统计**区分模型轮数、实际请求次数和重试次数。重试增加请求数，不占用新轮次。
 - **[逐轮上下文](CONTEXT.md)** 的 System、User、Assistant、工具定义、工具结果五列均为本地估算，合计为估算输入。实际输入取自服务端，缺报显示“未知”。对照相邻两行可判断增长来自助手请求还是工具结果。
 - **输入峰值**标明估算输入最多的轮次、其中工具结果占比和各工具的估算 Token。累计估算把历史计入每个发送它的轮次，同轮重试不重复累计。实际峰值仅比较服务端已报告的输入。

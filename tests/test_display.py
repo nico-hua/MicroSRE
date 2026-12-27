@@ -34,7 +34,15 @@ def test_trace_pairs_by_id_within_each_round(capsys: pytest.CaptureFixture[str])
         final_answer="结论",
         messages=[
             Message(role="assistant", tool_calls=[call, other]),
-            Message(role="tool", tool_result=ToolResult(tool_call_id="second", status="success")),
+            Message(
+                role="tool",
+                tool_result=ToolResult(
+                    tool_call_id="second",
+                    status="success",
+                    evidence_id="E001",
+                    result={"evidence_id": "E999"},
+                ),
+            ),
             Message(role="tool", tool_result=failed),
             Message(role="assistant", tool_calls=[call]),
             Message(role="tool", tool_result=ToolResult(tool_call_id="reused", status="success")),
@@ -51,7 +59,7 @@ def test_trace_pairs_by_id_within_each_round(capsys: pytest.CaptureFixture[str])
             elapsed_seconds=1.25,
         ),
     )
-    show_trace(result, {"fake_logs", "list_metrics"})
+    show_trace(result, {"fake_logs", "list_metrics"}, evidence_enabled=True)
     trace = capsys.readouterr().err
     assert "1.25" in trace and "异常原文" not in trace and "结论" not in trace
     assert "limit=3" in trace and "limit=5" in trace
@@ -61,6 +69,7 @@ def test_trace_pairs_by_id_within_each_round(capsys: pytest.CaptureFixture[str])
     ]
     assert "fake_logs" in first and "失败" in first
     assert "list_metrics" in second and "成功" in second
+    assert "E001" in second and "E999" not in trace
     assert "fake_logs" in third and "成功" in third
 
 

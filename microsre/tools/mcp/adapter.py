@@ -15,6 +15,7 @@ class MCPTool(Tool):
     """注册时使用限定名称，发往同一服务的请求复用会话并使用原始名称。"""
 
     supports_concurrency = True
+    provides_evidence = True
 
     def __init__(self, server: str, tool: types.Tool, client: MCPClient) -> None:
         """保存本地来源信息，只向模型提供受限的外部说明和参数定义。"""

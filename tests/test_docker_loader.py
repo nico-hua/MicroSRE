@@ -145,6 +145,46 @@ def _feedback(message: Message, call_id: str) -> dict[str, Any]:
     return result.result
 
 
+def test_docker_evidence_keeps_empty_snapshots_and_event_window(config_file: Path) -> None:
+    """区分容器查询失败与查无记录，历史为空时也保留窗口及有限保留标记。"""
+    config_file.write_text("[tools]\nevidence_enabled=true\n" + DOCKER, encoding="utf-8")
+    window = {"start": "2025-01-01T00:00:00Z", "end": "2025-01-01T00:05:00Z"}
+
+    def docker(command: list[str], timeout_seconds: float) -> str:
+        """模拟查询单个服务失败，其余查询成功但无容器或事件。"""
+        if command[1:3] == ["context", "inspect"]:
+            return "unix:///var/run/docker.sock"
+        if "label=com.docker.compose.service=order" in command:
+            raise OSError("private-marker")
+        return ""
+
+    calls = [
+        ToolCall(tool_call_id="bad", name="get_containers", arguments={"service": "order"}),
+        ToolCall(tool_call_id="now", name="get_containers"),
+        ToolCall(tool_call_id="past", name="get_container_events", arguments=window),
+    ]
+    model = FakeLLM(Message(role="assistant", tool_calls=calls))
+    with (
+        patch(
+            "microsre.tools.loader.DockerClient", return_value=DockerClient(PROJECT, runner=docker)
+        ),
+        load_tool_registry() as registry,
+    ):
+        result = AgentLoop(model, registry=registry, max_steps=1).run("核对容器和历史")
+
+    failed = result.messages[-3].tool_result
+    assert failed and failed.error_code == "execution_error" and failed.evidence_id is None
+    assert "private-marker" not in failed.model_dump_json()
+    current = _feedback(result.messages[-2], "now")
+    past = _feedback(result.messages[-1], "past")
+    assert past["history_limited"] and {key: past[key] for key in window} == window
+    for key, call, payload in [("E001", calls[1], current), ("E002", calls[2], past)]:
+        record = result.get_evidence(key)
+        assert record and record.tool_name == call.name and record.tool_call_id == call.tool_call_id
+        assert record.result == payload and payload["count"] == 0 and payload["data"] == []
+    assert result.get_evidence("E003") is None
+
+
 def test_agent_follows_loki_dependency(config_file: Path) -> None:
     """从 Loki 的直接依赖异常获取服务名，联合核对当前状态和同一窗口的历史事件。"""
     config_file.write_text(

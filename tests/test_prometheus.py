@@ -198,6 +198,13 @@ def test_invalid_payload(payload: object) -> None:
     assert result.error_code == "execution_error" and "PrometheusResponseError" in str(result.error)
 
 
+def test_discovery_masks_credentials_in_names() -> None:
+    """即使远端把敏感信息写进名称，工具也只返回脱敏值。"""
+    response = httpx.Response(200, json={"status": "success", "data": ["token=private-marker"]})
+    reply = execute(response)
+    assert reply.status == "success" and reply.result["metrics"] == ["token=[已隐藏]"]
+
+
 def test_bounded_stream_and_result() -> None:
     """没有 Content-Length 时也须及时停止读取，结果大小按转义后的 UTF-8 字节计。"""
 

@@ -80,6 +80,12 @@ show_trace(result, {tool.name})
 
 消息中嵌套的 JSON 字符串包含转义字符。Schema 中声明的默认值可见，执行时才补齐的参数不加入助手历史。历史 `usage`、本地超时、并发设置和统计记录都不发送。估算不含消息数组外层括号与消息间逗号、请求头、模型名、`stream`、`tool_choice` 等请求选项。
 
+### 证据读取对上下文的影响
+
+在 `tools.toml` 的 `[tools]` 下开启 `evidence_enabled = true` 后，CLI 的复核提示计入 `system_tokens`，[read_evidence](TOOLS.md#read_evidence) 的定义从第一轮计入 `tool_definition_tokens`。查询成功后，下一轮会收到含 `evidence_id` 的完整工具消息。编号与原结果一起计入该工具，证据索引和库内副本不另计。未编号的消息保留原序列化格式。
+
+例如，先查 Loki 再读快照。第三轮输入同时包含原始日志结果和读取页，分工具统计分别列在 `query_loki` 和 `read_evidence` 下。读取能避免重复访问数据源，仍会增加上下文和工具次数。没有裁剪、摘要或自动替换。末轮回填若未再发送，证据仍能从 `AgentResult` 读取，但不会增加输入估算。
+
 若自定义客户端的消息无法按 Chat Completions 协议编码，例如工具参数含非有限数值，仅对这批消息改用去掉 `usage` 的内部消息 JSON 近似估算。客户端仍收到原消息，OpenAI 兼容客户端的校验规则保持不变。
 
 ### 默认算法与替换方式
@@ -146,6 +152,8 @@ for previous, current in zip(stats.context_rounds, stats.context_rounds[1:]):
 python -m pytest -v tests/test_budget.py tests/test_config.py tests/test_context_manager.py
 python -m pytest -v tests/test_context.py tests/integration/test_diagnosis.py
 python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http_history_and_configured_timeout
+python -m pytest -v tests/test_openai_compatible.py::test_evidence_in_http_request_and_estimate
+python -m pytest -v tests/test_evidence.py tests/integration/test_evidence.py
 python -m pytest -v tests/test_cli.py tests/test_display.py
 ```
 

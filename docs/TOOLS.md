@@ -1,6 +1,6 @@
 # Agent 工具设计
 
-MicroSRE 自带 **8 个只读工具**。默认只启用系统时间。Prometheus、Loki、Tempo 和 Docker 可独立启用，分别用于查指标、查日志、还原调用路径和核对容器状态与事件。
+MicroSRE 提供 **8 个系统和数据源工具**，以及一个可选的调查内证据读取工具。默认只启用系统时间。Prometheus、Loki、Tempo 和 Docker 可独立启用，分别用于查指标、查日志、还原调用路径和核对容器状态与事件。
 
 | 工具 | 适合回答的问题 | 数据来源 | 何时可用 |
 | --- | --- | --- | --- |
@@ -12,8 +12,9 @@ MicroSRE 自带 **8 个只读工具**。默认只启用系统时间。Prometheus
 | [`get_trace`](#get_trace) | 给定一次请求，哪个服务在等待下游？错误如何向上传播？ | Tempo 调用树 | 启用 Tempo |
 | [`get_containers`](#get_containers) | 哪些实例仍在运行？已停止的实例何时退出？ | 本机 Compose 项目容器 | 启用 Docker |
 | [`get_container_events`](#get_container_events) | 异常窗口内哪些容器停止、启动或改变了健康状态？ | 本机 Docker 事件历史 | 启用 Docker |
+| [`read_evidence`](#read_evidence) | 能否核对刚才查询里的一条记录，不重复访问数据源？ | 当前调查的内存快照 | `tools.evidence_enabled = true`，仅在调查内可用 |
 
-还可以通过 [MCP 接入外部工具](#mcp-外部工具)。在当前工作目录运行 `python -m microsre tools list` 可查看实际启用的工具。该命令无需模型配置，不请求 Prometheus、Loki 或 Tempo，不启动 Docker 子进程，但会连接已启用的 MCP 服务发现工具。
+还可以通过 [MCP 接入外部工具](#mcp-外部工具)。在当前工作目录运行 `python -m microsre tools list` 可查看命令级工具，不含 `read_evidence`。该命令无需模型配置，不请求 Prometheus、Loki 或 Tempo，不启动 Docker 子进程，但会连接已启用的 MCP 服务发现工具。
 
 下文的输入是模型提交的 `arguments`，输出是工具成功时的 `result`。各工具均用示例值说明格式。
 
@@ -465,6 +466,65 @@ MicroSRE 自带 **8 个只读工具**。默认只启用系统时间。Prometheus
 两个工具只允许本机 Unix 套接字或 Windows 命名管道。每次调用核实并固定端点，按 Compose 项目和服务标签筛选、复核，排除一次性容器。模型不能指定项目、命令、端点或任意过滤表达式。固定模板只提取必要字段，不返回环境变量、挂载路径、完整标签、健康检查日志或原始错误信息。
 
 一次调用内所有子进程共用默认 30 秒时限，超时返回 `tool_timeout`。非法参数返回 `invalid_arguments`。Docker 不可用、权限不足、命令失败、输出超限或响应异常返回 `execution_error`。子进程输出上限为 1 MiB，工具结果按 16 KiB 紧凑 UTF-8 JSON 限制，仅保留完整记录。详见[直接查询示例](CLI.md#直接查询容器状态和事件)和[Redis 验证步骤](LAB.md#核对容器状态和历史事件)。
+
+## read_evidence
+
+**按编号复核本次调查中已返回的记录。** 例如，先从 Loki 取得一批日志，后续需要核对其中一笔请求的 `trace_id` 时，可以直接读快照。若原始消息已包含足够的信息，直接使用即可。要获取更新的数据或原查询未返回的记录，需要调整查询后访问数据源。
+
+在 `tools.toml` 的 `[tools]` 下设置 `evidence_enabled = true`。每次调查从 `E001` 开始。Prometheus、Loki、Tempo、Docker 和白名单 MCP 工具查询成功后，回填的 `ToolResult` 在 `result` 同级附上 `evidence_id`。空结果、未找到 Trace 的成功响应和已截断结果同样编号。系统时间、失败请求和读取本身不编号。
+
+| 参数 | 约束 |
+| --- | --- |
+| `evidence_id` | 必填，使用本次调查已返回的编号，如 `E001`。编号仅在当前调查内有效。 |
+| `offset` | 从 0 开始的记录偏移，默认 0，非负整数。 |
+| `limit` | 最多读取的完整记录数，默认 10，范围 1 至 50。 |
+
+例如，复核 [list_metrics 示例](#list_metrics)中的第二个名称。
+
+```json
+{"evidence_id": "E001", "offset": 1, "limit": 1}
+```
+
+```json
+{
+  "evidence_id": "E001",
+  "tool_name": "list_metrics",
+  "round_number": 1,
+  "collected_at": "2026-01-01T00:00:30Z",
+  "source": "prometheus",
+  "truncated": false,
+  "offset": 1,
+  "limit": 1,
+  "total": 2,
+  "count": 1,
+  "has_more": false,
+  "page_truncated": false,
+  "data": ["microsre_http_requests_total"]
+}
+```
+
+### 如何读取一页
+
+- [ReadEvidence](../microsre/tools/evidence.py) 只查本次调查的 [EvidenceStore](../microsre/diagnosis/evidence.py)。整批执行完才保存新证据，同批请求不能提前读取。不存在的编号和非法参数返回 `invalid_arguments`。连续第 4 次相同读取仍会收到 `duplicate_call`。
+- `data` 统一返回列表。按原结果的 `metrics` 名称或 `data` 记录分页，矩阵的一条序列视为一条记录。Prometheus 标量或字符串样本对作为整体，例如 `[[1767225600,"0"]]`。MCP 读取 `content`，保留服务名和工具名。普通文本和非列表结果各占一条。
+- `total` 仅统计快照内可读的记录。`count` 是当页实际返回数。若 `has_more=true`，下次将 `offset` 增加 `count`。偏移达到或超过总数时返回空页。
+- 每页紧凑 UTF-8 JSON 最多 16 KiB。`page_truncated=true` 表示有整条记录因本页空间不足而未返回。若此时 `count=0`，单条记录已放不下，可将偏移增加 1 跳过这条并说明缺口。普通空页不会设置这个标志。
+- `truncated` 只反映原查询截断，翻到最后一页也不会清除。`partial`、`found`、`history_limited` 以及原查询时间窗口等信息按来源保留。`collected_at` 是本地保存时间，不能代替日志时间、采样时间或查询窗口。
+
+### 在 Python 中核对证据
+
+使用 [AgentLoop 返回的 result](../README.md#工具调用) 即可读取。返回值是独立副本，原工具连接关闭后仍然可用。下一次 `run()` 会建立新的证据库。
+
+```python
+for item in result.evidence_index:
+    print(item["evidence_id"], item["tool_name"], item["round_number"])
+
+entry = result.get_evidence("E001")
+if entry is not None:
+    snapshot = entry.result
+```
+
+[离线联合用例](../tests/integration/test_evidence.py)从 Loki 快照第二条日志读取 `trace_id`，用 Tempo 核对同一 Span，检查整个调查只向 Loki 发起一次 HTTP 请求。
 
 ## MCP 外部工具
 

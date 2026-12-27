@@ -68,6 +68,7 @@ class SearchTraces(Tool):
     )
     parameters: type[BaseModel] = SearchTracesParams
     supports_concurrency = True
+    provides_evidence = True
 
     def __init__(self, client: TempoClient, *, clock: Callable[[], datetime] = utc_now) -> None:
         """注入命令级客户端和 UTC 时钟。"""
@@ -163,6 +164,7 @@ class GetTrace(Tool):
     )
     parameters: type[BaseModel] = GetTraceParams
     supports_concurrency = True
+    provides_evidence = True
 
     def __init__(self, client: TempoClient) -> None:
         """复用命令内的 Tempo 客户端。"""

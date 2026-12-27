@@ -2,6 +2,8 @@
 [tools]
 # 所有工具共享的并发上限，设为 1 时按请求顺序串行执行。
 max_concurrency = 4
+# 启用后在每次调查内保存成功查询的快照，并提供 read_evidence 按编号复核。
+evidence_enabled = false
 # 缺省启用全部系统工具。空数组只关闭系统工具，不影响其他数据源。
 builtin = ["get_current_time"]
 

@@ -35,7 +35,8 @@ class Tool(Protocol):
     """注册器按 Pydantic 模型或 JSON Schema 校验输入。
 
     线程安全的工具可声明 supports_concurrency = True。共享同一非并发资源的工具
-    用 concurrency_group 指向该资源实例。这两项都是可选的本地执行信息。
+    用 concurrency_group 指向该资源实例。只有返回已限量诊断数据的工具才声明
+    provides_evidence = True。这些本地属性不进入模型可见的工具定义。
     """
 
     name: str

@@ -74,11 +74,24 @@ class AgentLoop:
                 final_answer = assistant.content
                 break
 
-            for result in registry.execute_batch(assistant.tool_calls):
+            results = registry.execute_batch(assistant.tool_calls)
+            # 工作线程全部返回后才编号。调用标识只在本批唯一，跨轮不能复用映射。
+            for call, result in zip(assistant.tool_calls, results, strict=True):
+                if result.tool_call_id != call.tool_call_id:
+                    raise ValueError("工具结果与本轮请求不匹配")
+                if registry.evidence_store is not None and result.status == "success":
+                    entry = registry.get(call.name)
+                    if entry is not None and entry.provides_evidence:
+                        result.evidence_id = registry.evidence_store.save(
+                            tool_name=call.name,
+                            tool_call_id=call.tool_call_id,
+                            round_number=stats.model_call_count,
+                            result=result.result,
+                        )
                 messages.append(Message(role="tool", tool_result=result))
 
         stats.elapsed_seconds = self._clock() - started
-        return AgentResult(
+        investigation = AgentResult(
             final_answer=final_answer,
             messages=messages,
             model_call_count=stats.model_call_count,
@@ -86,6 +99,8 @@ class AgentLoop:
             stop_reason="final_answer" if final_answer is not None else "max_steps",
             stats=stats,
         )
+        investigation._evidence_store = registry.evidence_store
+        return investigation
 
     def _request_model(self, context: ModelContext, stats: ExecutionStats) -> Message:
         """仅重试本轮请求，不重复追加助手消息或执行上一轮工具。"""

@@ -104,13 +104,17 @@ def ask(
                     registry=registry,
                     max_steps=steps,
                     max_retries=settings.max_retries,
-                    system_prompt=build_system_prompt(steps),
+                    system_prompt=build_system_prompt(
+                        steps, evidence_enabled=registry.evidence_enabled
+                    ),
                     context_budget=settings.context_budget,
                 )
                 result = agent.run(question.strip())
 
         if verbose:
-            show_trace(result, set(registry.list_names()))
+            show_trace(
+                result, set(registry.list_names()), evidence_enabled=registry.evidence_enabled
+            )
         if result.stop_reason == "max_steps":
             typer.echo(f"已达到最大轮数（{steps} 轮），调查未完成。", err=True)
             raise typer.Exit(3)

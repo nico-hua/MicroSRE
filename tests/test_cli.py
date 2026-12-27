@@ -153,6 +153,7 @@ def test_help_and_version_never_create_client(
     [
         (None, BUILTIN_NAMES),
         ("[tools]", BUILTIN_NAMES),
+        ("[tools]\nevidence_enabled = true", BUILTIN_NAMES),
         ('[tools]\nbuiltin = ["get_current_time"]', ["get_current_time"]),
         (PROMETHEUS, ["get_current_time", "list_metrics", "query_prometheus"]),
         ("[tools]\nbuiltin=[]\n" + PROMETHEUS, ["list_metrics", "query_prometheus"]),
@@ -243,6 +244,7 @@ def test_ask_injects_prompt_without_tools(tmp_path: Path, monkeypatch: pytest.Mo
     system, user = model.histories[0]
     assert user == Message(role="user", content="什么是微服务？")
     assert system.role == "system" and system.content
+    assert "read_evidence" not in system.content
     for term in ("故障诊断", "中文", "不可信", "候选根因", "支持证据", "待确认信息", "修复建议"):
         assert term in system.content
     client.__exit__.assert_called_once()
@@ -314,6 +316,55 @@ def test_reasoning_alone_is_not_an_answer(monkeypatch: pytest.MonkeyPatch) -> No
     assert result.exit_code == 1 and not result.stdout
     assert "内部分析" not in result.output
     assert "响应无效" in result.stderr
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_ask_reads_evidence_without_printing_snapshots(
+    verbose: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """仅调查期间启用读取工具，详细模式显示来源与回读编号，隐藏正文和非法编号。"""
+    (tmp_path / "tools.toml").write_text(
+        "[tools]\nevidence_enabled = true\n" + PROMETHEUS, encoding="utf-8"
+    )
+    query = MagicMock(return_value=["private_metric"])
+    monkeypatch.setattr("microsre.tools.prometheus.client.PrometheusClient.list_metrics", query)
+
+    def read(history: Sequence[Message]) -> Message:
+        """使用实际回填的编号，再请求一个非法编号，验证错误不会泄露参数。"""
+        feedback = history[-1].tool_result
+        assert feedback and feedback.evidence_id == "E001"
+        return Message(
+            role="assistant",
+            tool_calls=[
+                ToolCall(tool_call_id=str(i), name="read_evidence", arguments={"evidence_id": eid})
+                for i, eid in enumerate((feedback.evidence_id, "private_id"))
+            ],
+        )
+
+    model = FakeLLM(
+        Message(role="assistant", tool_calls=[ToolCall(tool_call_id="1", name="list_metrics")]),
+        read,
+        Message(role="assistant", content="已核对。"),
+    )
+    use_model(monkeypatch, model)
+    result = CliRunner().invoke(app, ["ask", "核对指标", *(["-v"] if verbose else [])])
+
+    assert result.exit_code == 0, result.exception
+    assert result.stdout.strip() == "已核对。"
+    query.assert_called_once()
+    prompt = model.histories[0][0].content
+    assert prompt and "read_evidence" in prompt and "evidence_id" in prompt
+    assert "private" not in result.output
+    if not verbose:
+        assert not result.stderr
+        return
+    calls, _, context = result.stderr.partition("逐轮上下文")
+    rows = [line for line in calls.splitlines() if "成功" in line]
+    assert len(rows) == 2
+    assert "list_metrics" in rows[0] and "read_evidence" in rows[1]
+    assert all("E001" in row for row in rows)
+    assert "invalid_arguments" in calls
+    assert "read_evidence" in context and "未知工具" not in result.stderr
 
 
 def test_ask_follows_the_evidence_and_shows_only_safe_activity(

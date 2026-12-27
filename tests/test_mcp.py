@@ -165,6 +165,41 @@ def test_mcp_validation_errors_and_following_requests(server: FakeMCP) -> None:
     assert len(server.calls) == 4
 
 
+def test_mcp_evidence_uses_sanitized_result_without_replay(server: FakeMCP) -> None:
+    """远端失败不占编号，核对已脱敏的白名单工具结果时不再请求 MCP。"""
+    Path("tools.toml").write_text("[tools]\nevidence_enabled=true\n" + SERVER, encoding="utf-8")
+    server.reply.structuredContent = {"service": "order", "password": "private-marker"}
+    calls = [
+        ToolCall(tool_call_id="bad", name="cluster__logs", arguments={"error": "rejected"}),
+        ToolCall(tool_call_id="ok", name="cluster__logs", arguments={"filter": "private-input"}),
+    ]
+    read = ToolCall(tool_call_id="read", name="read_evidence", arguments={"evidence_id": "E001"})
+    model = FakeLLM(
+        Message(role="assistant", tool_calls=calls),
+        Message(role="assistant", tool_calls=[read]),
+        Message(role="assistant", content="已核对"),
+    )
+    with load_tool_registry() as registry:
+        result = AgentLoop(model, registry=registry).run("检查订单")
+
+    failed, saved, fetched = [m.tool_result for m in model.histories[-1] if m.role == "tool"]
+    assert failed and failed.error_code == "execution_error" and failed.evidence_id is None
+    assert saved and saved.evidence_id == "E001"
+    evidence = result.get_evidence("E001")
+    assert evidence and evidence.tool_name == "cluster__logs" and evidence.tool_call_id == "ok"
+    assert evidence.result == saved.result
+    assert evidence.result == {
+        "source": "mcp",
+        "server": "cluster",
+        "tool": "logs",
+        "content": {"service": "order", "password": "[已隐藏]"},
+    }
+    assert fetched and fetched.status == "success" and fetched.evidence_id is None
+    assert isinstance(fetched.result, dict) and fetched.result["evidence_id"] == "E001"
+    assert "order" in str(fetched.result["data"]) and "private-" not in str(fetched.result)
+    assert result.get_evidence("E002") is None and len(server.calls) == 2
+
+
 @pytest.mark.parametrize("failure", ["init-error", "discovery-error"])
 def test_partial_failure_is_fatal_and_sanitized(server: FakeMCP, failure: str) -> None:
     """第二个服务连接或发现失败时，已经建立的连接均须关闭。"""

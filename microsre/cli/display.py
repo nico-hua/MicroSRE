@@ -11,6 +11,7 @@ from rich.text import Text
 from microsre.agent.messages import AgentResult, ToolCall, ToolResult
 from microsre.agent.stats import ExecutionStats
 from microsre.config import CONFIG_KEYS
+from microsre.diagnosis.evidence import EVIDENCE_ID_PATTERN
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
     LLMConfigurationError,
@@ -22,6 +23,7 @@ from microsre.llm.exceptions import (
     LLMTimeoutError,
     LLMUnsupportedToolError,
 )
+from microsre.tools.evidence import ReadEvidence
 
 
 def format_model_error(error: LLMError) -> str:
@@ -74,13 +76,19 @@ def _argument_summary(call: ToolCall) -> str:
     return " ".join(parts) or "—"
 
 
-def _status(result: ToolResult | None) -> Text:
-    """只展示执行状态和已知的错误类型，不输出工具原文。"""
+def _status(result: ToolResult | None, *, reading_evidence: bool) -> Text:
+    """仅展示执行状态、已知错误分类和成功保存或读取的证据编号。"""
     if result is None:
         return Text("未回填", style="yellow")
-    if result.status == "success":
-        return Text("成功", style="green")
-    return Text(f"失败 ({result.error_code})", style="red")
+    if result.status == "error":
+        return Text(f"失败 ({result.error_code})", style="red")
+    # 读取不会产生新编号。只信任本地读取工具确认的编号，不回显模型输入。
+    evidence_id: object = result.evidence_id
+    if reading_evidence and isinstance(result.result, dict):
+        evidence_id = result.result.get("evidence_id")
+    if isinstance(evidence_id, str) and re.fullmatch(EVIDENCE_ID_PATTERN, evidence_id):
+        return Text(f"成功（{evidence_id}）", style="green")
+    return Text("成功", style="green")
 
 
 def _token_count(count: int | None) -> str:
@@ -163,8 +171,13 @@ def _show_context(console: Console, stats: ExecutionStats, tool_names: set[str])
     )
 
 
-def show_trace(result: AgentResult, tool_names: set[str]) -> None:
+def show_trace(
+    result: AgentResult, tool_names: set[str], *, evidence_enabled: bool = False
+) -> None:
     """调查结束后将脱敏记录和执行循环的统计写入标准错误。"""
+    # 命令级注册器不包含仅在本次调查内注册的读取工具。
+    if evidence_enabled:
+        tool_names = tool_names | {ReadEvidence.name}
     console = Console(stderr=True, markup=False, highlight=False)
     table = Table(box=box.SIMPLE, header_style="bold cyan", padding=(0, 1))
     for label in ("序号", "工具", "参数摘要", "状态"):
@@ -181,11 +194,15 @@ def show_trace(result: AgentResult, tool_names: set[str]) -> None:
             if item.tool_result is not None
         }
         for call in message.tool_calls:
+            name = _tool_label(call.name, tool_names)
             table.add_row(
                 str(table.row_count + 1),
-                _tool_label(call.name, tool_names),
+                name,
                 _argument_summary(call),
-                _status(results.get(call.tool_call_id)),
+                _status(
+                    results.get(call.tool_call_id),
+                    reading_evidence=evidence_enabled and name == ReadEvidence.name,
+                ),
             )
     if table.row_count:
         console.print(table)

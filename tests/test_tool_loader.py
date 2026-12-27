@@ -31,7 +31,9 @@ def test_missing_selection_registers_all_tools(config_file: Path, content: str |
     settings = load_tool_settings()
     assert settings.builtin is None
     assert settings.max_concurrency == 4
+    assert settings.evidence_enabled is False
     with load_tool_registry() as registry:
+        assert registry.evidence_enabled is False
         assert registry.max_concurrency == 4
         assert registry.list_names() == ALL_NAMES
         assert [item["name"] for item in registry.get_definitions()] == ALL_NAMES
@@ -43,8 +45,32 @@ def test_example_matches_default_registration(config_file: Path) -> None:
     config_file.write_bytes(example.read_bytes())
     assert load_tool_settings().builtin == ALL_NAMES
     with load_tool_registry() as registry:
+        assert registry.evidence_enabled is False
         assert registry.max_concurrency == 4
         assert registry.list_names() == ALL_NAMES
+
+
+@pytest.mark.parametrize("value", ["1", '"true"', "[]", '"private-marker"'])
+def test_evidence_switch_requires_toml_boolean(config_file: Path, value: str) -> None:
+    """证据开关拒绝隐式转换，错误中只提示配置位置。"""
+    config_file.write_text(f"[tools]\nevidence_enabled = {value}", encoding="utf-8")
+    with pytest.raises(ToolConfigurationError, match="tools.evidence_enabled") as caught:
+        load_tool_settings()
+    assert "private-marker" not in str(caught.value)
+
+
+def test_reader_is_bound_only_to_one_investigation(config_file: Path) -> None:
+    """仅复制普通注册项，每次派生调查都绑定独立的读取入口。"""
+    config_file.write_text("[tools]\nbuiltin=[]\nevidence_enabled=true", encoding="utf-8")
+    with load_tool_registry() as registry:
+        assert registry.evidence_enabled and registry.evidence_store is None
+        first = registry.for_run(ExecutionStats())
+        second = first.for_run(ExecutionStats())
+        assert registry.list_names() == []
+        assert first.list_names() == second.list_names() == ["read_evidence"]
+        assert first.get("read_evidence") is not second.get("read_evidence")
+        assert first.evidence_store is not None and second.evidence_store is not None
+        assert first.evidence_store is not second.evidence_store
 
 
 @pytest.mark.parametrize(("selection", "names"), [("", ALL_NAMES), ("builtin = []", [])])

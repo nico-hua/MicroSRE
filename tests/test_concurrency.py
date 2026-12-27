@@ -25,6 +25,7 @@ class Probe:
     description = "离线查询"
     parameters: type[BaseModel] = LogQuery
     supports_concurrency = True
+    provides_evidence = True
 
     def __init__(self, action: Callable[[str], str]) -> None:
         """注入每个服务的测试动作。"""
@@ -141,7 +142,8 @@ def test_one_worker_preserves_order_even_across_resource_groups() -> None:
     assert order == ["first", "second", "third"]
 
 
-def test_out_of_order_completion_and_model_retry() -> None:
+@pytest.mark.parametrize("evidence_enabled", [False, True])
+def test_out_of_order_completion_and_model_retry(evidence_enabled: bool) -> None:
     """首个查询必须等第三个查询进入，验证及时补位、下一轮历史和重试不重放。"""
     last_started = Event()
     first_started = Event()
@@ -163,7 +165,7 @@ def test_out_of_order_completion_and_model_retry() -> None:
 
     batch = Message(role="assistant", tool_calls=calls("first", "second", "third"))
     model = FakeLLM(batch, LLMTimeoutError(), Message(role="assistant", content="完成"))
-    registry = ToolRegistry([Probe(lookup)], max_concurrency=2)
+    registry = ToolRegistry([Probe(lookup)], max_concurrency=2, evidence_enabled=evidence_enabled)
     result = AgentLoop(model, registry=registry, sleep=lambda _: None).run("调查")
     assert finished[0] == "second" and sorted(finished) == ["first", "second", "third"]
     assert model.histories[1] == model.histories[2] == result.messages[:-1]
@@ -175,6 +177,16 @@ def test_out_of_order_completion_and_model_retry() -> None:
     ]
     assert result.stats.retry_count == 1 and result.stats.model_request_count == 3
     assert result.tool_call_count == result.stats.tool_execution_count == 3
+    assert model.tools[0] == model.tools[1] == model.tools[2]
+    if evidence_enabled:
+        assert [r.evidence_id for r in replies] == ["E001", "E002", "E003"]
+        assert [row["tool_call_id"] for row in result.evidence_index] == ["q0", "q1", "q2"]
+        for reply in replies:
+            entry = result.get_evidence(reply.evidence_id)
+            assert entry and entry.result == reply.result and entry.round_number == 1
+    else:
+        assert result.evidence_index == []
+        assert all("evidence_id" not in reply.model_dump() for reply in replies)
 
 
 def test_validation_precedes_parallel_invoke_and_errors_remain_ordered() -> None:

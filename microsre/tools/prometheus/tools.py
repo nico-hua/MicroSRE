@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, JsonValue, field_validator, model_validat
 
 from microsre.tools.base import Tool, ToolArgumentError, resolve_tool_timeout
 from microsre.tools.common.results import MAX_POINTS, MAX_RESULT_BYTES, bounded_result, json_size
+from microsre.tools.common.sanitize import clean_text, redact
 from microsre.tools.common.time import (
     UTCTime,
     format_time,
@@ -43,6 +44,7 @@ class ListMetrics(Tool):
     )
     parameters: type[BaseModel] = ListMetricsParams
     supports_concurrency = True
+    provides_evidence = True
 
     def __init__(self, client: PrometheusClient) -> None:
         """使用加载器管理的只读数据源。"""
@@ -72,7 +74,8 @@ class ListMetrics(Tool):
         }
         # 用最大可能的 count 和较长的 false 预留 JSON 外壳，逐项计入引号和分隔符。
         remaining = MAX_RESULT_BYTES - json_size(result)
-        for name in names[:limit]:
+        for original in names[:limit]:
+            name = clean_text(original)
             size = json_size(name) + bool(metrics)
             if size > remaining:
                 break
@@ -133,6 +136,7 @@ class QueryPrometheus(Tool):
     )
     parameters: type[BaseModel] = QueryPrometheusParams
     supports_concurrency = True
+    provides_evidence = True
 
     def __init__(
         self, client: PrometheusClient, *, clock: Callable[[], datetime] = utc_now
@@ -172,6 +176,10 @@ class QueryPrometheus(Tool):
                 limit=limit + 1,
                 timeout_seconds=timeout_seconds,
             )
-        return bounded_result(
-            "prometheus", response["resultType"], timing, response["result"], limit
-        )
+        # 在计算结果字节数之前清理外部标签和文本，避免敏感值进入历史和证据。
+        kind, data = response["resultType"], response["result"]
+        if kind in ("vector", "matrix"):
+            data = [row | {"metric": redact(row["metric"])} for row in data[: limit + 1]]
+        elif kind == "string":
+            data = [data[0], clean_text(data[1])]
+        return bounded_result("prometheus", kind, timing, data, limit)
