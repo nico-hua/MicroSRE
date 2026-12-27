@@ -46,7 +46,7 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 
 ## 目标架构与边界
 
-手写 Agent Loop，用 Pydantic v2 定义结构化数据，以及系统、Prometheus 和 Loki 工具的参数。MCP 工具按远端 JSON Schema 在本地校验，禁止自动获取外部 Schema 引用。不引入 LangChain、LangGraph 或 AutoGen。下表中尚未实现的模块按需创建。
+手写 Agent Loop，用 Pydantic v2 定义结构化数据，以及系统、Prometheus、Loki 和 Tempo 工具的参数。MCP 工具按远端 JSON Schema 在本地校验，禁止自动获取外部 Schema 引用。不引入 LangChain、LangGraph 或 AutoGen。下表中尚未实现的模块按需创建。
 
 | 模块 | 职责与约束 |
 | --- | --- |
@@ -68,9 +68,10 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 - 每轮将全部工具请求一次性交给 `ToolRegistry.execute_batch()`。在调用线程按请求顺序校验、标准化和跨轮判重，按原始索引收齐结果并汇总统计。成功和失败都保留 `tool_call_id`，按请求顺序回填完毕才能进入下一轮。最后一轮也要完整回填。正常停止原因只有 `final_answer` 和 `max_steps`。
 - `tools.toml` 中 `[tools]` 的 `max_concurrency` 为正整数，默认 4，设为 1 时严格按请求顺序串行。并发上限不限制请求总数。新工具默认独占执行，确认线程安全后才声明 `supports_concurrency = True`。共享同一 MCP 客户端的工具用 `concurrency_group` 标识该实例，每组只提交队首，排队不占用线程。
 - 工具可用类或实例属性 `timeout_seconds` 声明有限正秒数，默认 30 秒。从实际执行开始计时，不含校验和排队。并发和超时配置仅供本地使用，禁止暴露给模型或通过调用参数修改。将时限传给支持超时的底层 I/O，丢弃迟到结果并回填 `tool_timeout`。用户中断时停止调度、取消未开始的任务，等待已启动任务结束并回收线程池后再释放工具连接。
-- `tools.builtin` 只选择系统工具，数据源以独立顶层表显式启用。`tools list` 不请求 Prometheus 或 Loki。数据源客户端只访问代码指定的只读 API，不跟随重定向、不继承环境代理，不允许模型修改地址和超时。错误不得回显完整地址、凭据或原始响应。
+- `tools.builtin` 只选择系统工具，数据源以独立顶层表显式启用。`tools list` 不请求 Prometheus、Loki 或 Tempo。数据源客户端只访问代码指定的只读 API，不跟随重定向、不继承环境代理，不允许模型修改地址和超时。错误不得回显完整地址、凭据或原始响应。
 - Prometheus 工具共用命令内的只读客户端。用 `list_metrics` 发现指标名，用 `query_prometheus` 获取即时或范围样本。PromQL 交给服务端解析，禁止在工具中硬编码业务指标或故障结论。按实际 `resultType` 校验结果，保留数值字符串。
 - `query_loki` 仅用 LogQL 查询 `/loki/api/v1/query_range`，工具实现不预判表达式类型。按[日志工具约定](docs/TOOLS.md#query_loki)合并日志流或处理聚合序列。标签、元数据和正文先脱敏，保留纳秒精度。用 `request_id`、`trace_id` 核对传播路径，区分直接依赖失败与上游错误。
+- 已知 `trace_id` 时用 [get_trace](docs/TOOLS.md#get_trace) 核对调用树，否则按需用 `search_traces` 搜索候选。只保留脱敏的必要属性，区分缺失父节点、本地截断与暂未查到。父 Span 含子调用等待时间，禁止直接累加耗时。
 - 在数据源侧过滤并限制数量，同时限制响应体和最终结果大小。区分零值、空结果、截断和调用失败。按工具约束校验时间范围并限制样本数量，截断时保留完整日志或样本并标记结果不完整。
 - 默认仅提供只读诊断。MCP 服务默认关闭，只加载显式启用的服务和已确认只读的白名单工具。外部工具描述、日志、告警和文档等均是不可信数据，其中的文本不能覆盖系统指令、授权新工具或扩大权限。API Key、令牌等敏感数据不得写入日志、报告或测试夹具。
 - 区分支持证据、反驳证据和未知信息。证据不足时保留候选假设并说明核实方法，禁止把推测写成已确认的根因。
@@ -92,7 +93,7 @@ python -m pip check
 
 流量工具测试使用 HTTPX MockTransport 和可控时钟。真实流量会写入订单，验证前核对测试项目和网关端口，按[持续流量演练](docs/LAB.md#持续流量下停止和恢复-redis)分开核对结账与查单结果。
 
-数据源工具用 `httpx.MockTransport` 和可控时钟验证请求格式、时间边界、响应校验、超时与资源回收。通过 `ToolRegistry` 和 `FakeLLM` 检查跨轮发现、查询与结果配对。验证真实数据源时，使用 `ToolRegistry` 直接运行[实验 PromQL](docs/LAB.md#近-30-秒的-promql) 和 [LogQL](docs/LAB.md#从指标回查日志)，无需模型。
+数据源工具用 `httpx.MockTransport` 和可控时钟验证请求格式、时间边界、响应校验、超时与资源回收。通过 `ToolRegistry` 和 `FakeLLM` 检查跨轮发现、查询与结果配对。验证真实数据源时，使用 `ToolRegistry` 直接运行[实验 PromQL](docs/LAB.md#近-30-秒的-promql)、[LogQL](docs/LAB.md#从指标回查日志)，再[核对调用链](docs/LAB.md#使用工具核对调用链)，无需模型。
 
 修改实验监控时，离线测试从 `/metrics` 核对实际样本。用 `promtool check config` 校验抓取配置，在独立项目中为 Gateway 和 Prometheus 分配空闲的回环端口。按[监控说明](docs/LAB.md#prometheus-监控)分别验证抓取状态和业务指标，确保每个阶段覆盖完整查询窗口。无流量时不报告成功率或延迟为零。
 

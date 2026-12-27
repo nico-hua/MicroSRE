@@ -41,6 +41,10 @@ class LokiSettings(_HTTPSourceSettings):
     """Loki 日志与聚合查询使用的端点。"""
 
 
+class TempoSettings(_HTTPSourceSettings):
+    """TraceQL 搜索与按标识获取调用链共用的 Tempo 端点。"""
+
+
 class MCPServerSettings(BaseModel, extra="forbid", strict=True, hide_input_in_errors=True):
     """默认关闭远端服务，白名单保留用户确认只读的原始工具名称。"""
 
@@ -61,6 +65,7 @@ class ToolSettings(_ToolsTable):
 
     prometheus: PrometheusSettings = Field(default_factory=PrometheusSettings)
     loki: LokiSettings = Field(default_factory=LokiSettings)
+    tempo: TempoSettings = Field(default_factory=TempoSettings)
     mcp_servers: dict[str, MCPServerSettings] = Field(default_factory=dict)
 
 
@@ -70,6 +75,7 @@ class _ToolsFile(BaseModel, extra="forbid", strict=True, hide_input_in_errors=Tr
     tools: _ToolsTable = Field(default_factory=_ToolsTable)
     prometheus: PrometheusSettings = Field(default_factory=PrometheusSettings)
     loki: LokiSettings = Field(default_factory=LokiSettings)
+    tempo: TempoSettings = Field(default_factory=TempoSettings)
     mcp_servers: dict[str, MCPServerSettings] = Field(default_factory=dict)
 
 
@@ -140,7 +146,7 @@ def load_tool_settings() -> ToolSettings:
             raise ToolConfigurationError(
                 "tools.toml 的 tools.max_concurrency 必须是正整数。"
             ) from None
-        if location[0] in ("prometheus", "loki"):
+        if location[0] in ("prometheus", "loki", "tempo"):
             raise ToolConfigurationError(
                 f"tools.toml 的 [{location[0]}] 仅支持布尔值 enabled 和字符串 url。"
                 "启用时须填写不含凭据、查询串或片段的 HTTP(S) 地址。"
@@ -151,7 +157,7 @@ def load_tool_settings() -> ToolSettings:
                 "字符串 url 和字符串数组 allowed_tools。"
             ) from None
         raise ToolConfigurationError(
-            "tools.toml 仅支持 [tools]、[prometheus]、[loki] 和 [mcp_servers.服务名]。"
+            "tools.toml 仅支持 [tools]、[prometheus]、[loki]、[tempo] 和 [mcp_servers.服务名]。"
             "请检查 tools.builtin 字符串数组和 tools.max_concurrency 正整数。"
         ) from None
 
@@ -169,5 +175,6 @@ def load_tool_settings() -> ToolSettings:
         max_concurrency=settings.tools.max_concurrency,
         prometheus=settings.prometheus,
         loki=settings.loki,
+        tempo=settings.tempo,
         mcp_servers=settings.mcp_servers,
     )

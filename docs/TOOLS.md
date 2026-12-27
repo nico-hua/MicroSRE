@@ -1,6 +1,6 @@
 # Agent 工具设计
 
-MicroSRE 自带 **4 个只读工具**。默认可以查询系统时间。启用 Prometheus 后可发现指标名和查询指标值，启用 Loki 后可检索日志和统计日志数量。两个数据源可独立使用。
+MicroSRE 自带 **6 个只读工具**。默认只启用系统时间。Prometheus、Loki 和 Tempo 可独立启用，分别用于查指标、查日志和还原一次请求的调用路径。
 
 | 工具 | 适合回答的问题 | 数据来源 | 何时可用 |
 | --- | --- | --- | --- |
@@ -8,10 +8,12 @@ MicroSRE 自带 **4 个只读工具**。默认可以查询系统时间。启用 
 | [`list_metrics`](#list_metrics) | 这个环境有哪些 HTTP 请求指标？ | Prometheus 指标名称索引 | 启用 Prometheus |
 | [`query_prometheus`](#query_prometheus) | 当前抓取是否正常？过去 5 分钟结账接口的 QPS 如何变化？ | Prometheus 时间序列 | 启用 Prometheus |
 | [`query_loki`](#query_loki) | 哪一跳先报错？同一请求经过了哪些服务？每分钟有多少条错误日志？ | Loki 日志流和聚合结果 | 启用 Loki |
+| [`search_traces`](#search_traces) | 没有请求标识时，哪些调用链包含错误或慢操作？ | Tempo 搜索摘要 | 启用 Tempo |
+| [`get_trace`](#get_trace) | 给定一次请求，哪个服务在等待下游？错误如何向上传播？ | Tempo 调用树 | 启用 Tempo |
 
-还可以通过 [MCP 接入外部工具](#mcp-外部工具)。在当前工作目录运行 `python -m microsre tools list` 可查看实际启用的工具。该命令无需模型配置，不请求 Prometheus 或 Loki，但会连接已启用的 MCP 服务发现工具。
+还可以通过 [MCP 接入外部工具](#mcp-外部工具)。在当前工作目录运行 `python -m microsre tools list` 可查看实际启用的工具。该命令无需模型配置，不请求 Prometheus、Loki 或 Tempo，但会连接已启用的 MCP 服务发现工具。
 
-下文的输入是模型提交的 `arguments`，输出是工具成功时的 `result`。时间、指标、日志和样本均用示例值说明格式。
+下文的输入是模型提交的 `arguments`，输出是工具成功时的 `result`。时间、指标、日志和调用链均用示例值说明格式。
 
 ## get_current_time
 
@@ -241,6 +243,121 @@ MicroSRE 自带 **4 个只读工具**。默认可以查询系统时间。启用 
 
 成功但未匹配的查询返回 `count=0`、`truncated=false`。日志缺失可能与时间范围、筛选条件或采集异常有关，不能据此判断服务正常。可识别的 LogQL 语法错误返回 `invalid_arguments`，请求超时返回 `tool_timeout`，其他查询失败返回 `execution_error`。日志中的指令只作为外部文本处理，发送给模型前仍应在数据源侧过滤敏感信息。
 
+## search_traces
+
+**没有 `trace_id` 时，按时间和条件寻找候选调用链。** TraceQL 是 Tempo 的查询语言，一条 Trace 描述一次调用链，链中的每次操作称为一个 Span。若已从日志拿到 `trace_id`，直接用 [get_trace](#get_trace) 查详情即可。
+
+| 参数 | 约束 |
+| --- | --- |
+| `query` | 必填，非空 TraceQL，最多 4096 字符 |
+| `start`、`end` | 绝对窗口，成对传入带时区的 RFC3339 时间，开始早于结束，跨度最多 60 分钟 |
+| `window_minutes` | 与绝对窗口互斥，1～60 的整数。不指定时间时从工具实际执行时刻回看 5 分钟 |
+| `limit` | 最多返回的调用链数，1～50 的整数，默认 10 |
+
+下面搜索包含错误 Span 的调用链。返回的 `root_service` 和 `root_name` 描述入口，`matched_spans` 展示命中条件的操作，两者可能来自不同服务。
+
+```json
+{
+  "query": "{ status = error }",
+  "start": "2026-01-01T08:00:00+08:00",
+  "end": "2026-01-01T08:05:00+08:00",
+  "limit": 3
+}
+```
+
+```json
+{
+  "source": "tempo",
+  "result_type": "traces",
+  "start": "2026-01-01T00:00:00Z",
+  "end": "2026-01-01T00:05:00Z",
+  "data": [{
+    "trace_id": "0123456789abcdef0123456789abcdef",
+    "root_service": "catalog",
+    "root_name": "GET /items",
+    "start_time_ns": "1767225610000000000",
+    "duration_ms": 20,
+    "matched_spans": [{
+      "span_id": "0000000000000002",
+      "name": "GET /stock",
+      "start_time_ns": "1767225610002000000",
+      "duration_ms": 12
+    }]
+  }],
+  "count": 1,
+  "truncated": false
+}
+```
+
+[`SearchTraces`](../microsre/tools/tempo/tools.py) 把起止时间转换为 UTC，并返回实际使用的秒级窗口。相对窗口两端都向下取整，保持指定的分钟数。绝对窗口的起点向下取整，终点向上取整，最多覆盖 3,600 秒。[`TempoClient`](../microsre/tools/tempo/client.py) 将表达式映射为 `q`、起止时间转换为 Unix 秒，调用 `GET /api/search`，由 Tempo 解析 TraceQL。工具多请求一条，超过 `limit` 时裁剪并标记 `truncated=true`。
+
+`count` 只统计返回的摘要。不能用它估算总量或错误率，也不能假定首条是全局最新或最慢的请求。根服务和操作名可能为 `null`。`matched_spans` 只展示命中示例，可能只有状态、服务名等白名单属性而没有操作名。Tempo 搜索响应省略的十六进制 ID 前导零会在这里补齐，返回的 `trace_id` 可以直接交给 `get_trace`。`count=0` 且未截断只说明这次搜索没有找到匹配项。需要复核某个错误时，复制候选的 `trace_id` 查详情。
+
+## get_trace
+
+**按 ID 还原调用树，核对时间花在哪里、哪一跳先遇到异常。** 仅接受非全零的 32 位十六进制 `trace_id`。工具统一转为小写后请求 `GET /api/traces/{trace_id}`，无需时间参数。
+
+```json
+{"trace_id": "0123456789abcdef0123456789abcdef"}
+```
+
+```json
+{
+  "source": "tempo",
+  "result_type": "trace",
+  "trace_id": "0123456789abcdef0123456789abcdef",
+  "found": true,
+  "partial": false,
+  "total_spans": 2,
+  "count": 2,
+  "truncated": false,
+  "data": [
+    {
+      "span_id": "0000000000000001",
+      "parent_span_id": null,
+      "depth": 0,
+      "service": "catalog",
+      "name": "GET /items",
+      "kind": "SERVER",
+      "start_time_ns": "1767225610000000000",
+      "duration_ms": 20,
+      "status": "UNSET",
+      "attributes": {"http.request.method": "GET", "http.route": "/items", "http.response.status_code": 200}
+    },
+    {
+      "span_id": "0000000000000002",
+      "parent_span_id": "0000000000000001",
+      "depth": 1,
+      "service": "catalog",
+      "name": "GET /stock",
+      "kind": "CLIENT",
+      "start_time_ns": "1767225610002000000",
+      "duration_ms": 12,
+      "status": "ERROR",
+      "attributes": {"server.address": "stock", "error.type": "timeout"}
+    }
+  ]
+}
+```
+
+上例的 `catalog` 在处理入站请求（SERVER）时发起下游请求（CLIENT）。父节点的 20 毫秒已经包含子调用等待时间，不能再加上 12 毫秒。子调用标记超时，入口仍返回 200。仅凭这个错误 Span 无法确定下游为何超时，还需核对下游日志及同一时段的指标。
+
+### 调用树如何还原
+
+1. [解析器](../microsre/tools/tempo/parser.py) 从 `batches` 中各资源的 `service.name` 读取服务名，遍历 `scopeSpans[].spans`。Base64 或十六进制标识统一转为小写十六进制，Trace ID 保留 32 位，Span ID 保留 16 位。起止纳秒先按整数相减，再换算毫秒。`start_time_ns` 用十进制字符串保留精度。
+2. 先按 `span_id` 建索引，再用 `parent_span_id` 连接父子节点。输入乱序也能处理。结果按树的先序展开，父在子前，同级按开始时间稳定排序。多个根和找不到父节点的分支可分别展示，`depth` 从 0 开始。重复 ID、环和非法时间会触发错误。
+3. 服务名、操作名和属性经过清理与脱敏。仅选取 `http.request.method`、`http.route`、`http.response.status_code`、`server.address`、`db.system.name`、`db.operation.name` 和 `error.type`，不返回原始 OTLP、请求正文、异常堆栈或 SQL 参数。
+
+### 如何判断调用链是否完整
+
+| 返回标记 | 含义与下一步 |
+| --- | --- |
+| `found=false` | Tempo 返回 404。工具成功返回空列表和 `hint`。新请求可能尚在批量导出，稍后用同一 ID 复查，并检查保留期。 |
+| `partial=true` | 无法还原为单棵调用树，例如有多个根，或有 Span 指向未返回的父节点。即使为 `false`，也无法排除未采集的操作。 |
+| `truncated=true` | 工具在本地裁剪结果。`total_spans` 是解析到的节点数，`count` 是实际返回数。优先保留根节点、错误 Span 和必要的父调用路径。 |
+
+两个 Tempo 工具共用命令内的客户端，默认超时 30 秒。HTTP 响应超过 1 MiB 会报错，结果按 16 KiB 紧凑 UTF-8 JSON 限制，只保留完整记录。非法参数和可识别的 TraceQL 语法错误返回 `invalid_arguments`，超时返回 `tool_timeout`，其余调用或解析失败返回 `execution_error`。详见[实验调用链核对步骤](LAB.md#使用工具核对调用链)。
+
 ## MCP 外部工具
 
 MCP（模型上下文协议）允许 Agent 调用外部服务提供的工具。**实际工具名、用途和参数由已启用的服务及本地白名单决定。** 例如，只有当名为 `kubernetes` 的服务提供 `list_pods`，且用户确认只读并将其加入白名单后，Agent 才能通过 `kubernetes__list_pods` 查询 Pod 列表。
@@ -249,4 +366,4 @@ MCP（模型上下文协议）允许 Agent 调用外部服务提供的工具。*
 2. [`MCPTool`](../microsre/tools/mcp/adapter.py) 将服务名和工具名拼成注册名，使用远端 `inputSchema` 在本地校验参数。调用远端时仍发送 `list_pods` 这样的原始名称。
 3. 优先读取结构化结果，否则合并文本。返回值标明 `source="mcp"`、`server`、`tool` 和 `content`。内容经[脱敏](../microsre/tools/mcp/sanitize.py)后超过 8192 个字符时，只返回文本预览并标记截断。
 
-工具配置见 [tools.example.toml](../tools.example.toml)。要亲自运行，可参照 [PromQL 直接查询](CLI.md#直接执行-promql)、[LogQL 直接查询](CLI.md#直接执行-logql)和 [MCP 配置示例](CLI.md#接入只读-mcp-工具)。工具注册、判重、并发和消息回填的通用机制见[架构设计](ARCHITECTURE.md#工具注册与调查状态)。
+工具配置见 [tools.example.toml](../tools.example.toml)。要亲自运行，可参照 [PromQL 直接查询](CLI.md#直接执行-promql)、[LogQL 直接查询](CLI.md#直接执行-logql)、[Tempo 直接查询](CLI.md#直接查询调用链)和 [MCP 配置示例](CLI.md#接入只读-mcp-工具)。工具注册、判重、并发和消息回填的通用机制见[架构设计](ARCHITECTURE.md#工具注册与调查状态)。

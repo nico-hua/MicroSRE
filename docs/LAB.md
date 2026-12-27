@@ -1,6 +1,6 @@
 # 微服务实验环境设计
 
-结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。用[本机流量工具](#本机流量工具)产生请求，在 [Grafana](#grafana-关联查询) 中从 Prometheus 的错误率和延迟找到异常时段，再从 Loki 的错误日志进入 Tempo，定位单笔结账失败的环节。Payment 不扣款，实验无需模型。实验服务与 Agent 互不导入，Agent 可通过 [Prometheus](#prometheus-监控) 发现指标名、查询样本，再用 [Loki](#从指标回查日志) 关联业务日志。
+结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。用[本机流量工具](#本机流量工具)产生请求，在 [Grafana](#grafana-关联查询) 中从 Prometheus 的错误率和延迟找到异常时段，再从 Loki 的错误日志进入 Tempo，定位单笔结账失败的环节。Payment 不扣款，实验无需模型。实验服务与 Agent 互不导入，Agent 可通过 [Prometheus](#prometheus-监控) 发现指标名、查询样本，用 [Loki](#从指标回查日志) 关联业务日志，再用 [Tempo](#使用工具核对调用链) 核对调用树。
 
 ## 启动与数据保留
 
@@ -291,6 +291,23 @@ Get-LabTrace $traceId | Format-Table -AutoSize -Wrap
 
 新请求可能暂时返回 404 或缺少部分 Span，等待几秒后用同一 `trace_id` 重查。持续缺失时检查开关及 Collector、Tempo 的运行状态，单凭缺失的 Span 无法判断该操作是否执行。
 
+### 使用工具核对调用链
+
+在宿主机通过 `ToolRegistry` 直接执行[日志查询](CLI.md#直接执行-logql)和[调用链查询](CLI.md#直接查询调用链)，无需模型。将 `tools.toml` 的 `[loki]` 和 `[tempo]` 指向同一个项目。默认地址分别为 `http://127.0.0.1:3100` 和 `http://127.0.0.1:3200`。[独立演练项目](#启动独立演练项目)对应端口为 `13100` 和 `13200`，若要同时[查询指标](CLI.md#直接执行-promql)，Prometheus 端口为 `19090`。
+
+1. 用 [LogQL](#logql-示例) 选择目标时间段内一笔请求的日志，复制 `line.trace_id`，直接交给 `get_trace`。若没有 ID，先用 `search_traces` 搜索，例如 `{ status = error }`，再按候选 ID 取详情并反查同一时间段的日志。搜索摘要不保证全局排序。
+2. 对照 `get_trace` 返回的 `trace_id` 和各跳日志。按 `line.service` 和 `line.span_id` 在 `data` 中找同服务、同标识且 `kind=SERVER` 的节点。核对 `line.route`、`line.status_code` 与节点属性 `http.route`、`http.response.status_code`。出站 CLIENT 有自己的标识，下游 SERVER 的 `parent_span_id` 应指向这个 CLIENT。
+3. 对照[追踪测试](../lab/tests/test_tracing.py)和下表核对路径。结账选新订单，避免重放已支付的订单时跳过支付。查单选已持久化的订单。只使用可观测性数据，不把演练报告传给 Agent。
+
+| 样本 | 预期的调用路径与证据 |
+| --- | --- |
+| 正常新结账 | Gateway → Order → Payment 三跳 SERVER 均能与日志配对。Order 的 `postgresql create_or_get` 在支付之前，Payment 执行 `redis SET`，支付成功后 Order 执行 `postgresql finish`。 |
+| Redis 不可用时结账 | 核对 Payment 下的 `redis SET` 是否标记 `ERROR`，`error.type` 是否为 `dependency_unavailable` 或 `dependency_timeout`。对照 Payment 直接依赖错误与 Order、Gateway 的 `downstream_*` 传播错误。支付结果未知时不应写入终态。 |
+| PostgreSQL 首次写入失败 | 对照 Order 的 `postgresql create_or_get` 和本跳依赖错误日志。正常的提前返回路径不会进入 Payment，Gateway 记录传播错误。 |
+| 成功查单 | 仅 Gateway、Order 有业务日志。核对 `GET /orders/{order_id}` 和 Order 下的 `postgresql get`，查单不应触发支付或访问 Redis。 |
+
+先检查 [`found`、`partial` 和 `truncated`](TOOLS.md#如何判断调用链是否完整)，再结合请求日志、指标和父子关系判断。不能把缺失的 Span 当成操作未发生的证据，也不能用固定节点数或单个状态码推断根因。父 Span 包含对子调用的等待时间，不能沿路径累加耗时。
+
 ## Loki 业务日志
 
 Compose 默认开启日志导出。启动前设置 `$env:LAB_LOGS_ENABLED = 'false'` 并重新执行启动命令可单独关闭导出，恢复时改为 `'true'`。直接运行 Python 服务时默认关闭导出。该开关与 `LAB_TRACING_ENABLED` 独立，关闭追踪后仍能按 `request_id` 查日志，但新请求没有可跳转的追踪标识。
@@ -347,7 +364,7 @@ Compose 默认开启日志导出。启动前设置 `$env:LAB_LOGS_ENABLED = 'fal
    ```
 
 3. 从返回的 `data` 中选取一条记录，复制 `line.request_id`，代入上面的 `rid` 查询。若同条日志带有 `line.trace_id`，再单独执行 `tid` 查询。比较两次关联的服务、错误码和时间，确认有无截断。仅从查询结果获取标识，不把演练报告或故障目标交给 Agent。
-4. 正常的新结账通常有 Gateway、Order、Payment 三跳，查单只有 Gateway、Order。Redis 不可用时检查 Payment 是否报告直接依赖错误，再核对 Order 与 Gateway 的传播错误。服务缺失、提前返回、日志丢失或已支付订单重放都可能减少跳数。需要核对实际调用时，保留 `trace_id`，在 [Grafana](#grafana-关联查询) 中查看 Tempo。
+4. 正常的新结账通常有 Gateway、Order、Payment 三跳，查单只有 Gateway、Order。Redis 不可用时检查 Payment 是否报告直接依赖错误，再核对 Order 与 Gateway 的传播错误。服务缺失、提前返回、日志丢失或已支付订单重放都可能减少跳数。需要核对实际调用时，保留 `trace_id`，用 [get_trace](#使用工具核对调用链) 或在 [Grafana](#grafana-关联查询) 中查看 Tempo。
 5. 要对照错误日志数量，运行下式并设置 `step_seconds=30`。每个聚合点统计该服务前 30 秒的 5xx 日志条数。一笔失败可能在多跳各记一条，跨服务相加会重复计算业务请求。
 
 ```logql

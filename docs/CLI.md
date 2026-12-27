@@ -2,7 +2,7 @@
 
 MicroSRE 用 `ask` 发起一次问答或故障调查。每次执行都从新问题开始，不会记住上一次的对话。本文示例使用 Windows PowerShell，默认已按 [README](../README.md#安装) 安装项目。
 
-**`ask` 会调用真实模型，可能产生费用。** 默认只启用系统时间工具。Prometheus、Loki 和 MCP 都需显式启用，配置只从当前工作目录的 `tools.toml` 读取。
+**`ask` 会调用真实模型，可能产生费用。** 默认只启用系统时间工具。Prometheus、Loki、Tempo 和 MCP 都需显式启用，配置只从当前工作目录的 `tools.toml` 读取。
 
 ## 先确认安装
 
@@ -25,7 +25,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 
 ## 查看和选择工具
 
-`python -m microsre tools list` 按注册顺序显示工具名称和描述。它不读取模型配置，不调用模型、Prometheus 或 Loki。若已启用 MCP，加载时会连接相应服务获取工具清单。
+`python -m microsre tools list` 按注册顺序显示工具名称和描述。它不读取模型配置，不调用模型、Prometheus、Loki 或 Tempo。若已启用 MCP，加载时会连接相应服务获取工具清单。
 
 | 来源 | 工具 | 何时注册 |
 | --- | --- | --- |
@@ -33,6 +33,8 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 | Prometheus | `list_metrics` | `[prometheus]` 显式启用后自动注册，仅发现指标名 |
 | Prometheus | `query_prometheus` | 与 `list_metrics` 一起注册，按 PromQL 查询即时值或一段时间的样本 |
 | Loki | `query_loki` | `[loki]` 显式启用后自动注册，按 LogQL 查询日志或聚合序列 |
+| Tempo | `search_traces` | `[tempo]` 显式启用后自动注册，按 TraceQL 搜索调用链摘要 |
+| Tempo | `get_trace` | 与 `search_traces` 一起注册，按 `trace_id` 查询调用树 |
 | MCP | `服务名__工具原名` | 启用对应服务后，按服务声明顺序和 `allowed_tools` 顺序注册 |
 
 缺少 `tools.toml` 时只会列出 `get_current_time`。可将 [tools.example.toml](../tools.example.toml) 复制为当前目录下的 `tools.toml`。若已有配置，请编辑相应表，避免重复声明。修改后重新运行命令生效。
@@ -52,8 +54,8 @@ url = "http://127.0.0.1:9090"
 ```
 
 - `[prometheus]` 与 `[tools]` 同级。启用时必须填写 HTTP(S) 基础地址，可保留反向代理的路径前缀，省略 `/api/v1`。地址不能包含凭据、查询串或片段。默认实验端口为 `9090`，[独立演练示例](LAB.md#启动独立演练项目)使用 `http://127.0.0.1:19090`。宿主机端口改变时手动更新 `url`，Agent 不读取 Compose 环境变量。
-- `tools.builtin` 只控制系统工具。省略时全部启用，`builtin = []` 时全部关闭。若要纯文本问答，还需关闭 Prometheus、Loki 和所有 MCP 服务。
-- 运行 `python -m microsre tools list`。按上面的配置且未启用 Loki 或 MCP 时，应依次看到 `get_current_time`、`list_metrics`、`query_prometheus`。只想用 Prometheus 时，设置 `builtin = []`。不要将数据源工具名填入 `builtin`。
+- `tools.builtin` 只控制系统工具。省略时全部启用，`builtin = []` 时全部关闭。若要纯文本问答，还需关闭 Prometheus、Loki、Tempo 和所有 MCP 服务。
+- 运行 `python -m microsre tools list`。按上面的配置且未启用 Loki、Tempo 或 MCP 时，应依次看到 `get_current_time`、`list_metrics`、`query_prometheus`。只想用 Prometheus 时，设置 `builtin = []`。不要将数据源工具名填入 `builtin`。
 - 旧配置若含失效工具名，命令会提示未知工具并返回退出码 `2`。从 `builtin` 移除相应名称后重试。
 
 ### 验证指标发现
@@ -144,7 +146,7 @@ enabled = true
 url = "http://127.0.0.1:3100"
 ```
 
-运行 `python -m microsre tools list` 确认有 `query_loki`。若只想注册这一个工具，在 `[tools]` 中设置 `builtin = []`，保持 Prometheus 和 MCP 关闭。
+运行 `python -m microsre tools list` 确认有 `query_loki`。若只想注册这一个工具，在 `[tools]` 中设置 `builtin = []`，保持 Prometheus、Tempo 和 MCP 关闭。
 
 ### 直接执行 LogQL
 
@@ -184,11 +186,64 @@ with load_tool_registry() as registry:
 - `truncated=true` 表示有内容未返回。先缩短时间窗口或按服务和请求标识缩小范围。空结果时核对时间、选择器和[日志导出状态](LAB.md#loki-业务日志)，记录缺失不能证明服务正常。
 - 替换 `query` 即可运行[其他 LogQL 示例](LAB.md#logql-示例)。如需复查历史异常，给两个请求传入相同的 `start`、`end`，不要同时指定 `window_minutes`。详见[参数与返回格式](TOOLS.md#query_loki)。
 
+### 启用 Tempo
+
+在 `tools.toml` 中启用独立的 `[tempo]`。填写 HTTP(S) 基础地址，不含凭据、查询串、片段或 API 后缀。宿主机默认端口为 `3200`，[独立演练示例](LAB.md#启动独立演练项目)为 `13200`。
+
+```toml
+[tempo]
+enabled = true
+url = "http://127.0.0.1:3200"
+```
+
+运行 `python -m microsre tools list` 确认依次出现 `search_traces` 和 `get_trace`。列出工具不会探测 Tempo 的连通性。若同时查日志，确保 Loki 和 Tempo 指向同一个实验项目。
+
+### 直接查询调用链
+
+下面的 PowerShell 示例通过 `ToolRegistry` 调用工具，无需模型或 `.env`。从 [Loki 日志](LAB.md#从指标回查日志) 复制 `line.trace_id` 填入 `trace_id` 即可跳过搜索。留空时，示例会搜索近 5 分钟经过 Gateway 的调用链，取第一条作样本。搜索结果不保证按时间全局排序。
+
+```powershell
+@'
+from microsre.agent.messages import ToolCall
+from microsre.tools.loader import load_tool_registry
+
+trace_id = ""
+with load_tool_registry() as registry:
+    if not trace_id:
+        search_call = ToolCall(
+            tool_call_id="search",
+            name="search_traces",
+            arguments={"query": '{ resource.service.name = "gateway" }', "limit": 3},
+        )
+        search = registry.execute(search_call)
+        print(search.model_dump_json(indent=2))
+        if search.status == "error":
+            raise SystemExit(1)
+        if not search.result["data"]:
+            raise SystemExit(0)
+        trace_id = search.result["data"][0]["trace_id"]
+
+    detail_call = ToolCall(
+        tool_call_id="detail",
+        name="get_trace",
+        arguments={"trace_id": trace_id},
+    )
+    detail = registry.execute(detail_call)
+    print(detail.model_dump_json(indent=2))
+    if detail.status == "error":
+        raise SystemExit(1)
+'@ | python -
+```
+
+- 若搜索结果的 `data` 为空，示例打印摘要后正常退出。复查历史请求时，给搜索参数加上带时区的 `start` 和 `end`，跨度最多 60 分钟。已知 ID 的 `get_trace` 不受搜索窗口限制。
+- `found=false` 表示 Tempo 尚未找到该 ID。新请求可能仍在批量导出，稍后用同一 ID 重查。`partial=true` 提示父节点缺失或存在多个根，`truncated=true` 表示工具裁剪了结果。按[调用链核对步骤](LAB.md#使用工具核对调用链)比较日志和 SERVER Span。
+- 遇到 `invalid_arguments` 时检查 TraceQL、时间参数或 ID 格式。若为 `tool_timeout` 或 `execution_error`，先检查地址、Tempo 状态和查询范围。详见[工具实现与返回示例](TOOLS.md#search_traces)。
+
 ### 设置同一轮的并发上限
 
 在 `tools.toml` 的 `[tools]` 表中设置 `max_concurrency`，无需修改 `.env` 或传入命令行选项。默认值为 4，必须填写正整数。设为 1 时严格按模型请求顺序串行执行。`0`、`true`、`2.5` 和 `"4"` 都会触发配置错误。
 
-例如设为 2，同轮查系统时间并分别请求两个不同前缀的指标名时，最多同时执行两项。不同 MCP 会话可与系统工具、Prometheus 和 Loki 工具并发，同一 MCP 会话按请求顺序逐个执行。工具默认超时 30 秒，从开始执行时计时，排队不占用这个时限。
+例如设为 2，同轮查系统时间并分别请求两个不同前缀的指标名时，最多同时执行两项。不同 MCP 会话可与系统工具、Prometheus、Loki 和 Tempo 工具并发，同一 MCP 会话按请求顺序逐个执行。工具默认超时 30 秒，从开始执行时计时，排队不占用这个时限。
 
 ### 接入只读 MCP 工具
 
@@ -204,7 +259,7 @@ allowed_tools = ["list_pods", "get_pod_logs"]
 ```
 
 1. `allowed_tools` 必须是非空数组，按服务端原名精确匹配，区分大小写，不接受重复名称或通配符。只填写已确认只读的工具。若服务明确将某个白名单工具标记为可写，加载会失败。
-2. 运行 `python -m microsre tools list` 复核。MCP 工具排在系统、Prometheus 和 Loki 工具之后。上例对应 `kubernetes__list_pods`、`kubernetes__get_pod_logs`。结果标为 `source=mcp`，可按 `server` 和 `tool` 追溯来源。
+2. 运行 `python -m microsre tools list` 复核。MCP 工具排在系统、Prometheus、Loki 和 Tempo 工具之后。上例对应 `kubernetes__list_pods`、`kubernetes__get_pod_logs`。结果标为 `source=mcp`，可按 `server` 和 `tool` 追溯来源。
 3. 配好[模型](#配置模型)后即可提问。示例中的命名空间须替换为你有权查看的范围。
 
 ```powershell
@@ -278,6 +333,12 @@ python -m microsre ask "先发现可用的请求指标，再用 PromQL 查询近
 
 ```powershell
 python -m microsre ask "用指标检查近 10 分钟的结账错误率。若有异常，用 LogQL 回查该时段，按 request_id 核对各服务错误并保留 trace_id。" -v
+```
+
+若同时[启用 Tempo](#启用-tempo)且允许发送调用链信息给模型服务，可让模型进一步核对单笔请求。
+
+```powershell
+python -m microsre ask "查近 5 分钟结账失败的日志。有 trace_id 就用 get_trace，否则按时间和错误状态搜索调用链。结合父子关系说明哪些是传播错误，哪些信息仍待确认。" -v
 ```
 
 `--max-steps` 统计模型轮数。一轮可以请求多个工具。如果只给 1 轮，模型在该轮请求工具后，程序仍会执行并回填结果，但没有下一轮让模型总结，命令会以退出码 `3` 结束。

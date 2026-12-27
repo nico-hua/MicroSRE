@@ -14,6 +14,8 @@ from microsre.tools.mcp.client import MCPClient, mcp_connections
 from microsre.tools.prometheus.client import PrometheusClient
 from microsre.tools.prometheus.tools import ListMetrics, QueryPrometheus
 from microsre.tools.registry import ToolRegistry
+from microsre.tools.tempo.client import TempoClient
+from microsre.tools.tempo.tools import GetTrace, SearchTraces
 
 
 class ToolLoadError(RuntimeError):
@@ -96,6 +98,14 @@ def load_tool_registry() -> Iterator[ToolRegistry]:
                 registry.register(QueryLoki(loki))
             except Exception:
                 raise ToolLoadError("Loki 客户端或日志工具初始化失败。") from None
+
+        if settings.tempo.enabled:
+            try:
+                tempo = stack.enter_context(TempoClient(settings.tempo.url))
+                registry.register(SearchTraces(tempo))
+                registry.register(GetTrace(tempo))
+            except Exception:
+                raise ToolLoadError("Tempo 客户端或调用链工具初始化失败。") from None
 
         enabled = [(name, cfg) for name, cfg in settings.mcp_servers.items() if cfg.enabled]
         if enabled:
