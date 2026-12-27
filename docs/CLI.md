@@ -2,7 +2,7 @@
 
 MicroSRE 用 `ask` 发起一次问答或故障调查。每次执行都从新问题开始，不会记住上一次的对话。本文示例使用 Windows PowerShell，默认已按 [README](../README.md#安装) 安装项目。
 
-**`ask` 会调用真实模型，可能产生费用。** 默认只启用系统时间工具。Prometheus、Loki、Tempo 和 MCP 都需显式启用，配置只从当前工作目录的 `tools.toml` 读取。
+**`ask` 会调用真实模型，可能产生费用。** 默认只启用系统时间工具。Prometheus、Loki、Tempo、Docker 和 MCP 都需显式启用，配置只从当前工作目录的 `tools.toml` 读取。
 
 ## 先确认安装
 
@@ -25,7 +25,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 
 ## 查看和选择工具
 
-`python -m microsre tools list` 按注册顺序显示工具名称和描述。它不读取模型配置，不调用模型、Prometheus、Loki 或 Tempo。若已启用 MCP，加载时会连接相应服务获取工具清单。
+`python -m microsre tools list` 按注册顺序显示工具名称和描述。它不读取模型配置，不调用模型、Prometheus、Loki 或 Tempo，也不启动 Docker 子进程。若已启用 MCP，加载时会连接相应服务获取工具清单。
 
 | 来源 | 工具 | 何时注册 |
 | --- | --- | --- |
@@ -35,6 +35,8 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 | Loki | `query_loki` | `[loki]` 显式启用后自动注册，按 LogQL 查询日志或聚合序列 |
 | Tempo | `search_traces` | `[tempo]` 显式启用后自动注册，按 TraceQL 搜索调用链摘要 |
 | Tempo | `get_trace` | 与 `search_traces` 一起注册，按 `trace_id` 查询调用树 |
+| Docker | `get_containers` | `[docker]` 显式启用后自动注册，查看本机指定项目的容器状态 |
+| Docker | `get_container_events` | 与 `get_containers` 一起注册，回查容器历史事件 |
 | MCP | `服务名__工具原名` | 启用对应服务后，按服务声明顺序和 `allowed_tools` 顺序注册 |
 
 缺少 `tools.toml` 时只会列出 `get_current_time`。可将 [tools.example.toml](../tools.example.toml) 复制为当前目录下的 `tools.toml`。若已有配置，请编辑相应表，避免重复声明。修改后重新运行命令生效。
@@ -54,8 +56,8 @@ url = "http://127.0.0.1:9090"
 ```
 
 - `[prometheus]` 与 `[tools]` 同级。启用时必须填写 HTTP(S) 基础地址，可保留反向代理的路径前缀，省略 `/api/v1`。地址不能包含凭据、查询串或片段。默认实验端口为 `9090`，[独立演练示例](LAB.md#启动独立演练项目)使用 `http://127.0.0.1:19090`。宿主机端口改变时手动更新 `url`，Agent 不读取 Compose 环境变量。
-- `tools.builtin` 只控制系统工具。省略时全部启用，`builtin = []` 时全部关闭。若要纯文本问答，还需关闭 Prometheus、Loki、Tempo 和所有 MCP 服务。
-- 运行 `python -m microsre tools list`。按上面的配置且未启用 Loki、Tempo 或 MCP 时，应依次看到 `get_current_time`、`list_metrics`、`query_prometheus`。只想用 Prometheus 时，设置 `builtin = []`。不要将数据源工具名填入 `builtin`。
+- `tools.builtin` 只控制系统工具。省略时全部启用，`builtin = []` 时全部关闭。若要纯文本问答，还需关闭 Prometheus、Loki、Tempo、Docker 和所有 MCP 服务。
+- 运行 `python -m microsre tools list`。按上面的配置且未启用 Loki、Tempo、Docker 或 MCP 时，应依次看到 `get_current_time`、`list_metrics`、`query_prometheus`。只想用 Prometheus 时，设置 `builtin = []`。不要将数据源工具名填入 `builtin`。
 - 旧配置若含失效工具名，命令会提示未知工具并返回退出码 `2`。从 `builtin` 移除相应名称后重试。
 
 ### 验证指标发现
@@ -146,7 +148,7 @@ enabled = true
 url = "http://127.0.0.1:3100"
 ```
 
-运行 `python -m microsre tools list` 确认有 `query_loki`。若只想注册这一个工具，在 `[tools]` 中设置 `builtin = []`，保持 Prometheus、Tempo 和 MCP 关闭。
+运行 `python -m microsre tools list` 确认有 `query_loki`。若只想注册这一个工具，在 `[tools]` 中设置 `builtin = []`，保持 Prometheus、Tempo、Docker 和 MCP 关闭。
 
 ### 直接执行 LogQL
 
@@ -239,11 +241,53 @@ with load_tool_registry() as registry:
 - `found=false` 表示 Tempo 尚未找到该 ID。新请求可能仍在批量导出，稍后用同一 ID 重查。`partial=true` 提示父节点缺失或存在多个根，`truncated=true` 表示工具裁剪了结果。按[调用链核对步骤](LAB.md#使用工具核对调用链)比较日志和 SERVER Span。
 - 遇到 `invalid_arguments` 时检查 TraceQL、时间参数或 ID 格式。若为 `tool_timeout` 或 `execution_error`，先检查地址、Tempo 状态和查询范围。详见[工具实现与返回示例](TOOLS.md#search_traces)。
 
+### 启用 Docker
+
+在 `tools.toml` 中设置目标 Compose 项目。下例用于[默认实验环境](LAB.md#启动与数据保留)。若用 `docker compose -p` 启动了[独立项目](LAB.md#启动独立演练项目)，请将 `project` 换成该参数的实际值。项目名必须以小写字母或数字开头，只包含小写字母、数字、连字符和下划线。
+
+```toml
+[docker]
+enabled = true
+project = "microsre-lab"
+```
+
+`python -m microsre tools list` 应列出 `get_containers` 和 `get_container_events`。注册无需 Docker。实际查询需已安装 Docker CLI，且当前用户能访问本机 Unix 套接字或 Windows 命名管道。TCP 和 SSH 端点会被拒绝。
+
+### 直接查询容器状态和事件
+
+下面的 PowerShell 示例通过 `ToolRegistry` 查询 Redis 的当前状态和最近 10 分钟的历史，无需模型。可将 `redis` 换成其他 Compose 服务名。执行前确认当前目录中的配置指向目标项目，关闭不需要的 MCP 服务。
+
+```powershell
+@'
+from microsre.agent.messages import ToolCall
+from microsre.tools.loader import load_tool_registry
+
+calls = [
+    ToolCall(tool_call_id="now", name="get_containers", arguments={"service": "redis"}),
+    ToolCall(
+        tool_call_id="history",
+        name="get_container_events",
+        arguments={"service": "redis", "window_minutes": 10, "limit": 50},
+    ),
+]
+with load_tool_registry() as registry:
+    results = registry.execute_batch(calls)
+    for result in results:
+        print(result.model_dump_json(indent=2))
+    if any(result.status == "error" for result in results):
+        raise SystemExit(1)
+'@ | python -
+```
+
+- 对照两份结果的 `project` 和 `container_id`。同一服务可能有多个实例，当前运行的容器也可能刚恢复。按[实验步骤](LAB.md#核对容器状态和历史事件)对齐故障时段。
+- 指定历史区间时，用成对的 `start`、`end` 替换 `window_minutes`。起止时间须带时区，终点不能在未来，跨度最多 60 分钟。事件按时间从新到旧排列。详见[参数和结果说明](TOOLS.md#get_container_events)。
+- 遇到 `execution_error` 时检查本机 Docker CLI、引擎、上下文和访问权限。若查询成功但容器列表为空，核对项目和服务名。
+
 ### 设置同一轮的并发上限
 
 在 `tools.toml` 的 `[tools]` 表中设置 `max_concurrency`，无需修改 `.env` 或传入命令行选项。默认值为 4，必须填写正整数。设为 1 时严格按模型请求顺序串行执行。`0`、`true`、`2.5` 和 `"4"` 都会触发配置错误。
 
-例如设为 2，同轮查系统时间并分别请求两个不同前缀的指标名时，最多同时执行两项。不同 MCP 会话可与系统工具、Prometheus、Loki 和 Tempo 工具并发，同一 MCP 会话按请求顺序逐个执行。工具默认超时 30 秒，从开始执行时计时，排队不占用这个时限。
+例如设为 2，同轮查系统时间并分别请求两个不同前缀的指标名时，最多同时执行两项。不同 MCP 会话可与系统工具、Prometheus、Loki、Tempo 和 Docker 工具并发，同一 MCP 会话按请求顺序逐个执行。工具默认超时 30 秒，从开始执行时计时，排队不占用这个时限。
 
 ### 接入只读 MCP 工具
 
@@ -259,7 +303,7 @@ allowed_tools = ["list_pods", "get_pod_logs"]
 ```
 
 1. `allowed_tools` 必须是非空数组，按服务端原名精确匹配，区分大小写，不接受重复名称或通配符。只填写已确认只读的工具。若服务明确将某个白名单工具标记为可写，加载会失败。
-2. 运行 `python -m microsre tools list` 复核。MCP 工具排在系统、Prometheus、Loki 和 Tempo 工具之后。上例对应 `kubernetes__list_pods`、`kubernetes__get_pod_logs`。结果标为 `source=mcp`，可按 `server` 和 `tool` 追溯来源。
+2. 运行 `python -m microsre tools list` 复核。MCP 工具排在系统、Prometheus、Loki、Tempo 和 Docker 工具之后。上例对应 `kubernetes__list_pods`、`kubernetes__get_pod_logs`。结果标为 `source=mcp`，可按 `server` 和 `tool` 追溯来源。
 3. 配好[模型](#配置模型)后即可提问。示例中的命名空间须替换为你有权查看的范围。
 
 ```powershell
@@ -339,6 +383,12 @@ python -m microsre ask "用指标检查近 10 分钟的结账错误率。若有�
 
 ```powershell
 python -m microsre ask "查近 5 分钟结账失败的日志。有 trace_id 就用 get_trace，否则按时间和错误状态搜索调用链。结合父子关系说明哪些是传播错误，哪些信息仍待确认。" -v
+```
+
+同时[启用 Loki](#启用-loki) 和 [Docker](#启用-docker) 后，确认允许将日志、容器名称、标识和事件发给模型服务，再结合业务日志调查。
+
+```powershell
+python -m microsre ask "结合最近 10 分钟的支付错误日志和 Redis 容器事件，核对故障与恢复时间，区分历史异常和当前状态。" -v
 ```
 
 `--max-steps` 统计模型轮数。一轮可以请求多个工具。如果只给 1 轮，模型在该轮请求工具后，程序仍会执行并回填结果，但没有下一轮让模型总结，命令会以退出码 `3` 结束。

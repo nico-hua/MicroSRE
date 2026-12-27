@@ -7,6 +7,8 @@ from contextlib import ExitStack, contextmanager
 from microsre.config.tools import MCPServerSettings, ToolConfigurationError, load_tool_settings
 from microsre.tools.base import Tool
 from microsre.tools.builtin import builtin_factories
+from microsre.tools.docker.client import DockerClient
+from microsre.tools.docker.tools import GetContainerEvents, GetContainers
 from microsre.tools.loki.client import LokiClient
 from microsre.tools.loki.tools import QueryLoki
 from microsre.tools.mcp.adapter import MCPTool
@@ -106,6 +108,15 @@ def load_tool_registry() -> Iterator[ToolRegistry]:
                 registry.register(GetTrace(tempo))
             except Exception:
                 raise ToolLoadError("Tempo 客户端或调用链工具初始化失败。") from None
+
+        if settings.docker.enabled:
+            # 只绑定本地项目名，Docker 端点和子进程均在执行查询时处理。
+            try:
+                docker = DockerClient(settings.docker.project)
+                registry.register(GetContainers(docker))
+                registry.register(GetContainerEvents(docker))
+            except Exception:
+                raise ToolLoadError("Docker 容器工具初始化失败。") from None
 
         enabled = [(name, cfg) for name, cfg in settings.mcp_servers.items() if cfg.enabled]
         if enabled:

@@ -1,6 +1,6 @@
 # Agent 工具设计
 
-MicroSRE 自带 **6 个只读工具**。默认只启用系统时间。Prometheus、Loki 和 Tempo 可独立启用，分别用于查指标、查日志和还原一次请求的调用路径。
+MicroSRE 自带 **8 个只读工具**。默认只启用系统时间。Prometheus、Loki、Tempo 和 Docker 可独立启用，分别用于查指标、查日志、还原调用路径和核对容器状态与事件。
 
 | 工具 | 适合回答的问题 | 数据来源 | 何时可用 |
 | --- | --- | --- | --- |
@@ -10,10 +10,12 @@ MicroSRE 自带 **6 个只读工具**。默认只启用系统时间。Prometheus
 | [`query_loki`](#query_loki) | 哪一跳先报错？同一请求经过了哪些服务？每分钟有多少条错误日志？ | Loki 日志流和聚合结果 | 启用 Loki |
 | [`search_traces`](#search_traces) | 没有请求标识时，哪些调用链包含错误或慢操作？ | Tempo 搜索摘要 | 启用 Tempo |
 | [`get_trace`](#get_trace) | 给定一次请求，哪个服务在等待下游？错误如何向上传播？ | Tempo 调用树 | 启用 Tempo |
+| [`get_containers`](#get_containers) | 哪些实例仍在运行？已停止的实例何时退出？ | 本机 Compose 项目容器 | 启用 Docker |
+| [`get_container_events`](#get_container_events) | 异常窗口内哪些容器停止、启动或改变了健康状态？ | 本机 Docker 事件历史 | 启用 Docker |
 
-还可以通过 [MCP 接入外部工具](#mcp-外部工具)。在当前工作目录运行 `python -m microsre tools list` 可查看实际启用的工具。该命令无需模型配置，不请求 Prometheus、Loki 或 Tempo，但会连接已启用的 MCP 服务发现工具。
+还可以通过 [MCP 接入外部工具](#mcp-外部工具)。在当前工作目录运行 `python -m microsre tools list` 可查看实际启用的工具。该命令无需模型配置，不请求 Prometheus、Loki 或 Tempo，不启动 Docker 子进程，但会连接已启用的 MCP 服务发现工具。
 
-下文的输入是模型提交的 `arguments`，输出是工具成功时的 `result`。时间、指标、日志和调用链均用示例值说明格式。
+下文的输入是模型提交的 `arguments`，输出是工具成功时的 `result`。各工具均用示例值说明格式。
 
 ## get_current_time
 
@@ -358,6 +360,90 @@ MicroSRE 自带 **6 个只读工具**。默认只启用系统时间。Prometheus
 
 两个 Tempo 工具共用命令内的客户端，默认超时 30 秒。HTTP 响应超过 1 MiB 会报错，结果按 16 KiB 紧凑 UTF-8 JSON 限制，只保留完整记录。非法参数和可识别的 TraceQL 语法错误返回 `invalid_arguments`，超时返回 `tool_timeout`，其余调用或解析失败返回 `execution_error`。详见[实验调用链核对步骤](LAB.md#使用工具核对调用链)。
 
+## get_containers
+
+**核对指定 Compose 项目当前有哪些容器，包括已停止的实例。** 唯一可选参数 `service` 按 Compose 服务名精确匹配，只能用英文字母、数字、点、下划线和连字符，且以字母或数字开头。传入 `{}` 查看整个项目。一个服务可以有多个容器，用 `container_id` 区分实例。
+
+```json
+{"service": "redis"}
+```
+
+```json
+{
+  "source": "docker",
+  "result_type": "containers",
+  "project": "microsre-lab",
+  "observed_at": "2026-01-01T00:05:00Z",
+  "data": [{
+    "container_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "name": "microsre-lab-redis-1",
+    "service": "redis",
+    "state": "running",
+    "health": "healthy",
+    "restart_count": 0,
+    "exit_code": null,
+    "oom_killed": false,
+    "started_at": "2026-01-01T00:04:10.123456789Z",
+    "finished_at": null
+  }],
+  "count": 1,
+  "truncated": false
+}
+```
+
+[GetContainers](../microsre/tools/docker/tools.py) 在读取完成后记录 `observed_at`。[DockerClient](../microsre/tools/docker/client.py) 用 `docker container ls --all` 查找实例，再分批用 `docker container inspect` 核对身份和读取状态。
+
+`exit_code` 表示可用的退出码，运行中实例的占位值不会显示为成功退出。`oom_killed` 记录 Docker 是否标记进程因内存不足被终止。无健康检查时 `health=null`，无有效结束时间时 `finished_at=null`。即使容器当前运行、探针通过且 `restart_count=0`，也不能断定业务正常或容器从未停过。
+
+## get_container_events
+
+**回查异常时段的容器生命周期事件。** 例如，前面的 Redis 已恢复，想知道恢复前发生了什么，可查同一服务的历史。项目名只从本地 `tools.toml` 读取。
+
+| 参数 | 约束 |
+| --- | --- |
+| `service` | 可选，精确匹配服务名，省略时查项目内所有服务 |
+| `start`、`end` | 带时区的 RFC3339 时间，必须成对给出，起点早于终点，跨度至多 60 分钟，终点不能晚于当前时刻 |
+| `window_minutes` | 与绝对区间互斥，取 1 到 60 的整数，不指定时间时默认回看最近 5 分钟 |
+| `limit` | 最多返回的事件条数，默认 20，范围 1 到 100 |
+
+```json
+{"service": "redis", "start": "2026-01-01T00:00:00Z", "end": "2026-01-01T00:05:00Z", "limit": 1}
+```
+
+```json
+{
+  "source": "docker",
+  "result_type": "container_events",
+  "project": "microsre-lab",
+  "start": "2026-01-01T00:00:00Z",
+  "end": "2026-01-01T00:05:00Z",
+  "history_limited": true,
+  "data": [{
+    "timestamp": "2026-01-01T00:04:15.456789123Z",
+    "container_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "name": "microsre-lab-redis-1",
+    "service": "redis",
+    "event": "health_status",
+    "exit_code": null,
+    "signal": null,
+    "health": "healthy"
+  }],
+  "count": 1,
+  "truncated": true
+}
+```
+
+[GetContainerEvents](../microsre/tools/docker/tools.py) 在执行时确定 UTC 窗口。客户端给 `docker events` 同时传入 `--since` 和 `--until`，只查询历史。工具按事件自身的标签判断归属，已删除的容器也可能查到。关注 `create`、`start`、`stop`、`die`、`restart`、`kill`、`oom`、`health_status`、`pause`、`unpause` 和 `destroy`。`signal` 是收到的信号，`exit_code` 是退出码，`health` 是健康状态，未提供时保留 `null`。先按纳秒时间从新到旧排序，再取前 `limit` 条。
+
+- `history_limited=true` 提醒 [Docker 历史查询](https://docs.docker.com/reference/cli/docker/system/events/#limit-events-by-time---since---until)最多回看最近 256 条事件。其他容器和探针也会产生事件，扩大时间窗口无法找回已经淘汰的记录。即使查询成功且 `count=0`，也不能断定从未发生故障。
+- `truncated=true` 表示工具因条数或字节上限省略了记录。上例只保留最新一条，需提高 `limit` 或缩小查询范围，再和业务异常窗口对照。
+
+### Docker 查询边界
+
+两个工具只允许本机 Unix 套接字或 Windows 命名管道。每次调用核实并固定端点，按 Compose 项目和服务标签筛选、复核，排除一次性容器。模型不能指定项目、命令、端点或任意过滤表达式。固定模板只提取必要字段，不返回环境变量、挂载路径、完整标签、健康检查日志或原始错误信息。
+
+一次调用内所有子进程共用默认 30 秒时限，超时返回 `tool_timeout`。非法参数返回 `invalid_arguments`。Docker 不可用、权限不足、命令失败、输出超限或响应异常返回 `execution_error`。子进程输出上限为 1 MiB，工具结果按 16 KiB 紧凑 UTF-8 JSON 限制，仅保留完整记录。详见[直接查询示例](CLI.md#直接查询容器状态和事件)和[Redis 验证步骤](LAB.md#核对容器状态和历史事件)。
+
 ## MCP 外部工具
 
 MCP（模型上下文协议）允许 Agent 调用外部服务提供的工具。**实际工具名、用途和参数由已启用的服务及本地白名单决定。** 例如，只有当名为 `kubernetes` 的服务提供 `list_pods`，且用户确认只读并将其加入白名单后，Agent 才能通过 `kubernetes__list_pods` 查询 Pod 列表。
@@ -366,4 +452,4 @@ MCP（模型上下文协议）允许 Agent 调用外部服务提供的工具。*
 2. [`MCPTool`](../microsre/tools/mcp/adapter.py) 将服务名和工具名拼成注册名，使用远端 `inputSchema` 在本地校验参数。调用远端时仍发送 `list_pods` 这样的原始名称。
 3. 优先读取结构化结果，否则合并文本。返回值标明 `source="mcp"`、`server`、`tool` 和 `content`。内容经[脱敏](../microsre/tools/mcp/sanitize.py)后超过 8192 个字符时，只返回文本预览并标记截断。
 
-工具配置见 [tools.example.toml](../tools.example.toml)。要亲自运行，可参照 [PromQL 直接查询](CLI.md#直接执行-promql)、[LogQL 直接查询](CLI.md#直接执行-logql)、[Tempo 直接查询](CLI.md#直接查询调用链)和 [MCP 配置示例](CLI.md#接入只读-mcp-工具)。工具注册、判重、并发和消息回填的通用机制见[架构设计](ARCHITECTURE.md#工具注册与调查状态)。
+工具配置见 [tools.example.toml](../tools.example.toml)。要亲自运行，可参照 [PromQL 直接查询](CLI.md#直接执行-promql)、[LogQL 直接查询](CLI.md#直接执行-logql)、[Tempo 直接查询](CLI.md#直接查询调用链)、[Docker 直接查询](CLI.md#直接查询容器状态和事件)和 [MCP 配置示例](CLI.md#接入只读-mcp-工具)。工具注册、判重、并发和消息回填的通用机制见[架构设计](ARCHITECTURE.md#工具注册与调查状态)。

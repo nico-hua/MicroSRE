@@ -2,6 +2,8 @@
 
 ## 2026-12-27
 
+- Phase 4.5 新增 [容器快照与历史事件](TOOLS.md#get_containers)两个只读工具。在独立 Compose 项目中核对 Redis 正常、停机和恢复，确认恢复后仍可回查停启事件，删除实例后也能查到 `destroy`。
+- 888 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 安装后的两个 CLI 入口检查通过。
 - Phase 4.4 新增 [search_traces](TOOLS.md#search_traces) 和 [get_trace](TOOLS.md#get_trace)。用独立实验的 Tempo 2.9.0、Loki 历史副本核对正常结账、Redis 和 PostgreSQL 超时、查单及恢复后的结账，逐跳确认日志与 SERVER Span 标识一致。
 - 798 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖检查及 wheel 安装后的两个 CLI 入口验证通过。
 - Phase 4.3 新增 [query_loki](TOOLS.md#query_loki)，支持日志检索和聚合。用独立实验的历史副本从指标回查 Redis、PostgreSQL 超时，按请求和追踪标识核对了同一组跨服务日志。

@@ -56,7 +56,7 @@ def bounded_result(
     *,
     max_points: int | None = None,
 ) -> dict[str, JsonValue]:
-    """限制序列或日志总数；矩阵超限时只保留带有完整标签的连续样本。"""
+    """限制记录总数和编码大小，矩阵超限时只保留带有完整标签的连续样本。"""
     data: list[JsonValue] = []
     result: dict[str, JsonValue] = {
         "source": source,
@@ -73,6 +73,9 @@ def bounded_result(
         return result
 
     remaining = MAX_RESULT_BYTES - json_size(result)
+    if remaining < 0:
+        # 项目名等查询元数据不能静默截短，否则可能误判证据的归属。
+        raise ValueError("查询元数据超过工具结果大小上限")
     for series in raw[:limit]:
         if kind == "matrix" and max_points is not None and len(series["values"]) > max_points:
             series = {"metric": series["metric"], "values": series["values"][:max_points]}

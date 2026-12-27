@@ -20,6 +20,11 @@ url = "http://127.0.0.1:3100"
 enabled = false
 url = "http://127.0.0.1:3200"
 
+# 启用后注册 get_containers 和 get_container_events。独立演练时填写实际的 Compose 项目名。
+[docker]
+enabled = false
+project = "microsre-lab"
+
 # 启用前确认服务可信，并填写非空的只读工具白名单，使用精确的原始工具名。
 [mcp_servers.example]
 enabled = false
