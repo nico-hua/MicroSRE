@@ -129,9 +129,14 @@ python -m microsre ask "检查最近 10 分钟的结账错误率。若有异常�
 | `LLM_MODEL` | 必填，服务端支持的模型名称 |
 | `LLM_TIMEOUT_SECONDS` | 单次模型请求的网络超时，默认 30 秒。必须是有限正数，允许小数。每次重试使用同一设置 |
 | `LLM_MAX_RETRIES` | 每轮模型请求的额外重试上限，默认 2 次。必须是非负整数，填 0 关闭 |
+| `LLM_CONTEXT_WINDOW` | 可选的上下文窗口，正整数 Token。默认关闭预算统计 |
+| `LLM_RESERVED_OUTPUT_TOKENS` | 输出预留，非负整数 Token，默认 0 |
+| `LLM_CONTEXT_SAFETY_MARGIN` | 安全余量，非负整数 Token，默认 0 |
 | `AGENT_MAX_STEPS` | 最大模型轮数，默认 10。必须是正整数，命令行 `--max-steps` 可覆盖 |
 
 调查只限制模型轮数。工具请求数、累计 Token 和总耗时仅用于统计。旧版 `.env` 中的这三项上限和全局工具超时配置会被忽略。
+
+[单轮输入预算](docs/CONTEXT.md#配置单轮预算)等于窗口减去两项预留。使用预留项须同时指定窗口，预留之和必须小于窗口。`ask -v` 会显示预算使用率峰值、预警与超出轮数。超过预算仍发送完整请求，模型服务自身的上下文限制依然有效。
 
 以下 Python 示例只进行文本问答。`AgentLoop` 本身不会加载 `tools.toml`。运行示例会发出真实请求，可能产生费用。修改 `.env` 后，重新加载配置并创建客户端。
 
@@ -142,7 +147,12 @@ from microsre.llm.openai_compatible import OpenAICompatibleClient
 
 settings = load_llm_settings()
 with OpenAICompatibleClient(settings=settings) as client:
-    agent = AgentLoop(llm=client, max_steps=resolve_max_steps(), max_retries=settings.max_retries)
+    agent = AgentLoop(
+        llm=client,
+        max_steps=resolve_max_steps(),
+        max_retries=settings.max_retries,
+        context_budget=settings.context_budget,
+    )
     result = agent.run("请简单介绍微服务架构。")
     print(result.final_answer)
 ```
@@ -299,7 +309,7 @@ Agent 源码位于 [microsre/](microsre/)，测试位于 [tests/](tests/)。Agen
 | [cli](microsre/cli/) | Typer 命令、依赖组装、终端展示与脱敏 |
 | [config](microsre/config/) | 读取当前目录的 `.env` 和 `tools.toml`，校验轮数、模型和工具设置 |
 | [agent](microsre/agent/) | 同步执行循环、消息、统计与系统提示词 |
-| [context](microsre/context/) | 离线估算每轮输入，按工具汇总历史结果占用 |
+| [context](microsre/context/) | 构建每轮输入快照、离线估算 Token、检查可选的单轮预算 |
 | [llm](microsre/llm/) | 模型接口、OpenAI 兼容客户端与协议转换 |
 | [tools](microsre/tools/) | 按配置加载系统、Prometheus、Loki、Tempo、Docker 和 MCP 工具，管理连接，统一注册、校验和执行 |
 

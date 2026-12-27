@@ -16,6 +16,7 @@ python -m pytest -v tests/integration/test_diagnosis.py
 - Exporter 用例用成功支付样本反驳数据库停机假设。证据不全用例覆盖截断、日志超时、空搜索、非法参数、修正查询和模型重试。重试前后模型收到相同历史，已执行工具不会重放。
 - FakeClock 测到的退避时间和未报告的 Token 不进入在线基线。默认 pytest 不访问模型或实验服务。
 - Phase 5.1 起，同一组回归还对照每次请求的消息数、8 个工具定义和已回填的工具名称，验证重试复用一条[上下文记录](CONTEXT.md)。下文的历史调查仅保留了累计用量，无法从中还原逐轮峰值。
+- Phase 5.2 的七个离线用例将可用输入预算设为 512 Token，确认首轮超出预算后仍能完成原调查。[模拟 HTTP 测试](../tests/test_openai_compatible.py)另行核对预算开关前后的请求正文和重试。此设置仅用于回归，未重跑下文的在线调查。
 
 ### 真实实验与隔离
 
@@ -143,7 +144,8 @@ with ExitStack() as stack:
         registry = stack.enter_context(load_tool_registry())
     client = stack.enter_context(OpenAICompatibleClient(settings=settings))
     agent = AgentLoop(client, registry=registry, max_steps=steps,
-                      max_retries=settings.max_retries, system_prompt=build_system_prompt(steps))
+                      max_retries=settings.max_retries, system_prompt=build_system_prompt(steps),
+                      context_budget=settings.context_budget)
     result = agent.run(sys.argv[3])
     show_trace(result, set(registry.list_names()))
     print(settings.model, steps, result.stats.usage_complete)

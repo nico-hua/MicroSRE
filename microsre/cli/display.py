@@ -88,6 +88,27 @@ def _token_count(count: int | None) -> str:
     return "未知" if count is None else str(count)
 
 
+def _show_budget(console: Console, stats: ExecutionStats) -> None:
+    """仅在启用预算时展示估算使用率峰值和各类预警轮数。"""
+    peak = stats.peak_budget_round
+    if peak is None or peak.budget is None:
+        return
+    budget = peak.budget
+    balance = (
+        f"超出 {budget.exceeded_tokens}"
+        if budget.status == "exceeded"
+        else f"剩余 {budget.remaining_tokens}"
+    )
+    console.print(
+        f"可用输入预算 {budget.input_budget_tokens} Token"
+        f"    估算使用率峰值 {budget.usage_ratio:.1%}（第 {peak.round_number} 轮）"
+    )
+    console.print(
+        f"峰值轮{balance} Token    预警 {stats.warning_rounds} 轮"
+        f"    超出预算 {stats.exceeded_rounds} 轮"
+    )
+
+
 def _show_context(console: Console, stats: ExecutionStats, tool_names: set[str]) -> None:
     """逐轮对照本地估算和服务端用量，并展示估算输入峰值轮的工具结果构成。"""
     peak = stats.peak_context
@@ -171,6 +192,7 @@ def show_trace(result: AgentResult, tool_names: set[str]) -> None:
 
     stats = result.stats
     _show_context(console, stats, tool_names)
+    _show_budget(console, stats)
     usage = stats.usage
     console.print(
         f"模型调用次数 {stats.model_call_count} 轮    模型总请求次数 {stats.model_request_count}"

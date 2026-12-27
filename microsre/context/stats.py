@@ -48,10 +48,14 @@ def estimate_context(
     tools: Sequence[ToolDefinition],
     estimator: TokenEstimator,
     previous: ContextRound | None,
+    *,
+    round_number: int | None = None,
 ) -> ContextRound:
-    """估算本轮完整输入，只序列化本次调查中新追加的消息。"""
+    """按管理器核验过的前缀增量估算，缓存失效时从头统计当前轮。"""
+    if round_number is None:
+        round_number = previous.round_number + 1 if previous else 1
     row = ContextRound(
-        round_number=previous.round_number + 1 if previous else 1,
+        round_number=round_number,
         message_count=len(messages),
         tool_count=len(tools),
     )
@@ -59,7 +63,7 @@ def estimate_context(
         if tools:
             row.tool_definition_tokens = _estimate(_compact_json(tool_parameters(tools)), estimator)
     else:
-        # for_run 固定工具清单，历史只追加。复用已有计数，分布必须逐轮独立。
+        # 复用已有计数，分工具结果分布必须逐轮独立。
         row.system_tokens = previous.system_tokens
         row.user_tokens = previous.user_tokens
         row.assistant_tokens = previous.assistant_tokens
@@ -67,6 +71,8 @@ def estimate_context(
         row.tool_result_tokens_by_name = previous.tool_result_tokens_by_name.copy()
         messages = messages[previous.message_count :]
 
+    if not messages:
+        return row
     registered = {tool["name"] for tool in tools}
     names: dict[str, str] = {}
     for message, text in zip(messages, _message_texts(messages), strict=True):
@@ -84,7 +90,7 @@ def estimate_context(
                 for call in message.tool_calls
             }
         elif message.tool_result is not None:
-            name = names[message.tool_result.tool_call_id]
+            name = names.get(message.tool_result.tool_call_id, "未知工具")
             distribution = row.tool_result_tokens_by_name
             distribution[name] = distribution.get(name, 0) + tokens
     return row

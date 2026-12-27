@@ -2,12 +2,12 @@
 
 import time
 from collections.abc import Callable, Sequence
-from copy import deepcopy
 
 from microsre.agent.messages import AgentResult, Message
 from microsre.agent.stats import ExecutionStats
-from microsre.context.stats import estimate_context
-from microsre.context.tokens import HeuristicTokenEstimator, TokenEstimator
+from microsre.context.budget import ContextBudget
+from microsre.context.manager import ContextManager, ModelContext
+from microsre.context.tokens import TokenEstimator
 from microsre.llm.base import LLMClient
 from microsre.llm.exceptions import LLMError
 from microsre.tools.base import Tool
@@ -27,6 +27,7 @@ class AgentLoop:
         max_retries: int = 2,
         system_prompt: str | None = None,
         token_estimator: TokenEstimator | None = None,
+        context_budget: ContextBudget | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -43,9 +44,8 @@ class AgentLoop:
         self._clock = clock
         self._sleep = sleep
         self._system_prompt = system_prompt
-        self._token_estimator = (
-            token_estimator if token_estimator is not None else HeuristicTokenEstimator()
-        )
+        self._token_estimator = token_estimator
+        self._context_budget = context_budget
         self._registry = registry if registry is not None else ToolRegistry(tools or ())
 
     def run(self, question: str) -> AgentResult:
@@ -53,6 +53,7 @@ class AgentLoop:
         started = self._clock()
         stats = ExecutionStats()
         registry = self._registry.for_run(stats, clock=self._clock)
+        manager = ContextManager(self._token_estimator, self._context_budget)
         messages: list[Message] = []
         if self._system_prompt is not None:
             messages.append(Message(role="system", content=self._system_prompt))
@@ -60,8 +61,11 @@ class AgentLoop:
 
         final_answer = None
         for _ in range(self._max_steps):
+            # 每轮只构建一次。末轮回填后不再发送的工具结果不会进入估算。
+            context = manager.build(messages, registry.get_definitions())
+            stats.context_rounds.append(context.stats)
             stats.model_call_count += 1
-            assistant = self._request_model(messages, stats, registry)
+            assistant = self._request_model(context, stats)
             if assistant.role != "assistant":
                 raise ValueError("模型必须返回 assistant 消息")
             messages.append(assistant)
@@ -83,31 +87,20 @@ class AgentLoop:
             stats=stats,
         )
 
-    def _request_model(
-        self, messages: list[Message], stats: ExecutionStats, registry: ToolRegistry
-    ) -> Message:
+    def _request_model(self, context: ModelContext, stats: ExecutionStats) -> Message:
         """仅重试本轮请求，不重复追加助手消息或执行上一轮工具。"""
         attempt = 0
         delay = 1.0
         while True:
-            # 每次尝试使用独立副本，避免客户端修改历史或后续请求中的工具定义。
-            history = deepcopy(messages)
-            definitions = registry.get_definitions()
-            if attempt == 0:
-                # 在发送前取样。未进入下一轮的末尾工具结果不属于已发送上下文。
-                previous = stats.context_rounds[-1] if stats.context_rounds else None
-                context = estimate_context(history, definitions, self._token_estimator, previous)
-                stats.context_rounds.append(context)
-
             stats.model_request_count += 1
             if attempt:
                 stats.retry_count += 1
             try:
-                reply = self._llm.chat(history, definitions)
-                context.model_request_count = attempt + 1
-                context.retry_count = attempt
+                reply = self._llm.chat(context.messages, context.tools)
+                context.stats.model_request_count = attempt + 1
+                context.stats.retry_count = attempt
                 if reply.usage is not None:
-                    context.usage = reply.usage.model_copy()
+                    context.stats.usage = reply.usage.model_copy()
                 return reply.model_copy(deep=True)
             except LLMError as exc:
                 # 异常请求也可能消耗 Token，不能把未知用量当成零。

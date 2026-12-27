@@ -1,6 +1,10 @@
 """与模型供应商无关的用量和调查统计。"""
 
+from fractions import Fraction
+
 from pydantic import BaseModel, Field
+
+from microsre.context.budget import BudgetStatus, BudgetUsage
 
 
 class TokenUsage(BaseModel, extra="forbid", strict=True):
@@ -25,6 +29,7 @@ class ContextRound(BaseModel, extra="forbid"):
     model_request_count: int = 0
     retry_count: int = 0
     usage: TokenUsage = Field(default_factory=TokenUsage)
+    budget: BudgetUsage | None = None
 
     @property
     def tool_result_tokens(self) -> int:
@@ -77,6 +82,37 @@ class ExecutionStats(BaseModel, extra="forbid"):
     def cumulative_estimated_input_tokens(self) -> int:
         """累计每轮发送的上下文，重复出现的历史计入各轮，同轮重试只算一次。"""
         return sum(row.estimated_input_tokens for row in self.context_rounds)
+
+    @property
+    def peak_budget_round(self) -> ContextRound | None:
+        """取估算使用率最高的一轮，未配置预算时不提供峰值。"""
+        peak = None
+        highest = Fraction(-1)
+        for row in self.context_rounds:
+            budget = row.budget
+            if budget is None:
+                continue
+            # 超出一个 Token 也要选中正确轮次，不能让浮点舍入制造并列。
+            ratio = Fraction(budget.estimated_input_tokens, budget.input_budget_tokens)
+            if ratio > highest:
+                peak = row
+                highest = ratio
+        return peak
+
+    def _count_budget_rounds(self, status: BudgetStatus) -> int | None:
+        """仅统计配置了预算的逻辑轮次，区分未启用与零次。"""
+        budgets = [row.budget for row in self.context_rounds if row.budget is not None]
+        return sum(item.status == status for item in budgets) if budgets else None
+
+    @property
+    def warning_rounds(self) -> int | None:
+        """返回预警轮数，不包含超出预算的轮次。"""
+        return self._count_budget_rounds("warning")
+
+    @property
+    def exceeded_rounds(self) -> int | None:
+        """返回估算输入严格超过预算的轮数。"""
+        return self._count_budget_rounds("exceeded")
 
     def record_usage(self, usage: TokenUsage | None) -> None:
         """只累加已报告的各项数值，不从其他字段推算缺失的总量。"""

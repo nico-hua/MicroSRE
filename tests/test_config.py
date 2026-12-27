@@ -7,6 +7,7 @@ import pytest
 from pydantic import AnyHttpUrl, SecretStr
 
 from microsre.config import CONFIG_KEYS, LLMSettings, load_llm_settings, resolve_max_steps
+from microsre.context.budget import ContextBudget
 from microsre.llm.exceptions import LLMConfigurationError
 
 
@@ -51,6 +52,9 @@ def test_removed_budget_keys_are_ignored(tmp_path: Path) -> None:
         "LLM_MODEL",
         "LLM_TIMEOUT_SECONDS",
         "LLM_MAX_RETRIES",
+        "LLM_CONTEXT_WINDOW",
+        "LLM_RESERVED_OUTPUT_TOKENS",
+        "LLM_CONTEXT_SAFETY_MARGIN",
         "AGENT_MAX_STEPS",
     }
 
@@ -159,9 +163,76 @@ def test_dotenv_defaults_and_key_redaction(tmp_path: Path) -> None:
     assert settings.model == "test-model"
     assert settings.timeout_seconds == 30
     assert settings.max_retries == 2
+    assert settings.context_budget is None
     assert marker not in str(settings)
     assert marker not in repr(settings)
     assert marker not in settings.model_dump_json()
+
+
+def test_context_budget_uses_only_explicit_file_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同名系统变量不能开启预算或补齐预留项，不根据模型名推断窗口。"""
+    monkeypatch.setenv("LLM_CONTEXT_WINDOW", "400")
+    monkeypatch.setenv("LLM_RESERVED_OUTPUT_TOKENS", "3")
+    monkeypatch.setenv("LLM_CONTEXT_SAFETY_MARGIN", "7")
+    path = tmp_path / ".env"
+    base = (
+        "LLM_API_KEY=offline-marker\nLLM_BASE_URL=https://example.invalid/v1\n"
+        "LLM_MODEL=test-64k\nLLM_CONTEXT_BUDGET=invalid\n"
+    )
+    path.write_text(base, encoding="utf-8")
+    assert load_llm_settings().context_budget is None
+    window = base + 'LLM_CONTEXT_WINDOW=" 65536 "\n'
+    path.write_text(window, encoding="utf-8-sig")
+    assert load_llm_settings().context_budget == ContextBudget(context_window=65536)
+    path.write_text(
+        window + "LLM_RESERVED_OUTPUT_TOKENS=8192\nLLM_CONTEXT_SAFETY_MARGIN=4096\n",
+        encoding="utf-8",
+    )
+    assert load_llm_settings().context_budget == ContextBudget(
+        context_window=65536, reserved_output_tokens=8192, safety_margin=4096
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "affected"),
+    [
+        ("CONTEXT_WINDOW", ["CONTEXT_WINDOW"]),
+        ("CONTEXT_WINDOW=", ["CONTEXT_WINDOW"]),
+        ("CONTEXT_WINDOW=0", ["CONTEXT_WINDOW"]),
+        ("CONTEXT_WINDOW=-1", ["CONTEXT_WINDOW"]),
+        ("CONTEXT_WINDOW=1.0", ["CONTEXT_WINDOW"]),
+        ("CONTEXT_WINDOW=true", ["CONTEXT_WINDOW"]),
+        ("CONTEXT_WINDOW=${LLM_MAX_RETRIES}", ["CONTEXT_WINDOW"]),
+        ("RESERVED_OUTPUT_TOKENS=0", ["CONTEXT_WINDOW", "RESERVED_OUTPUT_TOKENS"]),
+        ("CONTEXT_SAFETY_MARGIN=1", ["CONTEXT_WINDOW", "CONTEXT_SAFETY_MARGIN"]),
+        ("CONTEXT_WINDOW=8\nRESERVED_OUTPUT_TOKENS=-1", ["RESERVED_OUTPUT_TOKENS"]),
+        ("CONTEXT_WINDOW=8\nCONTEXT_SAFETY_MARGIN=0.0", ["CONTEXT_SAFETY_MARGIN"]),
+        ("CONTEXT_WINDOW=8\nCONTEXT_SAFETY_MARGIN=private-marker", ["CONTEXT_SAFETY_MARGIN"]),
+        (
+            "CONTEXT_WINDOW=8\nRESERVED_OUTPUT_TOKENS=8",
+            ["CONTEXT_WINDOW", "RESERVED_OUTPUT_TOKENS"],
+        ),
+        (
+            "CONTEXT_WINDOW=8\nRESERVED_OUTPUT_TOKENS=6\nCONTEXT_SAFETY_MARGIN=3",
+            ["CONTEXT_WINDOW", "RESERVED_OUTPUT_TOKENS", "CONTEXT_SAFETY_MARGIN"],
+        ),
+    ],
+)
+def test_invalid_budget_reports_only_related_keys(
+    tmp_path: Path, options: str, affected: list[str]
+) -> None:
+    """缺失窗口、非法单项与跨字段冲突都只展示相关键名。"""
+    lines = "".join(f"LLM_{item}\n" for item in options.splitlines())
+    (tmp_path / ".env").write_text(
+        "LLM_API_KEY=offline-marker\nLLM_BASE_URL=https://example.invalid\n"
+        "LLM_MODEL=private-model\nLLM_MAX_RETRIES=2\n" + lines,
+        encoding="utf-8",
+    )
+    with pytest.raises(LLMConfigurationError) as error:
+        load_llm_settings()
+    assert str(error.value) == "请检查模型配置：" + "、".join("LLM_" + name for name in affected)
 
 
 def test_missing_dotenv_rejects_system_settings() -> None:

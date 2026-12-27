@@ -19,7 +19,40 @@ from pydantic_settings import (
 )
 
 from microsre.config.loader import read_dotenv
+from microsre.context.budget import ContextBudget
 from microsre.llm.exceptions import LLMConfigurationError
+
+_BUDGET_KEYS = {
+    "context_window": "LLM_CONTEXT_WINDOW",
+    "reserved_output_tokens": "LLM_RESERVED_OUTPUT_TOKENS",
+    "safety_margin": "LLM_CONTEXT_SAFETY_MARGIN",
+}
+
+
+def _read_budget(values: dict[str, str | None]) -> ContextBudget | None:
+    """只用文件中显式出现的预算项，哪怕预留为零也必须同时提供窗口。"""
+    fields: dict[str, int] = {}
+    for name, key in _BUDGET_KEYS.items():
+        if key not in values:
+            continue
+        value = (values[key] or "").strip()
+        try:
+            if not value.isdecimal():
+                raise ValueError
+            fields[name] = int(value)
+        except ValueError:
+            raise LLMConfigurationError(f"请检查模型配置：{key}") from None
+    if not fields:
+        return None
+    try:
+        return ContextBudget.model_validate(fields)
+    except ValidationError as exc:
+        # 跨字段错误的 loc 为空，此时只列显式参与校验的配置名，绝不拼接输入值。
+        names = {str(loc[0]) for issue in exc.errors(include_input=False) if (loc := issue["loc"])}
+        if not names or "context_window" not in fields:
+            names.update(fields)
+        keys = [key for name, key in _BUDGET_KEYS.items() if name in names]
+        raise LLMConfigurationError("请检查模型配置：" + "、".join(keys)) from None
 
 
 class LLMSettings(BaseSettings):
@@ -32,6 +65,7 @@ class LLMSettings(BaseSettings):
     model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     max_retries: int = Field(default=2, ge=0, strict=True)
+    context_budget: ContextBudget | None = None
 
     @classmethod
     def settings_customise_sources(
@@ -44,9 +78,8 @@ class LLMSettings(BaseSettings):
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         """仅向设置模型提供文件中声明的 LLM 字段，不允许环境变量补缺。"""
         values = read_dotenv()
-        fields = {}
-        for name in settings_cls.model_fields:
-            key = f"LLM_{name.upper()}"
+        fields: dict[str, object] = {"context_budget": _read_budget(values)}
+        for name, key in _MODEL_KEYS.items():
             if key in values:
                 value = values[key]
                 if value and "${" in value:
@@ -80,13 +113,21 @@ class LLMSettings(BaseSettings):
         return url
 
 
+_MODEL_KEYS = {
+    name: f"LLM_{name.upper()}" for name in LLMSettings.model_fields if name != "context_budget"
+}
+LLM_CONFIG_KEYS = (*_MODEL_KEYS.values(), *_BUDGET_KEYS.values())
+
+
 def load_llm_settings() -> LLMSettings:
     """按需加载配置，失败时只提示需要检查的变量名。"""
     try:
         return LLMSettings()
     except ValidationError as exc:
         fields = [
-            f"LLM_{str(issue['loc'][0]).upper()}" for issue in exc.errors(include_input=False)
+            _MODEL_KEYS[str(loc[0])]
+            for issue in exc.errors(include_input=False)
+            if (loc := issue["loc"]) and loc[0] in _MODEL_KEYS
         ]
         raise LLMConfigurationError("请检查模型配置：" + "、".join(fields)) from None
     except (SettingsError, OSError, UnicodeError):

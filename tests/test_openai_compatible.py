@@ -16,7 +16,7 @@ import pytest
 from typer.testing import CliRunner
 
 from microsre.agent.loop import AgentLoop
-from microsre.agent.messages import Message, ToolCall, ToolResult
+from microsre.agent.messages import AgentResult, Message, ToolCall, ToolResult
 from microsre.config import LLMSettings, load_llm_settings
 from microsre.context.tokens import HeuristicTokenEstimator
 from microsre.llm.exceptions import (
@@ -377,11 +377,8 @@ def test_tool_response_usage_stays_out_of_replayed_history() -> None:
     assert assistant == {"role": "assistant", "content": None, "tool_calls": [call]}
 
 
-def test_agent_retry_keeps_http_history_and_configured_timeout(tmp_path: Path) -> None:
+def _run_retry_investigation(settings: LLMSettings) -> tuple[AgentResult, list[bytes]]:
     """第二轮先限流再遇到服务故障，重发请求保留历史和相同的单次超时。"""
-    with (tmp_path / ".env").open("a", encoding="utf-8") as file:
-        file.write("LLM_TIMEOUT_SECONDS=0.5\nLLM_MAX_RETRIES=2\n")
-    settings = load_llm_settings()
     clock = FakeClock()
     call = function_call("order-1", '{"service":"order"}')
     responses = iter(
@@ -407,6 +404,7 @@ def test_agent_retry_keeps_http_history_and_configured_timeout(tmp_path: Path) -
             [tool],
             max_steps=2,
             max_retries=settings.max_retries,
+            context_budget=settings.context_budget,
             clock=clock,
             sleep=clock.sleep,
         ).run("调查")
@@ -415,6 +413,7 @@ def test_agent_retry_keeps_http_history_and_configured_timeout(tmp_path: Path) -
     assert all(set(req.extensions["timeout"].values()) == {0.5} for req in api.requests)
     assert result.stats.model_request_count == 4 and result.stats.retry_count == 2
     assert len(tool.calls) == result.stats.tool_execution_count == 1
+    assert tool.calls == [{"service": "order", "limit": 10}]
     assert result.stats.usage.total_tokens == 25 and not result.stats.usage_complete
     assert result.stop_reason == "final_answer" and result.final_answer == "订单服务报错。"
     assert clock.waits == [1, 2]
@@ -426,6 +425,8 @@ def test_agent_retry_keeps_http_history_and_configured_timeout(tmp_path: Path) -
 
     initial, followup = result.stats.context_rounds
     sent = json.loads(fourth.content)
+    expected_keys = {"model", "stream", "messages", "tool_choice", "tools"}
+    assert set(json.loads(first.content)) == set(sent) == expected_keys
     user, assistant, observation = sent["messages"]
     assert initial.user_tokens == followup.user_tokens == estimate(user)
     assert (
@@ -435,6 +436,35 @@ def test_agent_retry_keeps_http_history_and_configured_timeout(tmp_path: Path) -
     assert followup.tool_result_tokens_by_name == {tool.name: estimate(observation)}
     assert (initial.usage.prompt_tokens, followup.usage.prompt_tokens) == (5, 15)
     assert (followup.model_request_count, followup.retry_count) == (3, 2)
+    return result, [request.content for request in api.requests]
+
+
+def test_agent_retry_keeps_http_history_and_configured_timeout(tmp_path: Path) -> None:
+    """开启预算后逐字节核对所有请求，超额和重试均不应改变模型输入或工具回填。"""
+    dotenv = tmp_path / ".env"
+    with dotenv.open("a", encoding="utf-8") as file:
+        file.write("LLM_TIMEOUT_SECONDS=0.5\nLLM_MAX_RETRIES=2\n")
+    baseline, original = _run_retry_investigation(load_llm_settings())
+    assert all(row.budget is None for row in baseline.stats.context_rounds)
+
+    # 首轮留一个 Token，让工具回填触发超额，不依赖具体版本生成的 Schema 长度。
+    input_budget = baseline.stats.context_rounds[0].estimated_input_tokens + 1
+    with dotenv.open("a", encoding="utf-8") as file:
+        file.write(
+            f"LLM_CONTEXT_WINDOW={input_budget + 64 + 32}\n"
+            "LLM_RESERVED_OUTPUT_TOKENS=64\nLLM_CONTEXT_SAFETY_MARGIN=32\n"
+        )
+    result, requests = _run_retry_investigation(load_llm_settings())
+    assert requests == original
+    assert result.messages == baseline.messages
+    initial, followup = result.stats.context_rounds
+    assert initial.budget is not None and initial.budget.status == "warning"
+    assert initial.budget.remaining_tokens == 1
+    assert followup.budget is not None and followup.budget.status == "exceeded"
+    assert followup.budget.input_budget_tokens == input_budget
+    assert followup.budget.exceeded_tokens == followup.estimated_input_tokens - input_budget
+    assert (result.stats.warning_rounds, result.stats.exceeded_rounds) == (1, 1)
+    assert result.stats.peak_budget_round == followup
 
 
 def test_payment_investigation_with_function_calling() -> None:

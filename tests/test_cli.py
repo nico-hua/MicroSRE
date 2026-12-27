@@ -404,6 +404,7 @@ def test_verbose_context_distinguishes_estimates_and_reported_zero(
     assert result.exit_code == 0, result.exception
     assert result.stdout.strip() == "结论"
     assert "私密" not in result.output and "不可信" not in result.output
+    assert "预算" not in result.stderr
     context = result.stderr.partition("逐轮上下文")[2]
     header = "轮次 System User Assistant 工具定义 工具结果 估算输入 实际输入"
     assert header in " ".join(context.split())
@@ -421,6 +422,66 @@ def test_verbose_context_distinguishes_estimates_and_reported_zero(
     tools = context.partition("峰值轮工具结果（估算 Token）")[2].splitlines()[0].split()
     assert sorted(tools[::2]) == ["fake_logs", "未知工具"]
     assert sum(map(int, tools[1::2])) == int(second[5])
+
+
+@pytest.mark.parametrize(
+    ("window", "peak", "balance", "warnings", "exceeded"),
+    [
+        (350, "50.0%", "剩余 150", 0, 0),
+        (200, "100.0%", "剩余 0", 1, 0),
+        (150, "150.0%", "超出 50", 1, 1),
+    ],
+)
+def test_verbose_budget_tracks_estimates_without_stopping_investigation(
+    window: int,
+    peak: str,
+    balance: str,
+    warnings: int,
+    exceeded: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """详细模式按文件预留量展示预算，估算超限仍保留工具结果并取得回答。"""
+    write_model_config(
+        tmp_path,
+        f"LLM_CONTEXT_WINDOW={window}\n"
+        "LLM_RESERVED_OUTPUT_TOKENS=40\n"
+        "LLM_CONTEXT_SAFETY_MARGIN=10\n",
+    )
+    # 首轮两条消息和工具定义共 90 Token，次轮追加助手请求、工具结果后共 150。
+    estimator = MagicMock()
+    estimator.estimate.return_value = 30
+    monkeypatch.setattr(cli, "AgentLoop", partial(cli.AgentLoop, token_estimator=estimator))
+    call = ToolCall(tool_call_id="私密标识", name="get_current_time")
+    model = FakeLLM(
+        Message(role="assistant", tool_calls=[call]),
+        Message(role="assistant", content="结论", usage=TokenUsage(prompt_tokens=0)),
+    )
+    use_model(monkeypatch, model)
+    result = CliRunner().invoke(app, ["ask", "私密问题", "-v"])
+
+    assert result.exit_code == 0, result.exception
+    assert result.stdout.strip() == "结论"
+    feedback = model.histories[1][-1].tool_result
+    assert feedback and feedback.status == "success"
+    assert "私密" not in result.output and "offline-only-marker" not in result.output
+    trace = result.stderr
+    assert "逐轮上下文" in trace and "实际输入峰值 0" in trace
+    assert f"可用输入预算 {window - 50} Token" in trace
+    assert f"估算使用率峰值 {peak}（第 2 轮）" in trace
+    assert f"峰值轮{balance} Token" in trace
+    assert f"预警 {warnings} 轮" in trace and f"超出预算 {exceeded} 轮" in trace
+    assert "停止原因 final_answer" in trace
+
+
+def test_budget_is_silent_without_verbose(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """即使首轮就超出预算，普通问答也只输出最终答案。"""
+    write_model_config(tmp_path, "LLM_CONTEXT_WINDOW=1\n")
+    use_model(monkeypatch, FakeLLM(Message(role="assistant", content="结论")))
+    result = CliRunner().invoke(app, ["ask", "问题"])
+
+    assert result.exit_code == 0 and result.stdout.strip() == "结论"
+    assert not result.stderr
 
 
 @pytest.mark.parametrize(
@@ -474,7 +535,16 @@ def test_configuration_errors_are_safe(tmp_path: Path, monkeypatch: pytest.Monke
     assert "AGENT_MAX_STEPS" in invalid.stderr and "secret-marker" not in invalid.output
 
 
-@pytest.mark.parametrize("key", ["LLM_TIMEOUT_SECONDS", "LLM_MAX_RETRIES"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "LLM_TIMEOUT_SECONDS",
+        "LLM_MAX_RETRIES",
+        "LLM_CONTEXT_WINDOW",
+        "LLM_RESERVED_OUTPUT_TOKENS",
+        "LLM_CONTEXT_SAFETY_MARGIN",
+    ],
+)
 def test_invalid_settings_report_only_safe_setting_names(
     key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -485,6 +555,26 @@ def test_invalid_settings_report_only_safe_setting_names(
     result = CliRunner().invoke(app, ["ask", "排查"])
     assert result.exit_code == 2 and not result.stdout
     assert key in result.stderr and "private-value" not in result.stderr
+    factory.assert_not_called()
+
+
+def test_invalid_budget_combination_only_names_affected_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """预留量耗尽窗口时，客户端创建前只提示相关配置名，不展示配置值。"""
+    write_model_config(
+        tmp_path,
+        "LLM_CONTEXT_WINDOW=1357\nLLM_RESERVED_OUTPUT_TOKENS=1234\nLLM_CONTEXT_SAFETY_MARGIN=123\n",
+    )
+    factory = MagicMock(side_effect=AssertionError("不应初始化客户端"))
+    monkeypatch.setattr(cli, "OpenAICompatibleClient", factory)
+    result = CliRunner().invoke(app, ["ask", "私密问题", "-v"])
+
+    assert result.exit_code == 2 and not result.stdout
+    for key in ("LLM_CONTEXT_WINDOW", "LLM_RESERVED_OUTPUT_TOKENS", "LLM_CONTEXT_SAFETY_MARGIN"):
+        assert key in result.stderr
+    for hidden in ("1357", "1234", "123", "offline-only-marker", "私密问题"):
+        assert hidden not in result.output
     factory.assert_not_called()
 
 

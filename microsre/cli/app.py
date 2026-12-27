@@ -77,7 +77,8 @@ def _parse_steps(value: str) -> int:
 def ask(
     question: Annotated[str, typer.Argument(metavar="问题", help="问题或故障现象。")],
     verbose: Annotated[
-        bool, typer.Option("--verbose", "-v", help="完成后展示工具记录、Token 用量和执行统计。")
+        bool,
+        typer.Option("--verbose", "-v", help="展示工具记录、Token 用量、上下文预算和执行统计。"),
     ] = False,
     max_steps: Annotated[
         int | None,
@@ -104,6 +105,7 @@ def ask(
                     max_steps=steps,
                     max_retries=settings.max_retries,
                     system_prompt=build_system_prompt(steps),
+                    context_budget=settings.context_budget,
                 )
                 result = agent.run(question.strip())
 

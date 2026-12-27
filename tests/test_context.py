@@ -9,6 +9,7 @@ import pytest
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
 from microsre.agent.stats import ExecutionStats, TokenUsage
+from microsre.context.budget import ContextBudget
 from microsre.context.tokens import HeuristicTokenEstimator
 from microsre.llm.exceptions import LLMTimeoutError
 from tests.fakes import FakeClock, FakeLLM, FakeTool
@@ -72,6 +73,8 @@ def test_plain_question_and_independent_runs() -> None:
     assert row.tool_count == row.retry_count == row.system_tokens == row.assistant_tokens == 0
     assert row.tool_result_tokens == row.tool_definition_tokens == row.tool_result_ratio == 0
     assert row.user_tokens == row.estimated_input_tokens == len(estimator.parts[0])
+    assert row.budget is None and first.peak_budget_round is None
+    assert first.warning_rounds is first.exceeded_rounds is None
     assert first.peak_reported_input_tokens is None and row.usage == TokenUsage()
     assert not first.usage_complete and second.usage_complete
     (again,) = second.context_rounds
@@ -211,8 +214,15 @@ def test_retry_and_last_unsent_batch() -> None:
             usage=TokenUsage(prompt_tokens=0),
         ),
     )
+    budget = ContextBudget(context_window=1000, reserved_output_tokens=100)
     result = AgentLoop(
-        model, [tool], max_steps=2, token_estimator=estimator, clock=clock, sleep=clock.sleep
+        model,
+        [tool],
+        max_steps=2,
+        token_estimator=estimator,
+        context_budget=budget,
+        clock=clock,
+        sleep=clock.sleep,
     ).run("调查")
     assert result.stop_reason == "max_steps" and clock.waits == [1]
     assert model.histories[1] == model.histories[2] == result.messages[:-2]
@@ -226,6 +236,9 @@ def test_retry_and_last_unsent_batch() -> None:
     assert len(estimator.parts) == 4
     assert "第一批" in estimator.parts[-1] and "未发送结果" not in str(estimator.parts)
     assert last.estimated_input_tokens == sum(map(len, estimator.parts))
+    assert last.budget == budget.evaluate(sum(map(len, estimator.parts)))
+    assert last.budget.remaining_tokens == 900 - last.estimated_input_tokens
+    assert result.stats.peak_budget_round is last
     assert result.stats.cumulative_estimated_input_tokens == (
         first.estimated_input_tokens + last.estimated_input_tokens
     )

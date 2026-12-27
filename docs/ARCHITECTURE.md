@@ -8,7 +8,7 @@
 
 1. [config/loader.py](../microsre/config/loader.py) 按需读取当前工作目录的 `.env`，兼容 UTF-8 BOM。关闭变量插值，系统环境变量不能覆盖或补齐字段。
 2. [config/agent.py](../microsre/config/agent.py) 的 `resolve_max_steps()` 优先采用正整数 `--max-steps`，其次读取 `AGENT_MAX_STEPS`，均未指定时使用 10。命令行已指定轮数时不校验被覆盖的文件值。
-3. [config/llm.py](../microsre/config/llm.py) 的 `load_llm_settings()` 校验密钥、地址、模型名称、请求超时和重试次数。`ask` 据此创建 `OpenAICompatibleClient`，把客户端、注册器、轮数、重试次数和[系统提示词](../microsre/agent/prompts.py)传给 `AgentLoop`。
+3. [config/llm.py](../microsre/config/llm.py) 的 `load_llm_settings()` 校验密钥、地址、模型名称、请求超时、重试次数和可选的上下文预算。`ask` 据此创建 `OpenAICompatibleClient`，把客户端、注册器、轮数、重试次数、预算和[系统提示词](../microsre/agent/prompts.py)传给 `AgentLoop`。
 4. `ask` 在上下文管理器内调用 `run(question)`，退出时释放连接。最终答案写入标准输出，调查记录和错误写入标准错误。轮数用完仍无终答时以退出码 3 结束，不展示中间回答。
 
 启用 `--verbose` 或 `-v` 时，[cli/display.py](../microsre/cli/display.py) 根据 `AgentResult` 按轮展示脱敏记录和统计。每轮独立按 `tool_call_id` 匹配请求与结果，避免跨轮复用标识时发生误配。
@@ -102,13 +102,13 @@ CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](..
 | `execute_batch(calls) -> list[ToolResult]` | 处理一轮的全部请求。结果与输入等长、同序，成功和失败都保留原 `tool_call_id`。 |
 | `execute(call)` | 复用批处理逻辑，返回一条 `ToolResult`。 |
 
-注册时缓存[工具定义](../microsre/tools/base.py)。每次模型请求（含重试）都通过 `get_definitions()` 取得定义的深拷贝。客户端改写嵌套参数的默认值不会影响同轮重试、后续轮次或其他调查。
+注册时缓存[工具定义](../microsre/tools/base.py)。每个逻辑轮次通过 `get_definitions()` 取得定义副本。重试直接从同一轮的输入快照复制，客户端改写嵌套参数的默认值不会影响同轮重试、后续轮次或其他调查。
 
 ## Agent Loop 执行流程
 
 每次 [AgentLoop.run()](../microsre/agent/loop.py) 新建消息历史和 [ExecutionStats](../microsre/agent/stats.py)，调用 `registry.for_run(stats, clock=clock)` 取得本次调查的注册器。各轮共用它的判重状态和计数，下一次调查重新开始。
 
-循环负责轮数、模型重试、Token 统计和消息回填。每次请求把历史和工具定义的副本传给 [LLMClient](../microsre/llm/base.py)。保存完整的助手消息副本后，若有工具请求，循环将整批 `tool_calls` 交给注册器。收齐结果后按请求顺序追加 `tool` 消息，再决定是否进入下一轮。
+循环负责轮数、模型重试、实际用量和消息回填。每次调查有独立的 [ContextManager](../microsre/context/manager.py)，按轮构建 `ModelContext`、估算输入和检查预算。每次请求从当前快照复制消息和工具定义，传给 [LLMClient](../microsre/llm/base.py)。循环保存助手回复，若有工具请求，将整批 `tool_calls` 交给注册器。收齐结果后按请求顺序追加 `tool` 消息，再决定是否进入下一轮。
 
 ```mermaid
 flowchart TD
@@ -117,15 +117,14 @@ flowchart TD
     Steps -->|否| Stop["返回 max_steps，保留历史和统计"]
     Steps -->|是| Round["开始一轮，模型轮数加一"]
     Round --> Definitions["调用 get_definitions 取得工具定义副本"]
-    Definitions --> First{"本轮首次请求？"}
-    First -->|是| Estimate["估算输入，记录本轮上下文"]
-    Estimate --> Chat["发送请求，记录实际请求次数"]
-    First -->|重试| Chat
+    Definitions --> Build["ContextManager 构建本轮输入，估算并记录可选预算"]
+    Build --> Copy["从 ModelContext 复制消息和工具定义"]
+    Copy --> Chat["发送请求，记录实际请求次数"]
     Chat --> Outcome{"请求成功？"}
     Outcome -->|否| Retry{"可恢复且还有重试次数？"}
     Retry -->|否| Error["抛出脱敏的模型异常"]
     Retry -->|是| Wait["指数退避，同一轮重发原历史"]
-    Wait --> Definitions
+    Wait --> Copy
     Outcome -->|是| Save["追加 assistant，累计已报告的 Token"]
     Save --> Calls{"有工具请求？"}
     Calls -->|否| Final["返回 final_answer 和统计"]
@@ -206,13 +205,16 @@ CLI 把同一个解析后的上限传给 `build_system_prompt(steps)` 和 `Agent
 | `usage`、`usage_complete` | 分别累计已报告的输入、输出和总 Token。未报告过的字段为 `None`，真实零值保留。任一请求失败或缺报时标记统计不完整。 |
 | `context_rounds` | 按逻辑轮次保存输入组成、历史与工具数量、分工具结果占用、模型请求和重试次数及本轮回复报告的用量。 |
 | `peak_context`、`peak_reported_input_tokens`、`cumulative_estimated_input_tokens` | 分别取估算输入峰值轮、已报告的单轮实际输入峰值和各轮估算输入之和。 |
+| `peak_budget_round`、`warning_rounds`、`exceeded_rounds` | 预算使用率峰值轮、预警轮数与超出预算的轮数。没有预算样本时均为 `None`。 |
 | `elapsed_seconds` | 从 `run()` 开始到返回结果的单调时钟差，包含模型调用、退避和工具处理，不含 CLI 初始化、MCP 工具发现与排版。 |
 
 适配层从同一 HTTP 响应的原始 JSON 校验非负整数，避免 SDK 把布尔值或数字字符串转换为用量。下一轮历史不发送 `usage`。
 
 ### 逐轮上下文
 
-每轮首次请求前，[estimate_context](../microsre/context/stats.py) 复用协议转换函数，将每条消息和整份工具列表分别编码为紧凑 JSON，交给可注入的 [TokenEstimator](../microsre/context/tokens.py)。默认实现按字符类别离线估算。工具清单在本次调查内固定，历史只追加，后续轮次复用前一轮计数，只处理新增的助手与工具消息。每批按调用 ID 重新匹配工具名。
+每轮首次请求前，管理器调用 [estimate_context](../microsre/context/stats.py)，复用协议转换函数，将每条消息和整份工具列表分别编码为紧凑 JSON，交给可注入的 [TokenEstimator](../microsre/context/tokens.py)。管理器对照上轮快照检查嵌套内容。历史仅追加完整批次且定义未变时，只处理新增消息。替换消息、历史变短、工具变化或显式清除缓存时全量重估，逻辑轮次不重置。
+
+若已配置窗口，[ContextBudget](../microsre/context/budget.py) 从窗口扣除输出预留和安全余量，用本轮完整估算输入计算使用率。达到 80% 进入预警，严格超过 100% 才记为超出预算。结果只进入 `ContextRound.budget` 与统计摘要，未配置时为空。任何状态都保留原请求，无新增 API 参数或停止原因。
 
 重试沿用同一行，成功时单独记录该回复的实际用量。停在 `max_steps` 时，历史中最后一批未再发送的请求和结果不进入上下文统计。统计不参与轮数、重试或工具调度。详见[估算方法与示例](CONTEXT.md)及[离线测试](../tests/test_context.py)。
 
