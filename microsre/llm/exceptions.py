@@ -5,6 +5,8 @@ class LLMError(Exception):
     """模型调用错误默认不可重试，由具体错误类别或服务响应标明例外。"""
 
     retryable: bool = False
+    # 终止本轮时也能核对失败请求数，不在异常中附带请求或回复正文。
+    attempts: int = 1
 
     def __init__(self, message: str = "", *, retryable: bool | None = None) -> None:
         """有更具体的错误信息时，仅覆盖当前异常的重试标记。"""

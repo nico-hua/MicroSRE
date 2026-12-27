@@ -104,7 +104,6 @@ def ask(
                     llm=client,
                     registry=registry,
                     max_steps=steps,
-                    max_retries=settings.max_retries,
                     system_prompt=build_system_prompt(
                         steps,
                         evidence_enabled=registry.evidence_enabled,

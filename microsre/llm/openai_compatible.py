@@ -1,6 +1,7 @@
 """支持文本问答和工具调用的 OpenAI 兼容 Chat Completions 同步客户端。"""
 
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from json import JSONDecodeError
 from typing import Self
 
@@ -10,6 +11,7 @@ from pydantic import ValidationError
 
 from microsre.agent.messages import Message
 from microsre.config import LLMSettings, load_llm_settings
+from microsre.llm.base import LLMClient
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
     LLMConnectionError,
@@ -55,7 +57,7 @@ def _quota_exhausted(error: openai.RateLimitError) -> bool:
     )
 
 
-class OpenAICompatibleClient:
+class OpenAICompatibleClient(LLMClient):
     """复用一个同步 SDK 客户端，对外只接收和返回 MicroSRE 消息。"""
 
     def __init__(
@@ -63,16 +65,18 @@ class OpenAICompatibleClient:
         *,
         settings: LLMSettings | None = None,
         transport: httpx.BaseTransport | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         """复用调用方传入的配置，未提供时读取当前目录的 .env。"""
         if settings is None:
             settings = load_llm_settings()
+        super().__init__(max_retries=settings.max_retries, sleep=sleep)
         self._model = settings.model
         self._client = openai.OpenAI(
             api_key=settings.api_key.get_secret_value(),
             base_url=str(settings.base_url),
             timeout=settings.timeout_seconds,
-            # 重试由 AgentLoop 统一调度，避免 SDK 额外请求影响次数和用量统计。
+            # 重试由 LLMClient 统一处理，避免 SDK 额外请求影响次数和用量统计。
             max_retries=0,
             http_client=httpx.Client(transport=transport, trust_env=False),
         )

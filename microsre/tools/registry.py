@@ -155,6 +155,32 @@ class ToolRegistry:
         """单个请求和批量请求使用相同的校验、判重和执行路径。"""
         return self.execute_batch([call])[0]
 
+    def execute_for_step(self, calls: Sequence[ToolCall], *, round_number: int) -> list[ToolResult]:
+        """执行本轮请求，整批配对通过后按请求顺序为可取证的成功结果编号。"""
+        if type(round_number) is not int or round_number < 1:
+            raise ValueError("round_number 必须为正整数")
+        call_ids = [call.tool_call_id for call in calls]
+        if len(set(call_ids)) != len(call_ids):
+            raise ValueError("同一轮的工具调用标识不能重复")
+
+        results = self.execute_batch(calls)
+        # 一次核对数量、顺序和标识，防止批次末尾错配却已保存了前几条证据。
+        if [result.tool_call_id for result in results] != call_ids:
+            raise ValueError("工具结果与本轮请求不匹配")
+        if self.evidence_store is None:
+            return results
+
+        for call, result in zip(calls, results, strict=True):
+            entry = self.get(call.name)
+            if result.status == "success" and entry is not None and entry.provides_evidence:
+                result.evidence_id = self.evidence_store.save(
+                    tool_name=call.name,
+                    tool_call_id=call.tool_call_id,
+                    round_number=round_number,
+                    result=result.result,
+                )
+        return results
+
     def execute_batch(self, calls: Sequence[ToolCall]) -> list[ToolResult]:
         """先按请求顺序准备整批，再有界执行，最终按原始索引汇总。"""
         results: dict[int, ToolResult] = {}

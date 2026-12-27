@@ -157,14 +157,21 @@ with OpenAICompatibleClient(settings=settings) as client:
     agent = AgentLoop(
         llm=client,
         max_steps=resolve_max_steps(),
-        max_retries=settings.max_retries,
         context_budget=settings.context_budget,
     )
     result = agent.run("请简单介绍微服务架构。")
     print(result.final_answer)
 ```
 
-客户端复用同步连接，使用非流式 Chat Completions。SDK 自动重试始终关闭。`AgentLoop` 对连接失败、请求超时、临时限流及可恢复的服务故障按轮重试，默认依次等待 1 秒、2 秒。认证、配置、额度耗尽、永久请求和协议错误直接抛出，调用方可捕获 [LLMError](microsre/llm/exceptions.py)。
+客户端复用同步连接，使用非流式 Chat Completions。SDK 自动重试始终关闭。[LLMClient.chat_with_retry()](microsre/llm/base.py) 对连接失败、请求超时、临时限流及可恢复的服务故障按轮重试，默认依次等待 1 秒、2 秒。认证、配置、额度耗尽、永久请求和协议错误直接抛出，调用方可捕获 [LLMError](microsre/llm/exceptions.py)。
+
+### 一次调查如何执行
+
+1. [AgentLoop](microsre/agent/loop.py) 接收问题，创建本次调查的统计、工具注册器和上下文管理器。组装初始消息后，调用一次 [AgentRunner.run(spec)](microsre/agent/runner.py)。
+2. 每个逻辑轮次，执行器用 `ContextManager.build()` 准备一次输入，交给客户端获取决策。客户端可在本轮内多次尝试，每次使用独立副本。`ExecutionStats.record_round()` 汇总尝试次数和用量。
+3. 若模型请求工具，`ToolRegistry.execute_for_step()` 执行整批、核对调用标识并按需保存证据。执行器按请求顺序追加全部结果。取得最终回答或用完轮数后，`AgentLoop` 记录总耗时。详见[执行流程图](docs/ARCHITECTURE.md#agent-loop-执行流程)。
+
+自定义模型客户端继承 `LLMClient` 并实现 `chat(messages, tools)`，每次只发一个请求。重试设置和可注入的 `sleep` 由客户端管理。已有代码显式传给 `AgentLoop` 的 `max_retries`、`sleep` 仍可覆盖该实例使用的重试设置。
 
 ### 如何读执行统计
 
@@ -215,7 +222,6 @@ with load_tool_registry() as registry:
                 compression_enabled=threshold is not None,
             ),
             max_steps=steps,
-            max_retries=settings.max_retries,
             context_budget=settings.context_budget,
             tool_result_compression_threshold_tokens=threshold,
         )
@@ -324,10 +330,10 @@ Agent 源码位于 [microsre/](microsre/)，测试位于 [tests/](tests/)。Agen
 | --- | --- |
 | [cli](microsre/cli/) | Typer 命令、依赖组装、终端展示与脱敏 |
 | [config](microsre/config/) | 读取当前目录的 `.env` 和 `tools.toml`，校验轮数、模型和工具设置 |
-| [agent](microsre/agent/) | 同步执行循环、消息、统计与系统提示词 |
+| [agent](microsre/agent/) | 调查生命周期、同步决策循环、消息、统计与系统提示词 |
 | [context](microsre/context/) | 构建每轮输入快照、按需压缩工具结果、离线估算 Token 和检查单轮预算 |
 | [diagnosis](microsre/diagnosis/) | 在一次调查内保存已脱敏的查询结果，提供证据索引和按编号读取 |
-| [llm](microsre/llm/) | 模型接口、OpenAI 兼容客户端与协议转换 |
+| [llm](microsre/llm/) | 模型客户端基类、请求重试、OpenAI 兼容客户端与协议转换 |
 | [tools](microsre/tools/) | 按配置加载系统、Prometheus、Loki、Tempo、Docker 和 MCP 工具，管理连接，统一注册、校验和执行 |
 
 在仓库根目录运行 Agent 离线测试并查看覆盖率。默认不收集 `lab/tests/`，无需安装实验服务依赖。

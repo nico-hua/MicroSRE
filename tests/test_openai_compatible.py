@@ -447,7 +447,7 @@ def test_compression_in_http_request_and_retry(evidence_enabled: bool) -> None:
         clock = FakeClock()
         with (
             PrometheusClient("https://prom.invalid", transport=prom.transport) as source,
-            OpenAICompatibleClient(transport=api.transport) as client,
+            OpenAICompatibleClient(transport=api.transport, sleep=clock.sleep) as client,
         ):
             registry = ToolRegistry([ListMetrics(source)], evidence_enabled=evidence_enabled)
             result = AgentLoop(
@@ -455,7 +455,6 @@ def test_compression_in_http_request_and_retry(evidence_enabled: bool) -> None:
                 registry=registry,
                 tool_result_compression_threshold_tokens=threshold,
                 clock=clock,
-                sleep=clock.sleep,
             ).run("列出指标")
         first, attempt, retry = api.requests
         assert first.content != attempt.content == retry.content
@@ -523,15 +522,15 @@ def _run_retry_investigation(settings: LLMSettings) -> tuple[AgentResult, list[b
     )
     api = MockAPI(lambda request: next(responses))
     tool = FakeTool({"order": "503"})
-    with OpenAICompatibleClient(settings=settings, transport=api.transport) as client:
+    with OpenAICompatibleClient(
+        settings=settings, transport=api.transport, sleep=clock.sleep
+    ) as client:
         result = AgentLoop(
             client,
             [tool],
             max_steps=2,
-            max_retries=settings.max_retries,
             context_budget=settings.context_budget,
             clock=clock,
-            sleep=clock.sleep,
         ).run("调查")
     first, second, third, fourth = api.requests
     assert first.content != second.content == third.content == fourth.content
@@ -559,6 +558,22 @@ def _run_retry_investigation(settings: LLMSettings) -> tuple[AgentResult, list[b
     assert (initial.usage.prompt_tokens, followup.usage.prompt_tokens) == (5, 15)
     assert (followup.model_request_count, followup.retry_count) == (3, 2)
     return result, [request.content for request in api.requests]
+
+
+@pytest.mark.parametrize("max_retries", [0, 1])
+def test_client_retry_limit_comes_from_settings(tmp_path: Path, max_retries: int) -> None:
+    """由真实适配层读取非默认重试次数，模拟 HTTP 请求次数不受 SDK 放大。"""
+    with (tmp_path / ".env").open("a", encoding="utf-8") as file:
+        file.write(f"LLM_MAX_RETRIES={max_retries}\n")
+    api = MockAPI(lambda _: httpx.Response(503, text=MARKER))
+    clock = FakeClock()
+    with OpenAICompatibleClient(transport=api.transport, sleep=clock.sleep) as client:
+        with pytest.raises(LLMServiceError) as caught:
+            client.chat_with_retry([QUESTION])
+    assert caught.value.attempts == len(api.requests) == 1 + max_retries
+    assert clock.waits == [1] * max_retries
+    assert len({request.content for request in api.requests}) == 1
+    assert MARKER not in str(caught.value)
 
 
 def test_agent_retry_keeps_http_history_and_configured_timeout(tmp_path: Path) -> None:

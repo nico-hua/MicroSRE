@@ -15,7 +15,7 @@ def test_live_text_answer(pytestconfig: pytest.Config) -> None:
 
     settings = load_llm_settings()
     with OpenAICompatibleClient(settings=settings) as client:
-        agent = AgentLoop(llm=client, max_retries=settings.max_retries)
+        agent = AgentLoop(llm=client)
         result = agent.run("请用一句话介绍微服务架构。")
 
     assert result.stop_reason == "final_answer"
@@ -32,7 +32,7 @@ def test_live_function_calling(pytestconfig: pytest.Config) -> None:
     tool = FakeTool({"payment": log})
     settings = load_llm_settings()
     with OpenAICompatibleClient(settings=settings) as client:
-        agent = AgentLoop(llm=client, tools=[tool], max_steps=2, max_retries=settings.max_retries)
+        agent = AgentLoop(llm=client, tools=[tool], max_steps=2)
         result = agent.run(
             "请先调用一次 fake_logs，参数 service 为 payment。"
             "收到结果后直接回答，原样引用日志并简述支付服务遇到的问题。"

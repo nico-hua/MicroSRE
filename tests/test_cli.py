@@ -17,6 +17,7 @@ from typer.testing import CliRunner
 from microsre.agent.messages import Message, ToolCall
 from microsre.agent.stats import TokenUsage
 from microsre.cli import app
+from microsre.config import LLMSettings
 from microsre.llm.exceptions import LLMAuthenticationError, LLMError, LLMTimeoutError
 from microsre.tools.builtin.current_time import GetCurrentTime
 from microsre.tools.registry import ToolRegistry
@@ -55,15 +56,20 @@ def isolate_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
     """所有 CLI 用例都用可控时钟，防止错误路径意外进入真实等待。"""
     timer = FakeClock()
-    monkeypatch.setattr(cli, "AgentLoop", partial(cli.AgentLoop, clock=timer, sleep=timer.sleep))
+    monkeypatch.setattr(cli, "AgentLoop", partial(cli.AgentLoop, clock=timer))
     return timer
 
 
 def use_model(monkeypatch: pytest.MonkeyPatch, model: FakeLLM) -> MagicMock:
     """注入离线模型并记录上下文管理器是否释放连接。"""
     client = MagicMock()
-    client.__enter__.return_value = model
-    monkeypatch.setattr(cli, "OpenAICompatibleClient", lambda *, settings: client)
+
+    def offline_client(*, settings: LLMSettings) -> MagicMock:
+        """同真实客户端一样从传入配置取得重试次数。"""
+        client.__enter__.return_value = model.with_retry_options(max_retries=settings.max_retries)
+        return client
+
+    monkeypatch.setattr(cli, "OpenAICompatibleClient", offline_client)
     return client
 
 
@@ -717,17 +723,20 @@ def test_old_limits_do_not_interrupt_investigation(
 
 
 def test_retry_counts_requests_separately_from_rounds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: FakeClock
 ) -> None:
     """重试增加请求数，不额外消耗模型轮数。"""
     monkeypatch.setenv("LLM_MAX_RETRIES", "0")
     write_model_config(tmp_path, "LLM_MAX_RETRIES=1\n")
-    model = FakeLLM(LLMTimeoutError("私密信息"), Message(role="assistant", content="回答"))
+    model = FakeLLM(
+        LLMTimeoutError("私密信息"), Message(role="assistant", content="回答"), sleep=clock.sleep
+    )
     use_model(monkeypatch, model)
     result = CliRunner().invoke(app, ["ask", "问题", "--max-steps", "1", "-v"])
     assert result.exit_code == 0 and result.stdout.strip() == "回答"
     assert "模型调用次数 1 轮" in result.stderr and "模型总请求次数 2" in result.stderr
     assert "重试次数 1" in result.stderr and "私密信息" not in result.stderr
+    assert clock.waits == [1] and "总耗时 1.00 秒" in result.stderr
 
 
 def test_interrupted_tool_batch_exits_without_another_model_request(
@@ -747,13 +756,16 @@ def test_interrupted_tool_batch_exits_without_another_model_request(
     manager.__exit__.assert_called_once()
 
 
-def test_retry_stops_at_file_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_retry_stops_at_file_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: FakeClock
+) -> None:
     """文件只允许重试一次时，连续两次超时后不应继续请求模型。"""
     write_model_config(tmp_path, "LLM_MAX_RETRIES=1\n")
     model = FakeLLM(
         LLMTimeoutError("首次超时"),
         LLMTimeoutError("再次超时"),
         Message(role="assistant", content="超出重试次数"),
+        sleep=clock.sleep,
     )
     use_model(monkeypatch, model)
     result = CliRunner().invoke(app, ["ask", "问题"])

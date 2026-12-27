@@ -1,5 +1,6 @@
 """仅在测试中使用的离线模型和日志查询工具。"""
 
+import time
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from typing import Any
@@ -7,17 +8,21 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from microsre.agent.messages import Message
-from microsre.llm.exceptions import LLMError
+from microsre.llm.base import LLMClient
 from microsre.tools.base import ToolDefinition
 
 
-class FakeLLM:
+class FakeLLM(LLMClient):
     """按轮返回预设消息，或根据本轮实际输入生成回复。"""
 
     def __init__(
-        self, *replies: Message | LLMError | Callable[[Sequence[Message]], Message]
+        self,
+        *replies: Message | BaseException | Callable[[Sequence[Message]], Message],
+        max_retries: int = 2,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         """准备回复脚本，并为每次模型请求保留独立快照。"""
+        super().__init__(max_retries=max_retries, sleep=sleep)
         self.replies = iter(replies)
         self.histories: list[list[Message]] = []
         self.tools: list[list[ToolDefinition]] = []
@@ -33,7 +38,7 @@ class FakeLLM:
         reply = next(self.replies, None)
         if reply is None:
             raise AssertionError("发生了预期之外的模型调用")
-        if isinstance(reply, LLMError):
+        if isinstance(reply, BaseException):
             raise reply
         return reply(messages) if callable(reply) else reply
 

@@ -507,6 +507,7 @@ MicroSRE 提供 **8 个系统和数据源工具**，以及一个可选的调查�
 
 ### 如何读取一页
 
+- [AgentRunner](../microsre/agent/runner.py) 每轮调用 `ToolRegistry.execute_for_step(calls, round_number=...)`。注册器复用 `execute_batch()` 执行请求，核对整批 ID 后才按请求顺序保存证据。直接调用 `execute()` 或 `execute_batch()` 不会自动编号。
 - [ReadEvidence](../microsre/tools/evidence.py) 只查本次调查的 [EvidenceStore](../microsre/diagnosis/evidence.py)。整批执行完才保存新证据，同批请求不能提前读取。不存在的编号和非法参数返回 `invalid_arguments`。连续第 4 次相同读取仍会收到 `duplicate_call`。
 - `data` 统一返回列表。按原结果的 `metrics` 名称或 `data` 记录分页，矩阵的一条序列视为一条记录。Prometheus 标量或字符串样本对作为整体，例如 `[[1767225600,"0"]]`。MCP 读取 `content`，保留服务名和工具名。普通文本和非列表结果各占一条。
 - `total` 仅统计快照内可读的记录。`count` 是当页实际返回数。若 `has_more=true`，下次将 `offset` 增加 `count`。偏移达到或超过总数时返回空页。

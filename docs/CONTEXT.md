@@ -130,11 +130,12 @@ show_trace(result, {tool.name})
 
 ## 上下文管理器
 
-每次 [AgentLoop.run()](../microsre/agent/loop.py) 创建独立的 [ContextManager](../microsre/context/manager.py)。CLI 将 [LLMSettings](../microsre/config/llm.py) 的 `context_budget` 传给循环。程序直接构造 `AgentLoop` 时，可显式传入 `context_budget` 和 `token_estimator`，省略预算时仍保留逐轮估算。
+每次 [AgentLoop.run()](../microsre/agent/loop.py) 创建独立的 [ContextManager](../microsre/context/manager.py)。CLI 将 [LLMSettings](../microsre/config/llm.py) 的 `context_budget` 和压缩阈值传给 `AgentLoop`。程序直接构造 `AgentLoop` 时，可显式传入 `context_budget` 和 `token_estimator`，省略预算时仍保留逐轮估算。
 
-1. 每轮调用一次 `manager.build(messages, tools)`，生成本轮 `ModelContext`。管理器用 `prepare_context()` 处理输入副本并创建 [ContextRound](../microsre/agent/stats.py)，按需用 [ContextBudget](../microsre/context/budget.py) 比较实际发送版本的估算输入与预算。
-2. 循环将 `context.stats` 加入调查统计。每次调用 `LLMClient.chat()` 都从 `context.messages` 和 `context.tools` 取得新的深拷贝。即便客户端原地改动嵌套参数或 Schema，重试也能从同一份快照恢复原输入。
-3. 循环负责模型重试、记录服务端用量、执行工具和追加原始历史。统计只保存计数、分工具分布及预算信息。管理器只在本次调查期间保留最近一轮输入快照。
+1. **一次调查**。`AgentLoop` 调用 `build_initial_messages(question, system_prompt)` 组装可选的系统消息和用户消息。此时尚未估算 Token。历史和管理器随 `AgentRunSpec` 一起交给 [AgentRunner](../microsre/agent/runner.py)。
+2. **一个逻辑轮次**。执行器获取工具定义后调用一次 `manager.build(messages, tools)`。管理器用 `prepare_context()` 处理输入副本，创建 [ContextRound](../microsre/agent/stats.py)，按需检查预算，返回 `ModelContext`。
+3. **一次或多次实际请求**。[LLMClient.chat_with_retry()](../microsre/llm/base.py) 接收本轮快照中的消息与定义，每次调用 `chat()` 都传入独立副本。即便失败的客户端改写嵌套参数或 Schema，重试仍使用相同输入，不重新压缩、估算或检查预算。
+4. **一次统计更新**。`ExecutionStats.record_round()` 按实际尝试次数和服务端用量更新本轮记录。执行器将助手消息和 `ToolRegistry.execute_for_step()` 返回的完整结果按序追加到原始历史。只有进入下一轮后，这些新增消息才参与估算。
 
 ### 增量估算和失效
 
@@ -162,7 +163,7 @@ show_trace(result, {tool.name})
 | `stats.cumulative_estimated_input_tokens` | 各逻辑轮次估算输入之和，不按重试次数放大 |
 | `stats.usage`、`stats.usage_complete` | 每个字段只累加已报告数值。任一请求失败或字段缺报时完整性为假，缺失量不补算 |
 
-同一轮重试后成功，行内用量来自成功回复。此前失败的请求可能产生消耗，仍按未知处理。每次 `run()` 独立计数。下例沿用上面的结果，计算相邻两轮估算输入的增量。
+同一轮重试后成功，行内用量来自成功回复。此前失败的请求可能产生消耗，仍按未知处理，`usage_complete` 为 `false`。若本轮最终失败，执行器使用 `LLMError.attempts` 记录该轮请求数和未知用量，继续抛出原异常，不追加助手消息。每次 `run()` 独立计数。下例沿用上面的结果，计算相邻两轮估算输入的增量。
 
 ```python
 stats = result.stats
@@ -186,6 +187,7 @@ for previous, current in zip(stats.context_rounds, stats.context_rounds[1:]):
 
 ```powershell
 python -m pytest -v tests/test_budget.py tests/test_config.py tests/test_context_manager.py
+python -m pytest -v tests/test_runner.py tests/test_llm_client.py tests/test_registry.py
 python -m pytest -v tests/test_context.py tests/integration/test_diagnosis.py
 python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http_history_and_configured_timeout
 python -m pytest -v tests/test_openai_compatible.py::test_evidence_in_http_request_and_estimate

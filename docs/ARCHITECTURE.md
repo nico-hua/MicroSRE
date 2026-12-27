@@ -8,7 +8,7 @@
 
 1. [config/loader.py](../microsre/config/loader.py) 按需读取当前工作目录的 `.env`，兼容 UTF-8 BOM。关闭变量插值，系统环境变量不能覆盖或补齐字段。
 2. [config/agent.py](../microsre/config/agent.py) 的 `resolve_max_steps()` 优先采用正整数 `--max-steps`，其次读取 `AGENT_MAX_STEPS`，均未指定时使用 10。命令行已指定轮数时不校验被覆盖的文件值。
-3. [config/llm.py](../microsre/config/llm.py) 的 `load_llm_settings()` 校验密钥、地址、模型名称、请求超时、重试次数、可选的上下文预算及工具结果压缩阈值。`ask` 据此创建 `OpenAICompatibleClient`，将客户端、注册器、执行配置和[系统提示词](../microsre/agent/prompts.py)传给 `AgentLoop`。
+3. [config/llm.py](../microsre/config/llm.py) 的 `load_llm_settings()` 校验模型配置。`ask` 用 `LLMSettings` 创建 `OpenAICompatibleClient`，由客户端管理连接、单次超时和额外重试次数。`ask` 将客户端、注册器、轮数上限、可选的输入预算和压缩阈值、[系统提示词](../microsre/agent/prompts.py)传给 `AgentLoop`。
 4. `ask` 在上下文管理器内调用 `run(question)`，退出时释放连接。最终答案写入标准输出，调查记录和错误写入标准错误。轮数用完仍无终答时以退出码 3 结束，不展示中间回答。
 
 启用 `--verbose` 或 `-v` 时，[cli/display.py](../microsre/cli/display.py) 根据 `AgentResult` 按轮展示脱敏记录和统计。每轮独立按 `tool_call_id` 匹配请求与结果，避免跨轮复用标识时发生误配。
@@ -90,7 +90,7 @@ MCP（模型上下文协议）默认禁用，没有启用的服务时加载器�
 
 ## 工具注册与调查状态
 
-CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](../microsre/tools/registry.py)。循环通过注册器统一调用工具，无需识别来源。也可用 `AgentLoop(llm, tools=[...])` 直接传入工具，由循环构造注册器。`tools` 和 `registry` 不能同时提供。
+CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](../microsre/tools/registry.py)。也可用 `AgentLoop(llm, tools=[...])` 直接传入工具，由 `AgentLoop` 构造注册器。`tools` 和 `registry` 不能同时提供。
 
 | 操作 | 行为 |
 | --- | --- |
@@ -99,6 +99,7 @@ CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](..
 | `get(name)` | 返回原工具的注册记录，名称未知时返回 `None`。 |
 | `for_run(stats, clock=clock)` | 保留并发上限和证据开关，复用命令级工具实例、定义缓存和超时配置。隔离统计、判重和可选的证据库，不继承已绑定其他调查的读取工具。 |
 | `get_definitions()` | 按注册顺序返回仅含名称、描述及参数 Schema 的定义副本。 |
+| `execute_for_step(calls, *, round_number)` | 调查入口。调用 `execute_batch()`，核对整批结果，按需为符合条件的成功查询保存证据。 |
 | `execute_batch(calls) -> list[ToolResult]` | 处理一轮的全部请求。结果与输入等长、同序，成功和失败都保留原 `tool_call_id`。 |
 | `execute(call)` | 复用批处理逻辑，返回一条 `ToolResult`。 |
 
@@ -109,49 +110,54 @@ CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](..
 `tools.toml` 中 `[tools]` 的 `evidence_enabled` 默认关闭。启用时，`for_run()` 创建 [EvidenceStore](../microsre/diagnosis/evidence.py)，将绑定该实例的 [read_evidence](TOOLS.md#read_evidence) 注册在本次调查的工具清单末尾。重名会在请求模型前报错。命令级注册器不持有调查数据，`tools list` 不创建证据库。
 
 1. 数据源工具通过本地属性 `provides_evidence` 声明可取证，注册器缓存该属性。模型参数、外部 Schema 或结果中的 `source` 都不能开启取证。
-2. `execute_batch()` 返回后，循环按原始请求顺序核对 `tool_call_id`。仅成功的数据源查询获得编号，空结果和截断结果也保留。每轮独立配对，重试不重放，最后一批即使没有下一轮仍保存。
+2. `execute_for_step()` 检查本轮调用 ID 唯一。批处理完成后先核对结果条数和整批 `tool_call_id` 的顺序，全部匹配后才按请求顺序编号。空结果和已截断的成功查询也可取证。最后一批即使没有下一轮仍保存。
 3. `Evidence` 保存编号、工具名、调用 ID、逻辑轮次、UTC 采集时间和经工具限量的结果快照。保存时复核脱敏，不复制调用参数或原始 HTTP 响应。`ToolResult.evidence_id` 与 `result` 同级，无编号时序列化省略该字段。
 4. 工作线程只能读取先前批次。`read_evidence` 沿用同一注册器的校验、判重、执行统计和错误通道。读取不访问外部客户端，也不产生新编号。`AgentResult.evidence_index` 只列元数据，`get_evidence(id)` 返回快照副本，未找到时返回 `None`。证据库留在本次结果对象中，不写入磁盘。
 
 ## Agent Loop 执行流程
 
-每次 [AgentLoop.run()](../microsre/agent/loop.py) 新建消息历史和 [ExecutionStats](../microsre/agent/stats.py)，调用 `registry.for_run(stats, clock=clock)` 取得本次调查的注册器。各轮共用它的判重状态和计数，下一次调查重新开始。
+**一个问题对应一次调查。** [AgentLoop.run(question)](../microsre/agent/loop.py) 启动计时，新建 [ExecutionStats](../microsre/agent/stats.py)、调查级注册器和 [ContextManager](../microsre/context/manager.py)。`build_initial_messages()` 将可选的系统提示词和用户问题依次放进历史，此时不估算 Token。
 
-循环负责轮数、模型重试、实际用量和消息回填。每次调查有独立的 [ContextManager](../microsre/context/manager.py)，按轮构建 `ModelContext`、估算输入和检查预算。每次请求从当前快照复制消息和工具定义，传给 [LLMClient](../microsre/llm/base.py)。循环保存助手回复，若有工具请求，将整批 `tool_calls` 交给注册器。收齐结果后按请求顺序追加 `tool` 消息，再决定是否进入下一轮。
+`AgentLoop` 用数据类 [AgentRunSpec](../microsre/agent/runner.py) 把 `messages`、`llm`、`registry`、`context_manager`、`max_steps` 和 `stats` 传给 `AgentRunner.run(spec)`，每次调查只调用一次。`AgentRunner` 执行 ReAct 循环，即模型根据已有信息决定直接回答或调用工具，看到结果后再决策。它用从 1 开始的循环轮次标记本批证据，统计计数不参与流程控制。
+
+| 每轮调用 | 负责的工作 |
+| --- | --- |
+| `ContextManager.build()` | 根据原始历史与工具定义构建一次 `ModelContext`，处理可选压缩、输入估算与预算检查。 |
+| [LLMClient.chat_with_retry()](../microsre/llm/base.py) | 完成一次模型决策。每次实际请求用独立副本调用 `chat()`，成功后用 `ChatResult` 返回助手消息和实际尝试次数。 |
+| `ExecutionStats.record_round()` | 登记一条上下文记录，统一累计逻辑轮数、请求和重试次数、服务端用量及其完整性。 |
+| `ToolRegistry.execute_for_step()` | 仅当助手请求工具时执行。按本轮请求顺序返回已配对的结果，包含可用的证据编号。 |
+
+`AgentRunner` 维护原始消息顺序，每次决策成功后只追加一条助手消息，随后逐条追加对应的工具消息。正常结束后，`AgentLoop` 记录总耗时并返回同一个 `AgentResult`。再次调用 `run(question)` 会重新创建历史、统计、判重状态和上下文缓存，启用证据时也会重新建库。
 
 ```mermaid
 flowchart TD
-    Start["创建消息历史与统计"] --> Scope["ToolRegistry.for_run 创建独立的调查状态"]
-    Scope --> Evidence["启用证据时创建独立内存库并注册 read_evidence"]
-    Evidence --> Steps{"还有模型轮数？"}
-    Steps -->|否| Stop["返回 max_steps，保留历史和统计"]
-    Steps -->|是| Round["开始一轮，模型轮数加一"]
-    Round --> Definitions["调用 get_definitions 取得工具定义副本"]
-    Definitions --> PrepareInput["ContextManager 对照原始历史，复用未变的前缀"]
-    PrepareInput --> Compress["按需压缩可完整回读且节省 Token 的工具消息副本"]
-    Compress --> Build["按实际发送版本统计输入并检查可选预算"]
-    Build --> Copy["从 ModelContext 复制消息和工具定义"]
-    Copy --> Chat["发送请求，记录实际请求次数"]
-    Chat --> Outcome{"请求成功？"}
-    Outcome -->|否| Retry{"可恢复且还有重试次数？"}
-    Retry -->|否| Error["抛出脱敏的模型异常"]
-    Retry -->|是| Wait["指数退避，复用同一轮输入快照"]
-    Wait --> Copy
-    Outcome -->|是| Save["追加 assistant，累计已报告的 Token"]
-    Save --> Calls{"有工具请求？"}
-    Calls -->|否| Final["返回 final_answer 和统计"]
-    subgraph Registry["ToolRegistry.execute_batch(calls)"]
-        Prepare["按请求顺序准备整批，记录校验和判重错误"] --> Ready{"还有可执行的请求？"}
-        Ready -->|是| Run["在并发上限内调度，遵守独占与会话顺序"]
-        Run --> Collect["按原始索引收齐结果与错误，汇总执行次数"]
-        Ready -->|否| Collect
+    Start["AgentLoop.run 启动计时，创建本次调查状态"] --> Init["ContextManager.build_initial_messages"]
+    Init --> Spec["组装 AgentRunSpec，调用一次 AgentRunner.run"]
+    Spec --> Build["获取工具定义，ContextManager.build 构建本轮快照"]
+    subgraph Client["LLMClient.chat_with_retry"]
+        Copy["复制本轮消息和工具定义"] --> Chat["chat 发出一次请求"]
+        Chat --> Success{"请求成功？"}
+        Success -->|否| Retry{"可恢复且仍可重试？"}
+        Retry -->|是| Wait["指数退避"]
+        Wait --> Copy
     end
-    Calls -->|是| Prepare
-    Collect --> Capture["按请求顺序核对调用 ID，启用时为成功查询编号"]
-    Capture --> Append["AgentLoop 逐条回填，保留 tool_call_id"]
-    Append --> Steps
-    Run -->|用户中断| Cancel["停止调度，取消未开始的任务"]
-    Cancel --> Close["等待已启动的任务结束，回收线程池后释放连接"]
+    Build --> Copy
+    Retry -->|否| Error["AgentRunner 记录失败轮次后抛出原异常"]
+    Success -->|是| Record["ExecutionStats.record_round 登记一次决策"]
+    Record --> Save["AgentRunner 追加 assistant 消息"]
+    Save --> Calls{"请求工具？"}
+    Calls -->|否| Answer["final_answer"]
+    subgraph Registry["ToolRegistry.execute_for_step"]
+        Batch["execute_batch 校验、判重并调度"] --> Verify["按原顺序核对整批调用 ID"]
+        Verify --> Evidence["按需保存证据，返回全部结果"]
+    end
+    Calls -->|是| Batch
+    Evidence --> Append["AgentRunner 按请求顺序追加 tool 消息"]
+    Append --> Next{"还有可用轮次？"}
+    Next -->|是| Build
+    Next -->|否| Limit["max_steps"]
+    Answer --> Finish["AgentLoop 记录总耗时，返回 AgentResult"]
+    Limit --> Finish
 ```
 
 ## 执行控制与统计
@@ -162,10 +168,10 @@ CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`�
 
 只有 `max_steps` 限制调查轮数，默认 10。每轮模型可以请求多个工具，即使最后一轮也要为每个请求回填一条结果。没有工具请求时返回 `final_answer`。若最后一轮仍有工具请求，全部处理完后返回 `max_steps`，`final_answer` 字段为 `None`。模型异常和用户中断沿异常路径处理。
 
-`LLM_TIMEOUT_SECONDS` 只控制模型请求的网络超时，默认 30 秒，每次请求独立使用。`LLM_MAX_RETRIES` 控制每轮额外重试次数，默认 2 次，0 表示关闭。SDK 自动重试保持关闭。
+`LLM_TIMEOUT_SECONDS` 只控制模型请求的网络超时，默认 30 秒，每次请求独立使用。`LLM_MAX_RETRIES` 控制每轮额外重试次数，默认 2 次，0 表示关闭。SDK 自动重试保持关闭。`LLMClient.chat_with_retry()` 按 `LLMError.retryable` 决定是否重试，等待函数可注入，便于离线测试。
 
 - 连接失败、超时（包括 HTTP 408 和 504）、临时 429、500、502、503 可以重试。适配层根据错误码、错误类型及常见的额度不足提示区分临时限流和额度耗尽。
-- 认证失败、配置错误、协议错误、额度耗尽和永久请求错误直接抛出。重试用完时抛出最后一次模型异常。
+- 认证失败、配置错误、协议错误、额度耗尽和永久请求错误不重试。模型决策最终失败时，`LLMClient` 将实际请求次数写入 `LLMError.attempts`。`AgentRunner` 记录这一轮的尝试次数和未知用量，原样抛出最后一次异常，不追加助手消息。
 - 退避从 1 秒开始，每次翻倍。重试沿用同一轮历史和工具描述，助手消息只追加一次，已执行的工具不会重放。
 
 ### 单轮工具批处理
@@ -174,7 +180,7 @@ CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`�
 
 1. **按序准备**　调用线程先计入整批请求数，再按请求顺序查找工具、深拷贝参数、校验、标准化并判重。未通过的请求在原位置记录错误。整批准备完成后才开始执行。
 2. **有界并发**　注册器按工具的并发声明分段。对连续且可并发的请求，`ThreadPoolExecutor` 只接收可以开始执行的任务。任一任务完成后即可调度下一项。并发设置不进入模型参数。
-3. **按序汇总**　工作线程只标记自己的任务是否开始执行，返回结果或结构化错误。调用线程按原始索引收齐结果，汇总实际执行次数。`AgentLoop` 得到完整列表后统一写入消息历史。
+3. **按序汇总**　工作线程只标记自己的任务是否开始执行，返回结果或结构化错误。调用线程按原始索引收齐结果，汇总实际执行次数。调查中，`execute_for_step()` 随后核对配对并按需保存证据，`AgentRunner` 将结果写入原始历史。
 
 | 调用类型 | 调度规则 |
 | --- | --- |
@@ -221,7 +227,7 @@ CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`�
 | `compressed_result_count`、`saved_tokens`、`savings_ratio` | 按轮累计精简结果的展示次数和估算节省量，比例的分母是压缩前累计估算输入。同轮重试只计一次。 |
 | `peak_context`、`peak_reported_input_tokens`、`cumulative_estimated_input_tokens` | 分别取估算输入峰值轮、已报告的单轮实际输入峰值和各轮估算输入之和。 |
 | `peak_budget_round`、`warning_rounds`、`exceeded_rounds` | 预算使用率峰值轮、预警轮数与超出预算的轮数。没有预算样本时均为 `None`。 |
-| `elapsed_seconds` | 从 `run()` 开始到返回结果的单调时钟差，包含模型调用、退避和工具处理，不含 CLI 初始化、MCP 工具发现与排版。 |
+| `elapsed_seconds` | 从 `AgentLoop.run()` 开始到返回结果的单调时钟差，包含调查初始化、模型调用、退避和工具处理，不含 CLI 初始化、MCP 工具发现与排版。 |
 
 适配层从同一 HTTP 响应的原始 JSON 校验非负整数，避免 SDK 把布尔值或数字字符串转换为用量。下一轮历史不发送 `usage`。
 
@@ -243,13 +249,13 @@ python -m pytest -v tests/test_prometheus.py tests/test_prometheus_loader.py
 python -m pytest -v tests/test_prometheus_query.py tests/test_prometheus_results.py
 python -m pytest -v tests/test_concurrency.py tests/test_mcp_concurrency.py
 python -m pytest -v tests/test_mcp_config.py tests/test_mcp_client.py tests/test_mcp.py tests/test_schema.py
-python -m pytest -v tests/test_registry.py tests/test_executor.py tests/test_execution.py
+python -m pytest -v tests/test_registry.py tests/test_executor.py tests/test_execution.py tests/test_runner.py
 python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http_history_and_configured_timeout
 ```
 
 ## OpenAI 兼容客户端与 Function Calling
 
-[OpenAICompatibleClient](../microsre/llm/openai_compatible.py) 实现 `LLMClient.chat`。Function Calling 允许模型在一条助手消息中提出多个结构化调用请求，`AgentLoop` 将它们整批交给本次调查的注册器。
+[OpenAICompatibleClient](../microsre/llm/openai_compatible.py) 和离线测试的 [FakeLLM](../tests/fakes.py) 继承 `LLMClient`，各自实现单次请求方法 `chat()`，共用 `chat_with_retry()`。模型客户端只返回助手消息与尝试次数，不修改调查统计、证据库和上下文缓存。Function Calling 允许模型在一条助手消息中提出多个结构化调用请求，`AgentRunner` 将它们整批交给本次调查的注册器。
 
 构造客户端时可以复用已校验的 `LLMSettings`，省略时才调用 `load_llm_settings()`。密钥用 `SecretStr` 保存，仅在初始化 SDK 时提取。导入模块、查看 CLI 帮助和版本、直接使用 `FakeLLM` 均无需模型配置。
 
@@ -267,67 +273,63 @@ python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http
 
 ## 模型与工具交互时序
 
-模型先发现指标，根据样本选择异常窗口，再用日志中的 `trace_id` 核对调用链。如果调用树显示某个依赖异常，还可以检查对应容器在该时段是否有启停事件。调用方在 [`load_tool_registry()`](../microsre/tools/loader.py) 的作用域内注入注册器，连接参数留在客户端。图中把各数据源的工具、客户端和底层查询合并展示，省略了每轮重复获取工具定义和追加历史消息的步骤。
+下面的[离线用例](../tests/test_execution.py)中，第一轮模型请求查询日志。第二轮先遇到连接失败和超时，第三次尝试才拿到回答。图中的服务端请求均由 `FakeLLM` 模拟。
 
 ```mermaid
 sequenceDiagram
-    participant L as LLMClient
     participant A as AgentLoop
-    participant R as ToolRegistry
-    participant P as Prometheus 工具
-    participant K as Loki 工具
-    participant T as Tempo 工具
-    participant D as Docker 工具
-    A->>R: for_run(stats, clock=clock)
-    R-->>A: 复用注册记录，隔离调查状态
-    A->>R: get_definitions()
-    R-->>A: 工具定义副本
-    A->>L: chat(初始历史，工具描述)
-    L-->>A: m1 list_metrics，prefix=microsre_
-    A->>R: execute_batch(assistant.tool_calls)
-    R->>R: 校验参数、补齐 limit=50 并判重
-    R->>P: 按前缀查询指标名，多取一条
-    P-->>R: 指标名列表、数量和截断标志
-    R-->>A: m1 ToolResult
-    A->>L: chat(含 m1 的历史，工具描述)
-    L-->>A: m2 query_prometheus，最近 5 分钟
-    A->>R: execute_batch(assistant.tool_calls)
-    R->>P: 执行范围 PromQL
-    P-->>R: 时间范围、序列、样本和截断标志
-    R-->>A: m2 ToolResult
-    A->>L: chat(含 m2 的历史，工具描述)
-    L-->>A: m3 query_loki，指定服务与异常区间
-    A->>R: execute_batch(assistant.tool_calls)
-    R->>K: 执行 LogQL
-    K-->>R: 脱敏后的有序日志和截断标志
-    R-->>A: m3 ToolResult
-    opt 日志未提供 trace_id
-        A->>L: chat(含日志的历史，工具描述)
-        L-->>A: search_traces，指定 TraceQL 和时间窗口
-        A->>R: execute_batch(assistant.tool_calls)
-        R->>T: 搜索候选调用链
-        T-->>R: 摘要、匹配 Span 和截断标志
-        R-->>A: 与搜索请求配对的 ToolResult
-    end
-    A->>L: chat(含候选 trace_id 的历史，工具描述)
-    L-->>A: m4 get_trace
-    A->>R: execute_batch(assistant.tool_calls)
-    R->>T: 按 trace_id 查询详情
-    T-->>R: 有序 Span 和完整性标记
-    R-->>A: m4 ToolResult
-    opt 需要核实异常依赖对应的容器
-        A->>L: chat(含详情的历史，工具描述)
-        L-->>A: m5 get_containers，m6 get_container_events
-        A->>R: execute_batch(assistant.tool_calls)
-        R->>D: 指定服务，事件窗口覆盖异常前后
-        D-->>R: 当前状态和可用的历史事件
-        R-->>A: 依次回填 m5、m6 的 ToolResult
-    end
-    A->>L: chat(含全部查询结果的历史，工具描述)
-    L-->>A: assistant 文本，无工具请求
+    participant R as AgentRunner
+    participant C as ContextManager
+    participant L as LLMClient
+    participant S as ExecutionStats
+    participant T as ToolRegistry
+    A->>T: for_run，新建调查状态
+    A->>C: build_initial_messages
+    C-->>A: 初始消息
+    A->>R: run(spec)
+    R->>T: get_definitions()
+    T-->>R: 工具定义副本
+    R->>C: build，第一轮输入
+    C-->>R: 快照与本轮估算
+    R->>L: chat_with_retry
+    L->>L: chat，首次成功
+    L-->>R: 请求工具，attempts=1
+    R->>S: record_round
+    R->>R: 追加 assistant 消息
+    R->>T: execute_for_step，round_number=1
+    T->>T: 批量执行，核对 ID，按需保存证据
+    T-->>R: ToolResult
+    R->>R: 追加 tool 消息
+    R->>T: get_definitions()
+    T-->>R: 工具定义副本
+    R->>C: build，第二轮输入含查询结果
+    C-->>R: 快照与本轮估算
+    R->>L: chat_with_retry
+    L->>L: chat，连接失败，等待 1 秒
+    L->>L: chat，超时，等待 2 秒
+    L->>L: chat，成功
+    L-->>R: 最终回答，attempts=3
+    R->>S: record_round
+    R->>R: 追加 assistant 消息
+    R-->>A: AgentResult，final_answer
+    A->>S: 写入调查总耗时
 ```
 
-每个 `ToolCall` 对应一条 `tool` 消息。`ToolResult` 保留原 `tool_call_id`，成功时提供 `result`，失败时提供 `error_code` 和 `error`。单个请求失败不会阻止本轮其他请求执行。上例只在传给工具的参数副本中补齐 `limit=50`，第二轮历史中的原始请求仍不含 `limit`。
+这次调查共 **2 个逻辑轮次、4 次模型请求、2 次重试、1 次工具执行**。第二轮只构建一份快照，三次请求各取独立副本。两次失败请求的 Token 用量未知，`usage_complete` 为 `false`。[AgentRunner 单元测试](../tests/test_runner.py)还覆盖了两轮各重试一次的情况。总请求数相同，但每轮独立退避，所以两次都只等待 1 秒。
+
+### 一次跨数据源调查示例
+
+具体调用取决于问题、已启用的工具和现有证据。下表按模型提出的调用标识展示一种可能的顺序。
+
+| 调用 ID | 工具 | 如何使用结果 |
+| --- | --- | --- |
+| `m1` | `list_metrics` | 以 `microsre_` 为前缀发现可用指标名。只在工具参数副本中补齐默认 `limit=50`，原始助手消息不变。 |
+| `m2` | `query_prometheus` | 使用已发现的名称构造最近 5 分钟的范围查询，根据返回样本选择异常服务和实际时间窗口。 |
+| `m3` | `query_loki` | 在该窗口查询相应服务的日志，提取 `trace_id`。缺少标识时可另行调用 `search_traces` 查找候选调用链。 |
+| `m4` | `get_trace` | 结合有序 Span 和完整性标志核对依赖调用与错误传播。 |
+| `m5`、`m6` | `get_containers`、`get_container_events` | 同轮核实相关容器的当前状态和覆盖异常前后的历史事件。即使 `m6` 先完成，也按 `m5`、`m6` 的顺序回填。 |
+
+每个 `ToolCall` 对应一条 `tool` 消息。`ToolResult` 保留原 `tool_call_id`，成功时提供 `result`，失败时提供 `error_code` 和 `error`。单个工具失败不会阻止本轮其他请求执行。
 
 [Prometheus 离线测试](../tests/test_prometheus.py)覆盖只读请求与响应处理。[加载测试](../tests/test_prometheus_loader.py)覆盖配置及资源管理。[Loki 工具测试](../tests/test_loki.py)验证日志与聚合处理，[联合查询测试](../tests/test_loki_loader.py)验证从指标到日志的跨轮回填。[Tempo 联合查询测试](../tests/test_tempo_loader.py)核对从日志或搜索摘要进入调用链详情的两条路径。[Docker 联合查询测试](../tests/test_docker_loader.py)验证跨轮核对容器证据。下列测试另用 [FakeLLM 和 FakeTool](../tests/fakes.py) 或 `httpx.MockTransport` 从循环、SDK 和 CLI 三个入口核对消息配对，无需真实模型或监控服务。
 

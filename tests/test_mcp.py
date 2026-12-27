@@ -325,11 +325,10 @@ def test_ask_lifetime(
         encoding="utf-8",
     )
     manager = MagicMock()
-    model = manager.return_value.__enter__.return_value
-    model.chat.side_effect = [
+    manager.return_value.__enter__.return_value = FakeLLM(
         Message(role="assistant", tool_calls=[ToolCall(tool_call_id="x", name="cluster__logs")]),
         failure or Message(role="assistant", content="完成"),
-    ]
+    )
     monkeypatch.setattr(import_module("microsre.cli.app"), "OpenAICompatibleClient", manager)
     result = CliRunner().invoke(app, ["ask", "排查"])
     assert result.exit_code == code

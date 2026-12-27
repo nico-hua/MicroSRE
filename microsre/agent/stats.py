@@ -149,6 +149,25 @@ class ExecutionStats(BaseModel, extra="forbid"):
         """返回估算输入严格超过预算的轮数。"""
         return self._count_budget_rounds("exceeded")
 
+    def record_round(
+        self, context: ContextRound, *, attempts: int, usage: TokenUsage | None
+    ) -> None:
+        """一轮只记录一份输入，实际请求次数包括成功前的失败尝试。"""
+        if type(attempts) is not int or attempts < 1:
+            raise ValueError("实际请求次数必须为正整数")
+        context.model_request_count = attempts
+        context.retry_count = attempts - 1
+        if usage is not None:
+            context.usage = usage.model_copy()
+        self.context_rounds.append(context)
+        self.model_call_count += 1
+        self.model_request_count += attempts
+        self.retry_count += context.retry_count
+        # 最终回复即使完整报告了用量，也无法补齐先前失败请求的用量。
+        if context.retry_count:
+            self.usage_complete = False
+        self.record_usage(usage)
+
     def record_usage(self, usage: TokenUsage | None) -> None:
         """只累加已报告的各项数值，不从其他字段推算缺失的总量。"""
         if usage is None:

@@ -6,7 +6,7 @@ import pytest
 from pydantic import Field, RootModel
 
 from microsre.agent.loop import AgentLoop
-from microsre.agent.messages import Message, ToolCall
+from microsre.agent.messages import Message, ToolCall, ToolResult
 from microsre.agent.stats import ExecutionStats
 from microsre.tools.base import DEFAULT_TOOL_TIMEOUT_SECONDS, describe_tool
 from microsre.tools.registry import RegisteredTool, ToolRegistry
@@ -19,6 +19,63 @@ def test_empty_registry_and_unknown_lookup() -> None:
     assert registry.get("missing") is None
     assert registry.list_names() == []
     assert registry.get_definitions() == []
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_step_records_only_eligible_results_in_the_given_round(enabled: bool) -> None:
+    """同一调用标识可跨轮复用，证据轮次取自执行步骤，基础批处理不生成证据。"""
+    source = FakeTool({"order": "OK", "payment": TimeoutError()})
+    source.provides_evidence = True
+    other = FakeTool({"order": "ignored"}, name="other")
+    stats = ExecutionStats()
+    registry = ToolRegistry([source, other], evidence_enabled=enabled).for_run(stats)
+    calls = [
+        ToolCall(tool_call_id="a", name=source.name, arguments={"service": "order"}),
+        ToolCall(tool_call_id="b", name=source.name, arguments={"service": "payment"}),
+        ToolCall(tool_call_id="c", name=other.name, arguments={"service": "order"}),
+    ]
+    assert registry.execute_batch(calls[:1])[0].evidence_id is None
+    first = registry.execute_for_step(calls, round_number=2)
+    last = registry.execute_for_step(calls[:1], round_number=3)
+    assert [item.tool_call_id for item in first] == ["a", "b", "c"]
+    assert [item.error_code for item in first] == [None, "tool_timeout", None]
+    assert stats.model_call_count == 0
+    assert stats.tool_call_count == stats.tool_execution_count == 5
+    ids = [item.evidence_id for item in first + last]
+    if enabled:
+        assert ids == ["E001", None, None, "E002"]
+        assert registry.evidence_store is not None
+        assert [row["round_number"] for row in registry.evidence_store.index()] == [2, 3]
+    else:
+        assert ids == [None] * 4 and registry.evidence_store is None
+
+
+@pytest.mark.parametrize("ids", [("a",), ("a", "b", "c"), ("b", "a"), ("a", "a")])
+def test_step_checks_entire_batch_before_saving(ids: tuple[str, ...]) -> None:
+    """结果数量或配对异常时，即使首条匹配也不能先写入证据。"""
+    tool = FakeTool({})
+    tool.provides_evidence = True
+    registry = ToolRegistry([tool], evidence_enabled=True).for_run(ExecutionStats())
+    calls = [ToolCall(tool_call_id=i, name=tool.name) for i in ("a", "b")]
+    replies = [ToolResult(tool_call_id=i, status="success", result="OK") for i in ids]
+    with patch.object(registry, "execute_batch", return_value=replies) as batch:
+        with pytest.raises(ValueError, match="不匹配"):
+            registry.execute_for_step(calls, round_number=1)
+        batch.assert_called_once_with(calls)
+    assert registry.evidence_store is not None and registry.evidence_store.index() == []
+    assert all(reply.evidence_id is None for reply in replies)
+
+
+def test_invalid_step_metadata_is_rejected_before_execution() -> None:
+    """无效轮次和同批重复标识不能触发外部查询。"""
+    stats = ExecutionStats()
+    registry = ToolRegistry().for_run(stats)
+    call = ToolCall(tool_call_id="a", name="lookup")
+    with pytest.raises(ValueError, match="round_number"):
+        registry.execute_for_step([call], round_number=0)
+    with pytest.raises(ValueError, match="重复"):
+        registry.execute_for_step([call, call], round_number=1)
+    assert stats.tool_call_count == 0
 
 
 def test_register_keeps_instance_and_separates_execution_metadata() -> None:

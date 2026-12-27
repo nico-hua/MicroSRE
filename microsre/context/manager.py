@@ -83,6 +83,15 @@ class ContextManager:
         self._previous: ModelContext | None = None
         self._round_number = 0
 
+    @staticmethod
+    def build_initial_messages(question: str, system_prompt: str | None = None) -> list[Message]:
+        """组装本次调查的原始历史。首轮估算留到取得工具定义后统一进行。"""
+        messages = []
+        if system_prompt is not None:
+            messages.append(Message(role="system", content=system_prompt))
+        messages.append(Message(role="user", content=question))
+        return messages
+
     def invalidate_cache(self) -> None:
         """要求下轮全量重估，保留本次调查的逻辑轮次编号。"""
         self._previous = None
