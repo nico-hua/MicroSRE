@@ -247,16 +247,38 @@ def test_utf8_limit_keeps_whole_lines(size: int) -> None:
 @pytest.mark.parametrize("size", [0, 1, 3])
 def test_matrix_limit_applies_to_series(size: int) -> None:
     """聚合响应忽略服务端日志条数限制，序列和特殊数值须在本地正确处理。"""
-    points = [[0, "0"], [5, "NaN"], [10, "+Inf"], [15.25, "-Inf"]]
+    base = int(_NOW.timestamp()) - 30
+    points = [[base, "0"], [base + 5, "NaN"], [base + 10, "+Inf"], [base + 15.25, "-Inf"]]
     series = [{"metric": {"id": str(i)}, "values": points} for i in range(size)]
     result = success("matrix", series, query='sum(rate({job="api"}[1m]))', limit=1)
     assert result["data"] == series[:1] and result["truncated"] is (size > 1)
 
 
+def test_matrix_filters_aligned_points_before_series_limit() -> None:
+    """Loki 可能向两端扩展聚合求值区间，纯窗外序列不应挤占返回名额。"""
+    start = int(_NOW.timestamp()) - 59
+    end = start + 59
+    inside = [[start, "0"], [start + 15.25, "1"], [end, "2"]]
+    series = [
+        {"metric": {"id": "old"}, "values": [[start - 1, "93"]]},
+        {"metric": {"id": "ok"}, "values": [[start - 1, "1"], *inside, [end + 1, "3"]]},
+        {"metric": {"id": "late"}, "values": [[end + 1, "4"]]},
+    ]
+    result = success(
+        "matrix",
+        series,
+        start="2025-12-31T23:59:01Z",
+        end="2026-01-01T00:00:00Z",
+        limit=1,
+    )
+    assert result["data"] == [{"metric": {"id": "ok"}, "values": inside}]
+    assert result["count"] == 1 and not result["truncated"]
+
+
 @pytest.mark.parametrize("value", ["1", "0." + "2" * 65])
 def test_matrix_caps_samples_and_bytes(value: str) -> None:
     """分别触发每序列点数限制和总字节限制，保留完整样本对且遮盖敏感标签。"""
-    points = [[i * 5, value] for i in range(301)]
+    points = [[int(_NOW.timestamp()) - 3600 + i * 5, value] for i in range(301)]
     series = [{"metric": {"token": "private-marker", "id": "A"}, "values": points}]
     result = success("matrix", series, window_minutes=60, step_seconds=5)
     (item,) = result["data"]

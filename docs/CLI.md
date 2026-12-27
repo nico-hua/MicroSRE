@@ -184,7 +184,7 @@ with load_tool_registry() as registry:
 ```
 
 - 先看 `status`。若为 `error`，按 `invalid_arguments` 提示修正时间或表达式。遇到 `tool_timeout` 或 `execution_error` 时检查 Loki 地址、服务状态和查询范围。
-- 成功后查看 `result.result_type`。`streams` 的 `count` 是日志条数，`data` 中每条包含纳秒时间戳、标签和正文。默认从新到旧，设置 `direction="forward"` 可从旧到新。`matrix` 的 `count` 是序列数，样本时间以秒计。
+- 成功后查看 `result.result_type`。`streams` 的 `count` 是日志条数，`data` 中每条包含纳秒时间戳、标签和正文。默认从新到旧，设置 `direction="forward"` 可从旧到新。`matrix` 只保留窗内求值点，`count` 是有窗内样本的序列数，样本时间以秒计。
 - `truncated=true` 表示有内容未返回。先缩短时间窗口或按服务和请求标识缩小范围。空结果时核对时间、选择器和[日志导出状态](LAB.md#loki-业务日志)，记录缺失不能证明服务正常。
 - 替换 `query` 即可运行[其他 LogQL 示例](LAB.md#logql-示例)。如需复查历史异常，给两个请求传入相同的 `start`、`end`，不要同时指定 `window_minutes`。详见[参数与返回格式](TOOLS.md#query_loki)。
 
@@ -394,6 +394,8 @@ python -m microsre ask "结合最近 10 分钟的支付错误日志和 Redis 容
 `--max-steps` 统计模型轮数。一轮可以请求多个工具。如果只给 1 轮，模型在该轮请求工具后，程序仍会执行并回填结果，但没有下一轮让模型总结，命令会以退出码 `3` 结束。
 
 ## 读懂输出
+
+跨源调查建议给出带时区的绝对起止时间。参照[联合诊断验收](VALIDATION.md)先核对工具，再显式调用真实模型。CLI 会把实际轮数上限写入提示词。即使模型给出回答，也要核对证据是否落在指定窗口。
 
 `ask` 将最终回答写入标准输出（stdout），将详细记录和错误写入标准错误（stderr）。开启 `-v` 后，重点查看以下信息。
 

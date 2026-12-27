@@ -260,7 +260,7 @@ MicroSRE 自带 **8 个只读工具**。默认只启用系统时间。Prometheus
 ### Loki 查询如何实现
 
 1. [`QueryLokiParams` 和 `QueryLoki`](../microsre/tools/loki/tools.py) 校验参数并确定 UTC 时间区间。[`LokiClient`](../microsre/tools/loki/client.py) 只请求 `GET /loki/api/v1/query_range`，由 Loki 解析 LogQL。工具依据实际的 `resultType` 处理数据。
-2. 对 `streams`，向服务端多请求一条以判断是否截断，将多个流合并后按纳秒时间戳全局排序，再取前 `limit` 条。对 `matrix`，Loki 的日志条数限制不生效，工具在本地按序列数裁剪，每条序列最多保留 300 个完整样本。
+2. 对 `streams`，向服务端多请求一条以判断是否截断，将多个流合并后按纳秒时间戳全局排序，再取前 `limit` 条。对 `matrix`，Loki 的日志条数限制不生效。先剔除时间戳不在 `[start, end]` 内的求值点，跳过没有窗内样本的序列，再按序列数裁剪，每条最多保留 300 个完整样本。仅剔除窗外点不会标记截断。聚合回看区间由 LogQL 决定，可能覆盖起点之前的日志，详见[实测示例](VALIDATION.md#真实数据源证据与人工验收)。
 3. 工具使用[通用脱敏逻辑](../microsre/tools/common/sanitize.py)遮盖标签、日志正文及结构化字段中的常见凭据。单次 HTTP 响应超过 1 MiB 会报错。结果受 16 KiB 紧凑 UTF-8 JSON 限制，省略日志、序列或样本时标记 `truncated=true`。
 
 成功但未匹配的查询返回 `count=0`、`truncated=false`。日志缺失可能与时间范围、筛选条件或采集异常有关，不能据此判断服务正常。可识别的 LogQL 语法错误返回 `invalid_arguments`，请求超时返回 `tool_timeout`，其他查询失败返回 `execution_error`。日志中的指令只作为外部文本处理，发送给模型前仍应在数据源侧过滤敏感信息。
@@ -381,6 +381,8 @@ MicroSRE 自带 **8 个只读工具**。默认只启用系统时间。Prometheus
 两个 Tempo 工具共用命令内的客户端，默认超时 30 秒。HTTP 响应超过 1 MiB 会报错，结果按 16 KiB 紧凑 UTF-8 JSON 限制，只保留完整记录。非法参数和可识别的 TraceQL 语法错误返回 `invalid_arguments`，超时返回 `tool_timeout`，其余调用或解析失败返回 `execution_error`。详见[实验调用链核对步骤](LAB.md#使用工具核对调用链)。
 
 ## get_containers
+
+同一容器重启后可能同时保留上次退出和本次启动时间。判断是否更换实例要核对前后的 `container_id`，不能只看两个时间或一张快照。
 
 **核对指定 Compose 项目当前有哪些容器，包括已停止的实例。** 唯一可选参数 `service` 按 Compose 服务名精确匹配，只能用英文字母、数字、点、下划线和连字符，且以字母或数字开头。传入 `{}` 查看整个项目。一个服务可以有多个容器，用 `container_id` 区分实例。
 

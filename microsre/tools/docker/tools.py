@@ -48,6 +48,7 @@ class GetContainers(Tool):
     description = (
         "查看本机已配置 Compose 项目中全部或指定服务的容器实例，包含已停止实例。"
         "observed_at 为快照时间，health 为空表示无健康状态。"
+        "同一 container_id 可同时有上次退出和本次启动时间，不能据此断言容器被替换。"
         "运行中不能证明业务正常，restart_count 为零也不能排除停机。"
     )
     parameters: type[BaseModel] = GetContainersParams

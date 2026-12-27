@@ -8,7 +8,7 @@ from typing import Annotated
 import typer
 
 from microsre.agent.loop import AgentLoop
-from microsre.agent.prompts import SYSTEM_PROMPT
+from microsre.agent.prompts import build_system_prompt
 from microsre.cli.display import format_answer, format_model_error, show_trace
 from microsre.config import ToolConfigurationError, load_llm_settings, resolve_max_steps
 from microsre.llm.exceptions import LLMConfigurationError, LLMError, LLMInvalidResponseError
@@ -103,7 +103,7 @@ def ask(
                     registry=registry,
                     max_steps=steps,
                     max_retries=settings.max_retries,
-                    system_prompt=SYSTEM_PROMPT,
+                    system_prompt=build_system_prompt(steps),
                 )
                 result = agent.run(question.strip())
 

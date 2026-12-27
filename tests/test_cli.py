@@ -408,6 +408,9 @@ def test_max_steps_stops_without_exposing_partial_answer(
     result = CliRunner().invoke(app, ["ask", "排查", "--verbose", *options])
     assert result.exit_code == 3 and not result.stdout
     assert len(model.histories) == expected
+    system = model.histories[0][0]
+    assert system.role == "system" and system.content
+    assert f"最多 {expected} 轮" in system.content
     assert "调查未完成" in result.stderr and "max_steps" in result.stderr
     assert "最大轮数" in result.stderr
     assert "中间回答" not in result.output
