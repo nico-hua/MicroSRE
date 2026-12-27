@@ -1,0 +1,521 @@
+{
+  "uid": "microsre-databases",
+  "title": "MicroSRE Databases",
+  "description": "先看 Prometheus 能否抓取 Exporter，再看 Exporter 能否连接数据库。沿时间轴对照数据库负载与业务异常。空缺表示缺少证据。",
+  "schemaVersion": 41,
+  "editable": false,
+  "time": { "from": "now-15m", "to": "now" },
+  "refresh": "10s",
+  "links": [
+    {
+      "title": "业务概览",
+      "type": "link",
+      "url": "/d/microsre-overview/microsre-overview",
+      "keepTime": true
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "title": "PostgreSQL · Exporter 抓取",
+      "description": "最近一次 Prometheus 抓取结果。若抓取失败，先检查 Exporter 和监控网络，数据库状态仍需核实。",
+      "type": "stat",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"postgres-exporter\"}",
+          "instant": true,
+          "range": false,
+          "legendFormat": "PostgreSQL · Exporter 抓取"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "未知",
+          "color": { "mode": "fixed", "fixedColor": "gray" },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "抓取失败", "color": "red" },
+                "1": { "text": "抓取成功", "color": "green" }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "background",
+        "reduceOptions": { "calcs": [ "last" ], "fields": "", "values": false }
+      }
+    },
+    {
+      "id": 2,
+      "title": "PostgreSQL · 数据库可达性",
+      "description": "仅在 Prometheus 成功抓取时显示 Exporter 报告的连接状态。无样本表示未知，可达也不能证明业务请求成功。",
+      "type": "stat",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "pg_up{job=\"postgres-exporter\"} and on (job, instance) (up{job=\"postgres-exporter\"} == 1)",
+          "instant": true,
+          "range": false,
+          "legendFormat": "PostgreSQL · 数据库可达性"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "未知",
+          "color": { "mode": "fixed", "fixedColor": "gray" },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "不可达", "color": "red" },
+                "1": { "text": "可达", "color": "green" }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "background",
+        "reduceOptions": { "calcs": [ "last" ], "fields": "", "values": false }
+      }
+    },
+    {
+      "id": 3,
+      "title": "Redis · Exporter 抓取",
+      "description": "最近一次 Prometheus 抓取结果。若抓取失败，先检查 Exporter 和监控网络，数据库状态仍需核实。",
+      "type": "stat",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"redis-exporter\"}",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Redis · Exporter 抓取"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "未知",
+          "color": { "mode": "fixed", "fixedColor": "gray" },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "抓取失败", "color": "red" },
+                "1": { "text": "抓取成功", "color": "green" }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "background",
+        "reduceOptions": { "calcs": [ "last" ], "fields": "", "values": false }
+      }
+    },
+    {
+      "id": 4,
+      "title": "Redis · 数据库可达性",
+      "description": "仅在 Prometheus 成功抓取时显示 Exporter 报告的连接状态。无样本表示未知，可达也不能证明业务请求成功。",
+      "type": "stat",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "redis_up{job=\"redis-exporter\"} and on (job, instance) (up{job=\"redis-exporter\"} == 1)",
+          "instant": true,
+          "range": false,
+          "legendFormat": "Redis · 数据库可达性"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "未知",
+          "color": { "mode": "fixed", "fixedColor": "gray" },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "不可达", "color": "red" },
+                "1": { "text": "可达", "color": "green" }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "background",
+        "reduceOptions": { "calcs": [ "last" ], "fields": "", "values": false }
+      }
+    },
+    {
+      "id": 5,
+      "title": "抓取与连接历史",
+      "description": "对照异常前后的状态。抓取失败或可达性指标缺失时，连接状态留空。",
+      "type": "state-timeline",
+      "gridPos": { "x": 0, "y": 4, "w": 24, "h": 6 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"postgres-exporter\"}",
+          "range": true,
+          "instant": false,
+          "legendFormat": "PostgreSQL · Exporter 抓取"
+        },
+        {
+          "refId": "B",
+          "expr": "pg_up{job=\"postgres-exporter\"} and on (job, instance) (up{job=\"postgres-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "PostgreSQL · 数据库可达性"
+        },
+        {
+          "refId": "C",
+          "expr": "up{job=\"redis-exporter\"}",
+          "range": true,
+          "instant": false,
+          "legendFormat": "Redis · Exporter 抓取"
+        },
+        {
+          "refId": "D",
+          "expr": "redis_up{job=\"redis-exporter\"} and on (job, instance) (up{job=\"redis-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "Redis · 数据库可达性"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "spanNulls": false },
+          "noValue": "未知",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "异常", "color": "red" },
+                "1": { "text": "正常", "color": "green" }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "mergeValues": true,
+        "showValue": "never",
+        "rowHeight": 0.82,
+        "legend": { "showLegend": false },
+        "tooltip": { "mode": "multi" }
+      }
+    },
+    {
+      "id": 6,
+      "title": "PostgreSQL · 连接数",
+      "description": "当前值只含 microsre 库，上限为整个 PostgreSQL 实例的 max_connections。其他库和预留连接也会占用容量，两者相减不能得到可用连接数。",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 10, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "pg_stat_database_numbackends{job=\"postgres-exporter\",datname=\"microsre\"}\nand on (job, instance) (pg_up{job=\"postgres-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "当前 · microsre 库"
+        },
+        {
+          "refId": "B",
+          "expr": "pg_settings_max_connections{job=\"postgres-exporter\"}\nand on (job, instance) (pg_up{job=\"postgres-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "上限 · 整个实例"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "spanNulls": false }, "unit": "short", "min": 0, "decimals": 0 },
+        "overrides": []
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 7,
+      "title": "PostgreSQL · 事务速率",
+      "description": "microsre 库最近 30 秒每秒提交和回滚的事务数，包含监控查询。",
+      "type": "timeseries",
+      "gridPos": { "x": 8, "y": 10, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(pg_stat_database_xact_commit{job=\"postgres-exporter\",datname=\"microsre\"}[30s])\nand on (job, instance) (pg_up{job=\"postgres-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "提交"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(pg_stat_database_xact_rollback{job=\"postgres-exporter\",datname=\"microsre\"}[30s])\nand on (job, instance) (pg_up{job=\"postgres-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "回滚"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "spanNulls": false }, "unit": "suffix:次/秒", "min": 0 },
+        "overrides": []
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 8,
+      "title": "PostgreSQL · 锁数量",
+      "description": "汇总 microsre 库各模式的锁。存在锁本身不代表出现锁等待或死锁。",
+      "type": "timeseries",
+      "gridPos": { "x": 16, "y": 10, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (job, instance) (pg_locks_count{job=\"postgres-exporter\",datname=\"microsre\"})\nand on (job, instance) (pg_up{job=\"postgres-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "锁总数"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "spanNulls": false }, "unit": "short", "min": 0, "decimals": 0 },
+        "overrides": []
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 9,
+      "title": "PostgreSQL · 死锁频率",
+      "description": "microsre 库最近 30 秒每秒检测到的死锁数。",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 17, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(pg_stat_database_deadlocks{job=\"postgres-exporter\",datname=\"microsre\"}[30s])\nand on (job, instance) (pg_up{job=\"postgres-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "死锁"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "spanNulls": false }, "unit": "suffix:次/秒", "min": 0 },
+        "overrides": []
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 10,
+      "title": "PostgreSQL · 缓冲区命中率",
+      "description": "最近 30 秒命中的块占命中和读取块总数的比例。没有块访问时留空。",
+      "type": "timeseries",
+      "gridPos": { "x": 8, "y": 17, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * rate(pg_stat_database_blks_hit{job=\"postgres-exporter\",datname=\"microsre\"}[30s])\n/ ((rate(pg_stat_database_blks_hit{job=\"postgres-exporter\",datname=\"microsre\"}[30s]) + rate(pg_stat_database_blks_read{job=\"postgres-exporter\",datname=\"microsre\"}[30s])) > 0)\nand on (job, instance) (pg_up{job=\"postgres-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "命中率"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "spanNulls": false }, "unit": "percent", "min": 0, "max": 100 },
+        "overrides": []
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 11,
+      "title": "PostgreSQL · 数据块读取速率",
+      "description": "最近 30 秒未命中 PostgreSQL 缓冲区而读取的块，可能由操作系统缓存提供。",
+      "type": "timeseries",
+      "gridPos": { "x": 16, "y": 17, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(pg_stat_database_blks_read{job=\"postgres-exporter\",datname=\"microsre\"}[30s])\nand on (job, instance) (pg_up{job=\"postgres-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "读取"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "spanNulls": false }, "unit": "suffix:块/秒", "min": 0 },
+        "overrides": []
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 12,
+      "title": "Redis · 连接与阻塞",
+      "description": "当前连接和正在等待阻塞操作的客户端数，可能包含监控连接。",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 24, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "redis_connected_clients{job=\"redis-exporter\"}\nand on (job, instance) (redis_up{job=\"redis-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "已连接"
+        },
+        {
+          "refId": "B",
+          "expr": "redis_blocked_clients{job=\"redis-exporter\"}\nand on (job, instance) (redis_up{job=\"redis-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "阻塞中"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "spanNulls": false }, "unit": "short", "min": 0, "decimals": 0 },
+        "overrides": []
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 13,
+      "title": "Redis · 命令处理速率",
+      "description": "最近 30 秒每秒处理的命令数，包括健康检查和监控采集。",
+      "type": "timeseries",
+      "gridPos": { "x": 8, "y": 24, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(redis_commands_processed_total{job=\"redis-exporter\"}[30s])\nand on (job, instance) (redis_up{job=\"redis-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "命令"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "spanNulls": false }, "unit": "suffix:条/秒", "min": 0 },
+        "overrides": []
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 14,
+      "title": "Redis · 内存使用量",
+      "description": "Redis 分配的内存，不等同于整个容器占用的物理内存。",
+      "type": "timeseries",
+      "gridPos": { "x": 16, "y": 24, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "redis_memory_used_bytes{job=\"redis-exporter\"}\nand on (job, instance) (redis_up{job=\"redis-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "已用内存"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "spanNulls": false }, "unit": "bytes", "min": 0 },
+        "overrides": []
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 15,
+      "title": "Redis · 拒绝连接频率",
+      "description": "最近 30 秒每秒被 Redis 拒绝的连接数。连接不到 Redis 的请求未必会计入。",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 31, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(redis_rejected_connections_total{job=\"redis-exporter\"}[30s])\nand on (job, instance) (redis_up{job=\"redis-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "拒绝连接"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "spanNulls": false }, "unit": "suffix:次/秒", "min": 0 },
+        "overrides": []
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 16,
+      "title": "Redis · 键查找命中率",
+      "description": "最近 30 秒命中数占命中和未命中总数的比例。未发生键查找时留空。",
+      "type": "timeseries",
+      "gridPos": { "x": 8, "y": 31, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * rate(redis_keyspace_hits_total{job=\"redis-exporter\"}[30s])\n/ ((rate(redis_keyspace_hits_total{job=\"redis-exporter\"}[30s]) + rate(redis_keyspace_misses_total{job=\"redis-exporter\"}[30s])) > 0)\nand on (job, instance) (redis_up{job=\"redis-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "命中率"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "spanNulls": false }, "unit": "percent", "min": 0, "max": 100 },
+        "overrides": []
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 17,
+      "title": "Redis · 键淘汰速率",
+      "description": "最近 30 秒每秒因内存上限被淘汰的键数。按 TTL 到期的键另计。",
+      "type": "timeseries",
+      "gridPos": { "x": 16, "y": 31, "w": 8, "h": 7 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(redis_evicted_keys_total{job=\"redis-exporter\"}[30s])\nand on (job, instance) (redis_up{job=\"redis-exporter\"} == 1)",
+          "range": true,
+          "instant": false,
+          "legendFormat": "淘汰"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "custom": { "spanNulls": false }, "unit": "suffix:个/秒", "min": 0 },
+        "overrides": []
+      },
+      "options": { "tooltip": { "mode": "multi" } }
+    }
+  ]
+}

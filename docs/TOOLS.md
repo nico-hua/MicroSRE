@@ -73,6 +73,8 @@ MicroSRE 自带 **8 个只读工具**。默认只启用系统时间。Prometheus
 
 发现 `microsre_http_requests_total` 只说明索引中有这个名称。它可能来自历史数据。要判断当前是否有请求、每秒多少次或哪些接口报错，还要查询样本。
 
+排查数据库时，分别传入 `{"prefix":"pg_"}` 和 `{"prefix":"redis_"}` 发现 PostgreSQL、Redis 指标。如果 `truncated=true`，可用更具体的前缀缩小范围。Agent 只查询 Prometheus，无需数据库账号，也不能执行 SQL 或 Redis 命令。
+
 ## query_prometheus
 
 **用 PromQL 查询指标值。** PromQL 是 Prometheus 的查询语言。即时查询在一个时刻计算表达式，范围查询在一段时间内按固定步长反复计算同一表达式。QPS、错误率和 P95 延迟都可用这个工具查询，差别在于表达式。
@@ -130,6 +132,24 @@ MicroSRE 自带 **8 个只读工具**。默认只启用系统时间。Prometheus
 ```
 
 这里的 `[30s]` 决定每次计算速率时回看多久，`step_seconds=15` 决定每隔多久计算一次。包含起点在内，一条序列有三个计算点，所以 `count=1`。最后一个点的 QPS 为零，单凭这一点无法判断是没有流量还是服务故障。
+
+### 示例三　核对数据库异常
+
+在[实验环境](LAB.md#数据库监控)中，用同一个时间窗口对比两个 Exporter 的抓取结果与数据库可达性。
+
+```json
+{
+  "query": "{job=~\"postgres-exporter|redis-exporter\",__name__=~\"up|pg_up|redis_up\"}",
+  "window_minutes": 5,
+  "step_seconds": 5
+}
+```
+
+按 `job` 和 `__name__` 区分序列，依次核对三类证据。
+
+1. `up` 反映 Prometheus 能否抓取 Exporter。`up=0` 时应先检查采集链路，不能据此判断数据库停机。
+2. `up=1` 时，查看同一时刻的 `pg_up` 或 `redis_up`。值为 0 表示 Exporter 未能访问数据库，连接配置或权限也可能导致失败。缺少样本时保留未知状态。
+3. 对照同一时段的业务请求量和 `microsre_dependency_errors_total`。用 `query_loki` 查直接依赖错误，按 `trace_id` 核对调用链，再结合当前容器状态和历史事件验证停机与恢复时间。没有业务请求时，不能用错误计数未增长证明依赖正常。
 
 ### 实现过程
 

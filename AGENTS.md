@@ -24,6 +24,7 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 - Order 用 PostgreSQL 唯一约束校验幂等键，调用 Payment 前先提交订单。Payment 用 Redis 原子保存限时回执。依赖故障不能绕过存储返回成功。实验密码与 Agent 配置分开管理，不输出连接凭据或完整 Compose 配置。
 - [流量生成器](lab/traffic/)在宿主机运行，只访问本机实验 Gateway。保持请求并发、订单池和延迟样本有界，不排队补发或自动重试。业务种子与运行标识、幂等键分离，输出不得包含幂等键和响应正文。
 - 实验应用通过 `create_service()` 接入[业务指标](lab/services/metrics.py)，各自使用独立的 `CollectorRegistry`。复用中间件计时，路由标签只用模板，排除探针、抓取和未匹配请求。禁止把请求标识、订单号、幂等键、原始 URL 或异常文本放入标签。仅捕获 `DependencyError` 的服务记录直接依赖错误。
+- [数据库监控](docs/LAB.md#数据库监控)通过独立 Exporter 接入 Prometheus。数据库和 Exporter 均不发布宿主机端口，业务服务不依赖监控组件启动。PostgreSQL 监控账号不得拥有超级用户或业务表写权限。禁止采集 SQL 正文、Redis 业务键值、客户端明细及含敏感错误文本的标签。
 - [分布式追踪](lab/services/tracing.py)由各应用的 `lifespan` 独立管理，不注册全局 Provider。只为业务入站请求和实际发生的 HTTP、存储调用手动创建 Span。跨服务用 `traceparent` 传播上下文，日志记录本跳 SERVER 的 `trace_id` 和 `span_id`，两者不得进入指标标签。Span 仅记录稳定的模板、操作名、目标和安全错误分类，禁止采集请求正文、凭据、幂等键、SQL 参数、Redis 键值和原始异常。
 - `microsre` 采用隐式命名空间包，根目录只放 `__main__.py`，子包保留 `__init__.py`。使用绝对导入，不修改 `sys.path`。调整目录时核对 wheel 文件清单、模块入口和 `microsre.cli:app` 控制台入口。
 - 按业务职责划分模块。新增代码先找现有归属，职责独立时再拆分。把相关的数据结构、校验和处理逻辑放在一起，避免把无关功能堆进通用工具模块。
@@ -70,6 +71,7 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 - 工具可用类或实例属性 `timeout_seconds` 声明有限正秒数，默认 30 秒。从实际执行开始计时，不含校验和排队。并发和超时配置仅供本地使用，禁止暴露给模型或通过调用参数修改。将时限传给支持超时的底层 I/O，丢弃迟到结果并回填 `tool_timeout`。用户中断时停止调度、取消未开始的任务，等待已启动任务结束并回收线程池后再释放工具连接。
 - `tools.builtin` 只选择系统工具，数据源以独立顶层表显式启用。`tools list` 不请求 Prometheus、Loki 或 Tempo，不启动 Docker 子进程。HTTP 客户端只访问代码指定的只读 API，不跟随重定向、不继承环境代理，不允许模型修改地址和超时。错误不得回显完整地址、凭据或原始响应。
 - Prometheus 工具共用命令内的只读客户端。用 `list_metrics` 发现指标名，用 `query_prometheus` 获取即时或范围样本。PromQL 交给服务端解析，禁止在工具中硬编码业务指标或故障结论。按实际 `resultType` 校验结果，保留数值字符串。
+- 数据库指标复用 `list_metrics` 和 `query_prometheus`，不向 Agent 开放 SQL 或 Redis 命令。分别核对 Exporter 抓取结果、数据库可达性和业务依赖错误，禁止把抓取失败或缺少样本直接解释为数据库停机。
 - `query_loki` 仅用 LogQL 查询 `/loki/api/v1/query_range`，工具实现不预判表达式类型。按[日志工具约定](docs/TOOLS.md#query_loki)合并日志流或处理聚合序列。标签、元数据和正文先脱敏，保留纳秒精度。用 `request_id`、`trace_id` 核对传播路径，区分直接依赖失败与上游错误。
 - 已知 `trace_id` 时用 [get_trace](docs/TOOLS.md#get_trace) 核对调用树，否则按需用 `search_traces` 搜索候选。只保留脱敏的必要属性，区分缺失父节点、本地截断与暂未查到。父 Span 含子调用等待时间，禁止直接累加耗时。
 - [Docker 工具](docs/TOOLS.md#get_containers)只查询 `tools.toml` 指定的 Compose 项目。每次调用固定已核验的本机端点，用参数列表和固定模板读取必要字段，复核项目与服务标签，排除一次性容器。事件查询必须设置起止时间。禁止执行容器命令、改变容器状态或返回完整检查结果。
@@ -99,6 +101,8 @@ HTTP 工具用 `httpx.MockTransport` 和可控时钟验证请求格式、时间�
 Docker 工具用可注入的命令执行器和可控时钟验证隔离、超时和子进程回收。实测按[容器状态与事件核对步骤](docs/LAB.md#核对容器状态和历史事件)查询独立项目，故障切换仅由实验侧执行。
 
 修改实验监控时，离线测试从 `/metrics` 核对实际样本。用 `promtool check config` 校验抓取配置，在独立项目中为 Gateway 和 Prometheus 分配空闲的回环端口。按[监控说明](docs/LAB.md#prometheus-监控)分别验证抓取状态和业务指标，确保每个阶段覆盖完整查询窗口。无流量时不报告成功率或延迟为零。
+
+修改数据库监控时，核对实际指标名、类型和标签。用独立测试卷验证空卷初始化、已有数据卷升级及演练预检，分别停止数据库和对应 Exporter，对照业务请求和同一时段的指标。不要覆盖 `lab/.env` 或删除已有数据。
 
 追踪测试默认关闭外部导出，用内存导出器核对实际出站请求头和远端父节点。容器验证时为 Tempo 分配独立回环端口，OTLP 接收端口只在内部网络使用。按[追踪说明](docs/LAB.md#分布式追踪)从日志回查正常、故障、恢复的调用树，并确认 Collector 故障不影响业务和指标。
 

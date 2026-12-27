@@ -32,11 +32,13 @@
 | [Payment](../lab/services/payment.py) | `POST /payments` | 生成或复用模拟支付回执 |
 | PostgreSQL | `postgres:5432`，镜像 `postgres:17.12-bookworm` | 在内部网络 `orders` 为 Order 保存订单 |
 | Redis | `redis:6379`，镜像 `redis:7.4-alpine` | 在内部网络 `payments` 为 Payment 缓存回执 |
-| Prometheus | `prometheus:9090`，镜像 `prom/prometheus:v3.5.1` | 在默认网络抓取三个应用的 `/metrics`，不接入 `orders` 或 `payments` 网络 |
+| PostgreSQL Exporter | `postgres-exporter:9187`，镜像 `prometheuscommunity/postgres-exporter:v0.19.1` | 在 `orders` 连接 PostgreSQL，在内部网络 `monitoring` 接受抓取 |
+| Redis Exporter | `redis-exporter:9121`，镜像 `oliver006/redis_exporter:v1.80.0` | 在 `payments` 连接 Redis，在 `monitoring` 接受抓取 |
+| Prometheus | `prometheus:9090`，镜像 `prom/prometheus:v3.5.1` | 在默认网络抓取三个应用，在 `monitoring` 抓取两个 Exporter，不接入 `orders` 或 `payments` 网络 |
 | [OpenTelemetry Collector](../lab/observability/otel-collector/config.yaml) | `otel-collector:4318`，镜像 `otel/opentelemetry-collector:0.137.0` | 接收 OTLP/HTTP，分别转发追踪到 Tempo、业务日志到 Loki |
 | [Tempo](../lab/observability/tempo/tempo.yaml) | `tempo:4317` 接收 OTLP/gRPC，`tempo:3200` 提供查询 | 镜像 `grafana/tempo:2.9.0`，单体运行，使用本地存储 |
 | [Loki](../lab/observability/loki/loki.yaml) | `loki:3100`，镜像 `grafana/loki:3.5.7` | 单体运行，通过 OTLP/HTTP 接收业务日志，支持 LogQL 查询 |
-| [Grafana](../lab/observability/grafana/) | `grafana:3000`，镜像 `grafana/grafana:12.3.1` | 自动加载三个数据源和 MicroSRE Overview 仪表盘 |
+| [Grafana](../lab/observability/grafana/) | `grafana:3000`，镜像 `grafana/grafana:12.3.1` | 自动加载三个数据源和 MicroSRE Overview、MicroSRE Databases 两个仪表盘 |
 
 应用启动时等待直接业务依赖健康，无需等待监控、日志、追踪或展示组件。运行中，应用的 `GET /health` 只检查本进程能否响应。即使支付或查单失败，Gateway 仍可返回 `{"service":"gateway","status":"ok"}`。
 
@@ -390,7 +392,7 @@ docker compose --env-file lab/.env -f lab/compose.yaml up --build -d --wait
 docker compose --env-file lab/.env -f lab/compose.yaml exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
 ```
 
-[抓取配置](../lab/observability/prometheus/prometheus.yml)每 5 秒通过 Compose 服务名访问 `gateway:8000/metrics`、`order:8000/metrics` 和 `payment:8000/metrics`。打开[抓取目标](http://127.0.0.1:9090/targets)查看最近一次抓取和错误，在[查询页](http://127.0.0.1:9090/query)逐条运行下文的 PromQL。自定义宿主机端口后，相应替换两个链接的端口。
+[抓取配置](../lab/observability/prometheus/prometheus.yml)每 5 秒访问五个目标的 `/metrics`，超时 4 秒。`microsre` 抓取 `gateway:8000`、`order:8000` 和 `payment:8000`，另两个 Job 分别抓取[数据库 Exporter](#数据库监控)。打开[抓取目标](http://127.0.0.1:9090/targets)查看最近一次抓取和错误，在[查询页](http://127.0.0.1:9090/query)逐条运行下文的 PromQL。自定义宿主机端口后，相应替换两个链接的端口。
 
 ```promql
 up{job="microsre"}
@@ -493,6 +495,124 @@ and (sum(rate(microsre_http_requests_total{service="order"}[30s])) > 0)
 
 比较时注意窗口、单位和算法。客户端按毫秒计算样本的最近秩，Prometheus 根据周期抓取的累计桶估算近 30 秒的分位数，单位为秒。两者适合对照趋势，无法逐条对应。排查单笔请求时用 `X-Request-ID` [关联日志](#按请求标识定位故障)。
 
+## 数据库监控
+
+### 初始化与旧卷升级
+
+使用 [Docker Compose 2.30.0](https://github.com/docker/compose/releases/tag/v2.30.0) 或更高版本。从旧版升级时，沿用原项目名、`pgdata` 和 `lab/.env`。下列命令针对默认项目，原来使用 `-p` 的项目要在每条命令中指定相同的项目名。更新会重建 PostgreSQL 容器，请在没有演练时进行。无需清空卷、重新建表或重写密码。
+
+```powershell
+docker compose version
+docker compose --env-file lab/.env -f lab/compose.yaml config --quiet
+docker compose --env-file lab/.env -f lab/compose.yaml up --build -d --wait
+docker compose --env-file lab/.env -f lab/compose.yaml exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
+```
+
+- [初始化脚本](../lab/observability/postgres/init-monitor.sh)通过 PostgreSQL 的 [`post_start`](https://docs.docker.com/reference/compose-file/services/#post_start) 运行。它等待正式实例接受 TCP 连接，在容器内用本地套接字管理账号，不留下已退出的初始化容器。空卷和已有卷共用该步骤。
+- `microsre_monitor` 为独立登录角色，授予 [`pg_monitor`](https://www.postgresql.org/docs/17/predefined-roles.html)，默认事务只读，不授予订单表权限。遇到来源不明的同名角色时脚本会报错并停止，先核对角色归属，不要删除旧角色。随机口令保存在独立的 `pgmonitor` 卷，由 Exporter 只读挂载。按凭据管理该卷，不要输出或提交其内容。
+- 如初始化被中断，排除原因后可执行 `docker compose --env-file lab/.env -f lab/compose.yaml exec -T --user root postgres /bin/sh /opt/init-monitor.sh`，再重启 `postgres-exporter`。如仅更新了挂载的抓取配置，检查通过后执行 `docker compose --env-file lab/.env -f lab/compose.yaml restart prometheus` 使其生效。
+- PostgreSQL 连接超时 1 秒、采集超时 2 秒。Redis 连接超时 1 秒。Prometheus 对每个目标独立执行 4 秒抓取超时。数据库和 Exporter 均不发布宿主机端口。采集关闭 SQL 正文、Redis 键扫描、键值和客户端明细，业务流量不经过 Exporter。
+
+### 指标与查询
+
+打开 [MicroSRE Databases](http://127.0.0.1:3000/d/microsre-databases/microsre-databases)，先比较两个状态，再看负载曲线。点击「业务概览」可保留时间范围回查应用错误。独立演练示例的 Grafana 端口是 `13000`，Prometheus 端口是 `19090`。
+
+下面是本实验两个固定版本实际抓取并保留的指标。每个指标都有 `job`、`instance` 标签，表中列出额外标签。Prometheus 只写入白名单内的数据库指标及标签，排除原始错误文本（如 `redis_exporter_last_scrape_error` 的 `err`）、连接地址标签和对象明细。监控组件本身的 `up` 等抓取指标仍由 Prometheus 生成。
+
+| 指标 | 类型 | 额外标签与含义 |
+| --- | --- | --- |
+| `pg_up`、`redis_up` | Gauge | 各 Exporter 连接数据库的结果 |
+| `pg_settings_max_connections` | Gauge | PostgreSQL 实例级连接上限 |
+| `pg_stat_database_numbackends` | Gauge | `datname`，单库连接数，含监控连接 |
+| `pg_locks_count` | Gauge | `datname`、`mode`，各模式的锁数量 |
+| `pg_stat_database_xact_commit`、`pg_stat_database_xact_rollback`、`pg_stat_database_deadlocks` | Counter | `datname`，累计提交、回滚、死锁 |
+| `pg_stat_database_blks_hit`、`pg_stat_database_blks_read` | Counter | `datname`，共享缓冲区命中与读取块数，读取可能命中操作系统缓存 |
+| `redis_connected_clients`、`redis_blocked_clients`、`redis_memory_used_bytes` | Gauge | 已连接客户端、阻塞客户端和已用内存字节数 |
+| `redis_commands_processed_total`、`redis_rejected_connections_total` | Counter | 累计处理命令和拒绝连接次数 |
+| `redis_keyspace_hits_total`、`redis_keyspace_misses_total`、`redis_evicted_keys_total` | Counter | 累计键命中、未命中和淘汰数 |
+
+用 [`list_metrics`](TOOLS.md#list_metrics) 分别发现 `pg_`、`redis_` 指标，再用 [`query_prometheus`](TOOLS.md#query_prometheus) 运行以下表达式。第一次查询保留指标名和 Job，便于区分采集目标与被监控的数据库。
+
+```promql
+{job=~"postgres-exporter|redis-exporter",__name__=~"up|pg_up|redis_up"}
+```
+
+**PostgreSQL**。比较单库当前连接数和实例连接上限，按模式查看锁。下列锁查询只返回当前有锁的模式，去掉 `> 0` 可查看零值。
+
+```promql
+pg_stat_database_numbackends{datname="microsre"} or pg_settings_max_connections
+```
+
+```promql
+pg_locks_count{datname="microsre"} > 0
+```
+
+按单库计算每秒提交次数，可将指标换为 `pg_stat_database_xact_rollback`、`pg_stat_database_deadlocks` 或 `pg_stat_database_blks_read`。数据库自身活动也会计入，事务速率与订单 QPS 口径不同。
+
+```promql
+rate(pg_stat_database_xact_commit{datname="microsre"}[30s])
+and on (job, instance) (pg_up == 1)
+```
+
+共享缓冲区命中率以百分比展示。分母为零时不计算。
+
+```promql
+100 * rate(pg_stat_database_blks_hit{datname="microsre"}[30s])
+/ ((rate(pg_stat_database_blks_hit{datname="microsre"}[30s])
+  + rate(pg_stat_database_blks_read{datname="microsre"}[30s])) > 0)
+and on (job, instance) (pg_up == 1)
+```
+
+**Redis**。第一条查询的各序列单位不同，按指标名单独读数。第二条计算每秒处理的命令数，包含探针与采集流量。换成 `redis_evicted_keys_total` 或 `redis_rejected_connections_total` 可查看淘汰或拒绝连接的频率。
+
+```promql
+{job="redis-exporter",__name__=~"redis_(connected_clients|blocked_clients|memory_used_bytes)"}
+```
+
+```promql
+rate(redis_commands_processed_total[30s]) and on (job, instance) (redis_up == 1)
+```
+
+```promql
+100 * rate(redis_keyspace_hits_total[30s])
+/ ((rate(redis_keyspace_hits_total[30s]) + rate(redis_keyspace_misses_total[30s])) > 0)
+and on (job, instance) (redis_up == 1)
+```
+
+`rate` 先对单条计数器求速率，可处理重启归零。用同一目标的可达性过滤速率，避免断连后仍展示窗口内的旧数据。样本不足、抓取失败或命中与未命中总量为零时保留空缺。Redis 支付回执使用写命令，不能根据键命中率判断支付成功率。
+
+### 对照数据库与采集故障
+
+在[独立演练项目](#启动独立演练项目)按顺序完成 [`redis-down` 和 `postgres-down`](#自动故障演练)，每次等上一轮完全恢复。对照 Grafana 中两张仪表盘的同一时间范围，保留至少 30 秒稳定窗口，另看停启时的短暂过渡。以下为本次固定镜像下的观测，其他部署的抓取或连接失败也可能表现为超时或无样本。
+
+| 独立操作 | 对应 Exporter 的 `up` | 对应 `pg_up` 或 `redis_up` | 业务表现 |
+| --- | --- | --- | --- |
+| 两库正常或已恢复 | 1 | 1 | 结账、查单成功，恢复后依赖错误速率回落 |
+| 停 Redis | 1 | `redis_up=0` | Payment 出现 Redis 超时，结账失败，已有订单可查 |
+| 停 PostgreSQL | 1 | `pg_up=0` | Order 出现数据库超时，结账、查单均失败 |
+| 只停其中一个 Exporter | 0 | 无样本 | 两库健康，结账和查单均成功 |
+
+单独停采集器时，确保没有正在运行的演练。以下命令沿用独立项目的 `$project` 和端口，写入一笔新订单。首次验证后将 `$exporter` 改为 `postgres-exporter` 再执行。两次操作间确认五个目标及数据库可达性恢复，避免下一次演练预检失败。
+
+```powershell
+if (-not $project -or $project -eq 'microsre-lab') { throw '请先指定已启动的独立演练项目' }
+$exporter = 'redis-exporter'
+$dc = @('compose', '--env-file', 'lab/.env', '-f', 'lab/compose.yaml', '-p', $project)
+$gateway = "http://127.0.0.1:$env:LAB_GATEWAY_PORT"
+try {
+    docker @dc stop $exporter
+    if ($LASTEXITCODE) { throw '停止 Exporter 失败' }
+    Start-Sleep -Seconds 12
+    docker @dc ps postgres redis
+    $paid = Invoke-RestMethod -Method Post -Uri "$gateway/checkout" -ContentType 'application/json' -Body '{"amount_cents":1256,"currency":"CNY"}'
+    (Invoke-RestMethod -Uri "$gateway/orders/$($paid.order_id)").status
+} finally {
+    docker @dc start $exporter
+}
+```
+
+可在恢复后用上面的第一条 PromQL 回看 5 分钟，步长 5 秒。只停 Exporter 时，对应的数据库可达性会出现空缺。此时核对数据库容器健康状态、停启事件与业务请求，不能据此断定数据库停机。可达性变为 0 也可能由权限或连接配置引起，需结合直接依赖错误、日志与调用链进一步核实。
+
 ## 本机流量工具
 
 在仓库根目录用 Python 3.11+ 运行[流量工具](../lab/traffic/)，无需增加容器或修改服务。工具只依赖标准库和 HTTPX，已安装 Agent 或实验依赖的本机环境可直接使用。若只构建了 Docker 镜像，本机可先用 `python -m pip install -r lab/requirements.txt` 安装实验依赖。
@@ -549,7 +669,7 @@ Invoke-RestMethod -Uri "http://127.0.0.1:$env:LAB_LOKI_PORT/ready"
 Invoke-RestMethod -Uri "http://127.0.0.1:$env:LAB_GRAFANA_PORT/api/health"
 ```
 
-如果 `/ready` 在启动时暂时返回 503，稍等几秒再检查。确认 Tempo、Loki、Grafana 就绪且[本次实验的抓取目标页](http://127.0.0.1:19090/targets)显示三个目标均为 `UP`。选择下面的自动演练或[手动演练](#持续流量下停止和恢复-redis)，不要在同一项目中同时运行两种演练。
+如果 `/ready` 在启动时暂时返回 503，稍等几秒再检查。确认 Tempo、Loki、Grafana 就绪且[本次实验的抓取目标页](http://127.0.0.1:19090/targets)显示五个目标均为 `UP`，再核对 `pg_up`、`redis_up` 均为 1。选择下面的自动演练或[手动演练](#持续流量下停止和恢复-redis)，不要在同一项目中同时运行两种演练。
 
 ### 核对容器状态和历史事件
 
@@ -754,6 +874,7 @@ docker compose --env-file lab/.env -f lab/compose.yaml -p $project down
 - [服务链路](../lab/tests/test_services.py)和[日志测试](../lab/tests/test_request_logs.py)在进程内调用 FastAPI 应用。
 - [日志导出测试](../lab/tests/test_logs.py)使用内存导出器核对业务过滤、跨服务的追踪标识、敏感信息、独立开关和资源释放，无需启动 Collector 或 Loki。
 - [指标测试](../lab/tests/test_metrics.py)直接读取各应用的 `/metrics`，验证计数、耗时、在途请求、标签和独立注册表，无需启动 Prometheus。
+- [Exporter 配置测试](../lab/tests/test_exporters.py)检查网络隔离、身份、超时和抓取白名单。[数据库仪表盘测试](../lab/tests/test_database_dashboard.py)核对面板和查询约束，真实的样本与停机行为需在独立项目中验证。
 - [追踪测试](../lab/tests/test_tracing.py)使用内存导出器核对出站 `traceparent`、父子关系、错误标记和日志关联，无需启动 Collector 或 Tempo。
 - [幂等测试](../lab/tests/test_idempotency.py)覆盖并发请求、明确失败和支付成功但订单回写失败后的手动重试。
 - [PostgreSQL](../lab/tests/test_postgres.py) 和 [Redis](../lab/tests/test_receipts.py) 测试替换驱动调用。容器网络、SQL 初始化和实际数据保留行为仍需用 Compose 验证。

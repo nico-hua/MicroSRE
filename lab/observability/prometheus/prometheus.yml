@@ -10,3 +10,25 @@ scrape_configs:
           - gateway:8000
           - order:8000
           - payment:8000
+
+  - job_name: postgres-exporter
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+    metric_relabel_configs:
+      # 仅保留诊断所需的数值，过滤实例地址、对象名等无关标签。
+      - source_labels: [__name__]
+        regex: 'pg_(up|settings_max_connections|locks_count|stat_database_(numbackends|xact_commit|xact_rollback|deadlocks|blks_hit|blks_read))'
+        action: keep
+      - regex: '__name__|job|instance|datname|mode'
+        action: labelkeep
+
+  - job_name: redis-exporter
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+    metric_relabel_configs:
+      # redis_exporter_last_scrape_error 的 err 标签可包含连接错误原文。
+      - source_labels: [__name__]
+        regex: 'redis_(up|connected_clients|blocked_clients|memory_used_bytes|(commands_processed|keyspace_hits|keyspace_misses|evicted_keys|rejected_connections)_total)'
+        action: keep
+      - regex: '__name__|job|instance'
+        action: labelkeep

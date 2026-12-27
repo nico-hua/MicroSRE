@@ -73,6 +73,12 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./sql/orders.sql:/docker-entrypoint-initdb.d/orders.sql:ro
+      - ./observability/postgres/init-monitor.sh:/opt/init-monitor.sh:ro
+      - pgmonitor:/run/pgmonitor
+    # post_start 同时覆盖已有卷，避免留下会干扰演练预检的初始化容器。
+    post_start:
+      - command: ["/bin/sh", "/opt/init-monitor.sh"]
+        user: root
     networks: [orders]
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "microsre", "-d", "microsre"]
@@ -91,6 +97,42 @@ services:
       interval: 3s
       timeout: 2s
       retries: 10
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.19.1
+    command:
+      - --web.listen-address=:9187
+      - --no-collector.stat_statements
+      - --no-collector.stat_statements.include_query
+      - --no-collector.roles
+      - --no-collector.stat_user_tables
+      - --no-collector.statio_user_tables
+      - --no-collector.statio_user_indexes
+    environment:
+      DATA_SOURCE_URI: "postgres:5432/microsre?sslmode=disable&connect_timeout=1"
+      DATA_SOURCE_USER: microsre_monitor
+      DATA_SOURCE_PASS_FILE: /run/pgmonitor/password
+      PG_EXPORTER_COLLECTION_TIMEOUT: 2s
+    volumes:
+      - pgmonitor:/run/pgmonitor:ro
+    networks: [orders, monitoring]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: on-failure
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.80.0
+    command:
+      - --web.listen-address=:9121
+      - --redis.addr=redis://redis:6379
+      - --connection-timeout=1s
+      - --redis-only-metrics
+      - --config-command=-
+      - --disable-exporting-key-values
+      - --export-client-list=false
+      - --export-client-port=false
+    networks: [payments, monitoring]
 
   otel-collector:
     image: otel/opentelemetry-collector:0.137.0
@@ -147,7 +189,7 @@ services:
     volumes:
       - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - promdata:/prometheus
-    networks: [default]
+    networks: [default, monitoring]
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
       interval: 5s
@@ -159,9 +201,12 @@ networks:
     internal: true
   payments:
     internal: true
+  monitoring:
+    internal: true
 
 volumes:
   pgdata:
+  pgmonitor:
   promdata:
   tempodata:
   lokidata:

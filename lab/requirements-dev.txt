@@ -1,3 +1,6 @@
 -r requirements.txt
 # asyncpg 不含 py.typed，类型声明仅供本机 mypy 使用。
 asyncpg-stubs==0.31.3
+# 仅供离线测试解析 Compose 和 Prometheus 配置及检查类型。
+PyYAML==6.0.3
+types-PyYAML==6.0.12.20261226

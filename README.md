@@ -97,9 +97,10 @@ allowed_tools = ["list_pods", "get_pod_logs"]
 ```powershell
 python -m microsre ask "什么是微服务？"
 python -m microsre ask "请查询当前系统时间，并给出 Unix 时间戳。" -v
-# 以下两条命令需要先启用 Prometheus
+# 以下命令需要先启用 Prometheus
 python -m microsre ask "请调用 list_metrics 列出 microsre_ 开头的指标名，说明结果是否截断。" -v --max-steps 5
 python -m microsre ask "请先发现可用指标，再用 PromQL 检查近 5 分钟各接口 QPS，指出缺少样本的时段。" -v
+python -m microsre ask "检查近 5 分钟 PostgreSQL 和 Redis 的可达性，分别核对 Exporter 抓取状态、数据库指标和业务依赖错误。" -v
 # 同时启用 Prometheus、Loki 和 Tempo，并确认查询结果可发送给模型服务
 python -m microsre ask "检查最近 10 分钟的结账错误率。若有异常，查同一时段的日志，按 trace_id 核对调用链，区分直接错误和上游传播。" -v
 ```
@@ -210,7 +211,7 @@ python -m pytest -v tests/test_execution.py::test_all_requests_run_even_when_las
 
 [lab/](lab/) 用 Docker Compose 启动 Gateway、Order、Payment、PostgreSQL 和 Redis。可以结账、查单、重放请求，在 Grafana 中对照 Prometheus 指标、Loki 业务日志和 Tempo 调用链，定位单笔请求失败的环节。Payment 只模拟支付，不扣款。Agent 还可[核对容器状态与历史事件](docs/LAB.md#核对容器状态和历史事件)，不读取 `lab/runs/` 演练报告。
 
-在仓库根目录打开 PowerShell，启动 Docker，使用支持 `--wait` 的 Docker Compose。第一次运行时用 Python 在已忽略的 `lab/.env` 中生成随机数据库密码。后续沿用该文件，不要提交、展示或覆盖它。
+在仓库根目录打开 PowerShell，启动 Docker，使用支持 [`post_start`](https://docs.docker.com/reference/compose-file/services/#post_start) 的 Docker Compose 2.30.0 或更高版本。第一次运行时用 Python 在已忽略的 `lab/.env` 中生成随机数据库密码。后续沿用该文件，不要提交、展示或覆盖它。PostgreSQL 监控使用独立的非超级用户账号。已有数据卷请按[数据库监控升级步骤](docs/LAB.md#数据库监控)操作，无需在 `lab/.env` 中增加监控密码。
 
 下列端口只绑定 `127.0.0.1`。如有冲突，在启动前设置对应的环境变量，并替换下文链接中的端口。Grafana 允许匿名查看和查询，仅限本机实验使用。
 
@@ -249,7 +250,9 @@ Invoke-RestMethod -Uri "$gateway/orders/$($order.order_id)"
 
 打开 [MicroSRE Overview](http://127.0.0.1:3000/d/microsre-overview/microsre-overview)，按服务对照 QPS、5xx 比例、P95 延迟和依赖错误。正常请求可在 [Explore](http://127.0.0.1:3000/explore) 中选择 Loki，用 [LogQL 示例](docs/LAB.md#logql-示例)查找。发生错误时，展开仪表盘底部的日志，点击「查看调用链」，再从目标 Span 回查同一服务的日志。详见 [Grafana 关联查询](docs/LAB.md#grafana-关联查询)。
 
-Prometheus 每 5 秒抓取三个应用的 `/metrics`。在[目标页](http://127.0.0.1:9090/targets)确认三个目标均为 `UP`，再到[查询页](http://127.0.0.1:9090/query)执行[监控示例](docs/LAB.md#prometheus-监控)。若已改端口，请替换链接中的 9090。`UP` 只说明能抓取指标，依赖故障时仍要查看业务错误率。
+Prometheus 每 5 秒抓取三个应用及两个 Exporter（指标导出器）。在[目标页](http://127.0.0.1:9090/targets)核对五个目标，再到[查询页](http://127.0.0.1:9090/query)执行[监控示例](docs/LAB.md#prometheus-监控)。若已改端口，请替换链接中的 9090。
+
+打开 [MicroSRE Databases](http://127.0.0.1:3000/d/microsre-databases/microsre-databases)，对照 Exporter 的抓取状态 `up` 与数据库可达性 `pg_up`、`redis_up`。若抓取失败，数据库状态仍需核实。点击顶部的「业务概览」，检查同一时段的依赖错误。Agent 可用 `list_metrics` 发现 `pg_`、`redis_` 指标，再用 `query_prometheus` [查询数据库指标](docs/LAB.md#数据库监控)，无需直连数据库。
 
 启用追踪后，从 Gateway 结账日志复制 `trace_id`，通过 Tempo 的 `GET /api/traces/{trace_id}` 回查调用树。首次启动请先等 [Tempo 就绪](http://127.0.0.1:3200/ready)，批量导出也需要几秒。可通过 [ToolRegistry](docs/LAB.md#使用工具核对调用链) 或 [PowerShell](docs/LAB.md#从日志查询-tempo) 查看每一跳的父节点、耗时和错误类型。
 
@@ -313,7 +316,7 @@ python -m pip check
 
 ### 单独验证实验服务
 
-镜像构建只安装[实验运行依赖](lab/requirements.txt)。本地[实验开发依赖](lab/requirements-dev.txt)另含 mypy 所需的 `asyncpg-stubs` 类型声明。[实验测试](lab/tests/)在进程内调用服务，替换数据库和 Redis 驱动调用，无需 Docker。先按[安装说明](#安装)安装开发工具，再在仓库根目录执行以下命令。
+镜像构建只安装[实验运行依赖](lab/requirements.txt)。本地[实验开发依赖](lab/requirements-dev.txt)另含解析配置的 PyYAML 和 mypy 所需的 `asyncpg-stubs`、`types-PyYAML` 类型声明。[实验测试](lab/tests/)在进程内调用服务，替换数据库和 Redis 驱动调用，无需 Docker。先按[安装说明](#安装)安装开发工具，再在仓库根目录执行以下命令。
 
 ```powershell
 python -m pip install -r lab/requirements-dev.txt

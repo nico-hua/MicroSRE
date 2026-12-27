@@ -2,6 +2,8 @@
 
 ## 2026-12-27
 
+- Phase 4.6 接入 [PostgreSQL 和 Redis 监控](LAB.md#数据库监控)与 Grafana 数据库仪表盘。验证空卷、旧卷升级和重复初始化，通过现有 Prometheus 工具分别发现 9 个指标并查询实际样本。
+- 独立项目的两次数据库停机演练均恢复成功。单独停止任一 Exporter 时抓取失败，两库仍健康，结账和查单成功。Agent 888 项、实验 246 项测试通过，跳过 2 项在线测试。promtool、Ruff、mypy 和依赖检查通过。
 - Phase 4.5 新增 [容器快照与历史事件](TOOLS.md#get_containers)两个只读工具。在独立 Compose 项目中核对 Redis 正常、停机和恢复，确认恢复后仍可回查停启事件，删除实例后也能查到 `destroy`。
 - 888 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 安装后的两个 CLI 入口检查通过。
 - Phase 4.4 新增 [search_traces](TOOLS.md#search_traces) 和 [get_trace](TOOLS.md#get_trace)。用独立实验的 Tempo 2.9.0、Loki 历史副本核对正常结账、Redis 和 PostgreSQL 超时、查单及恢复后的结账，逐跳确认日志与 SERVER Span 标识一致。

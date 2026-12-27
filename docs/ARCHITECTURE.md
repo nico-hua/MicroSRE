@@ -311,7 +311,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 
 [微服务实验环境](LAB.md)位于独立的 [lab/](../lab/) 目录。Gateway 把结账和查单请求转给 Order。结账时 Order 先将订单写入 PostgreSQL，再通过 HTTP 请求 Payment 模拟支付。查单只读 PostgreSQL。三个 FastAPI 服务使用 `X-Request-ID` 关联每一跳的 JSON 日志。
 
-Gateway、Prometheus、Tempo、Loki 和 Grafana 仅在宿主机回环地址发布端口。PostgreSQL 和 Redis 仍分别位于独立内部网络，监控组件无需访问数据库。
+Gateway、Prometheus、Tempo、Loki 和 Grafana 仅在宿主机回环地址发布端口。PostgreSQL 只加入 `orders`，Redis 只加入 `payments`。两个 Exporter（指标导出器）各自加入对应数据库的网络和内部网络 `monitoring`，均不向宿主机发布端口。Prometheus 在默认网络抓取应用，在 `monitoring` 抓取 Exporter，无需加入数据库网络。业务服务启动和处理请求都不依赖 Exporter。
 
 Order 按可选的 `Idempotency-Key` 复用订单，Payment 用 Redis 按订单号临时去重。两者之间没有分布式事务。支付结果未知时订单保留 `pending`，允许同键手动重试。Redis 记录过期或丢失后，无法保证重试得到原支付号。详见[结账与重试](LAB.md#一次结账如何完成)。
 
@@ -328,6 +328,12 @@ flowchart LR
     C -->|logs · OTLP HTTP| L[(Loki)]
     C -->|traces · OTLP gRPC| T[(Tempo)]
     M[(Prometheus)] -->|每 5 秒抓取 /metrics| Apps
+    M -->|monitoring| PX[postgres-exporter:9187]
+    M -->|monitoring| RX[redis-exporter:9121]
+    PX -->|orders| PG[(PostgreSQL)]
+    RX -->|payments| R[(Redis)]
+    O -->|订单读写| PG
+    P -->|支付回执| R
     A[Agent 只读工具] -->|list_metrics / query_prometheus| M
     A -->|query_loki| L
     A -->|search_traces / get_trace| T
@@ -339,13 +345,14 @@ flowchart LR
 
 三个应用共用[请求中间件](../lab/services/common.py)。它在请求开始时匹配业务路由模板，结束时复用状态码和本跳耗时。健康检查、指标抓取和未匹配请求保留 stdout 日志，不进入业务指标、日志导出或追踪。
 
-- [指标](LAB.md#prometheus-监控)以服务和路由模板为统计维度。只有直接捕获存储异常的服务才记录依赖错误。请求标识和追踪标识不进入指标标签。
+- [业务指标](LAB.md#prometheus-监控)以服务和路由模板为统计维度。只有直接捕获存储异常的服务才记录依赖错误。请求标识和追踪标识不进入指标标签。
+- [数据库指标](LAB.md#数据库监控)与业务指标共用 Prometheus。Agent 用 `list_metrics` 和 `query_prometheus` 查询，无需数据库凭据。对照 Exporter 抓取状态 `up`、数据库可达性 `pg_up` 或 `redis_up` 和应用记录的依赖错误，区分采集故障与业务影响。
 - [追踪](../lab/services/tracing.py)为业务入站请求创建 SERVER Span，为实际发生的下游 HTTP 和存储操作创建 CLIENT Span。HTTP 客户端把当前 CLIENT 的上下文注入 `traceparent`，下游从请求头恢复父子关系。并发请求在各自的上下文中执行。
 - [日志](../lab/services/logs.py)复用写到 stdout 的同一条 JSON。此时 SERVER Span 已结束，导出时显式关联本跳 SERVER 上下文，使 OTLP 和日志正文中的 `trace_id`、`span_id` 一致。Loki 仅将资源属性 `service.name` 映射为索引标签 `service_name`，按请求或订单查询时再解析 JSON。
 
 每个应用在 `lifespan` 中独立管理 `LoggerProvider` 和 `TracerProvider`。两种信号可分别关闭，各自后台批量导出。Collector 在内部网络接收 OTLP，用独立的发送队列和有限重试分别转发到 Loki 和 Tempo。故障持续时可能丢失记录，业务处理和 Prometheus 抓取仍可独立运行。
 
-[Grafana](LAB.md#grafana-关联查询) 直接查询三个后端。先用指标确定服务、接口和异常时段，再从该时段的错误日志按 `trace_id` 跳到 Tempo。选中 Span 后，可按服务名和同一 `trace_id` 回查 Loki 中的本跳请求日志。
+[Grafana](LAB.md#grafana-关联查询) 直接查询三个后端。先用指标确定服务、接口和异常时段，再从该时段的错误日志按 `trace_id` 跳到 Tempo。选中 Span 后，可按服务名和同一 `trace_id` 回查 Loki 中的本跳请求日志。[MicroSRE Databases](../lab/observability/grafana/dashboards/microsre-databases.json) 用同一 Prometheus 数据源展示数据库连接、事务、锁和内存等指标。
 
 实验服务与 Agent 互不导入。Agent 通过宿主机回环地址查询 Prometheus、Loki 和 Tempo，默认端口分别为 `9090`、`3100` 和 `3200`，[独立演练示例](LAB.md#启动独立演练项目)使用 `19090`、`13100` 和 `13200`。可按[日志和调用链核对步骤](LAB.md#使用工具核对调用链)验证三类数据的关联。Docker 工具按项目名[查询容器状态与历史事件](LAB.md#核对容器状态和历史事件)。Agent 不读取 `lab/runs/` 的故障真值。
 

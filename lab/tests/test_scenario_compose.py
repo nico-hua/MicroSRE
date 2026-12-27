@@ -11,14 +11,15 @@ from lab.scenarios.compose import Compose, ComposeError
 
 _PROJECT = "test-37"
 _HOST = "npipe:////./pipe/dockerDesktopLinuxEngine"
-_SERVICES = ("gateway", "order", "payment", "postgres", "redis", "tempo")
+_EXPORTERS = ("postgres-exporter", "redis-exporter")
+_SERVICES = ("gateway", "order", "payment", "postgres", "redis", "tempo", *_EXPORTERS)
 
 
 class Docker:
     """模拟固定项目的 Compose 查询与容器状态变化。"""
 
     def __init__(self) -> None:
-        """提供应用、存储和一个没有健康探针的追踪服务。"""
+        """提供应用、存储，以及运行中但无健康探针的追踪和数据库监控服务。"""
         self.rows: dict[str, list[object]] = {}
         self.binding = {"HostIp": "127.0.0.1", "HostPort": "18337"}
         for n, service in enumerate(_SERVICES):
@@ -30,7 +31,7 @@ class Docker:
                 str(compose._FILE.parent),
                 "False",
                 "running",
-                "" if service == "tempo" else "healthy",
+                "" if service in ("tempo", *_EXPORTERS) else "healthy",
                 {"8000/tcp": [self.binding]} if service == "gateway" else {},
             ]
         self.changes: list[tuple[str, str]] = []
@@ -72,7 +73,7 @@ def test_forbidden_project(project: str) -> None:
         Compose(project, "redis")
 
 
-@pytest.mark.parametrize("target", ["gateway", "db", "redis --all", "payment-1"])
+@pytest.mark.parametrize("target", ["gateway", "db", "redis --all", "payment-1", *_EXPORTERS])
 def test_forbidden_target(target: str) -> None:
     """仅能选择注入白名单中的服务。"""
     with pytest.raises(ValueError):
@@ -82,12 +83,13 @@ def test_forbidden_target(target: str) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("target", ["redis", "postgres", "payment"])
 async def test_pinned_project_and_idempotent_restore(docker: Docker, target: str) -> None:
-    """只改变目标服务，启动完成后不重复启动，端口来自实际映射。"""
+    """有 Exporter 时仍只启停指定目标，启动完成后不重复启动，端口来自实际映射。"""
     lab = Compose(_PROJECT, target)
     assert await lab.preflight() == 18337
     await lab.restore()
     await lab.stop()
     assert lab.needs_restore and docker.changes == [("stop", target)]
+    assert all(docker.rows[name][6] == "running" for name in _EXPORTERS)
     await lab.restore()
     await lab.restore()
     assert not lab.needs_restore
@@ -95,6 +97,22 @@ async def test_pinned_project_and_idempotent_restore(docker: Docker, target: str
     assert lab.manual_command == (
         f"docker compose --env-file lab/.env -f lab/compose.yaml -p {_PROJECT} start {target}"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", _EXPORTERS)
+async def test_exporter_state_checked_before_injection(docker: Docker, name: str) -> None:
+    """Exporter 不是注入目标，但异常初态或预检后的退出仍应阻止注入。"""
+    lab = Compose(_PROJECT, "redis")
+    docker.rows[name][6] = "exited"
+    with pytest.raises(ComposeError, match="未运行"):
+        await lab.preflight()
+    docker.rows[name][6] = "running"
+    await lab.preflight()
+    docker.rows[name][6] = "exited"
+    with pytest.raises(ComposeError, match="变更"):
+        await lab.stop()
+    assert not lab.needs_restore and not docker.changes
 
 
 @pytest.mark.asyncio
@@ -270,6 +288,7 @@ async def test_command_cleanup(monkeypatch: pytest.MonkeyPatch, interrupt: bool)
     launch = AsyncMock(return_value=process)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
     monkeypatch.setenv("LAB_POSTGRES_PASSWORD", "private-marker")
+    monkeypatch.setenv("COMPOSE_ENV_FILES", "private-marker")
     monkeypatch.setenv("DOCKER_CONTEXT", "unused-context")
     with pytest.raises(asyncio.CancelledError if interrupt else ComposeError):
         await compose._docker("--host", _HOST, "compose", "ps")
@@ -278,6 +297,7 @@ async def test_command_cleanup(monkeypatch: pytest.MonkeyPatch, interrupt: bool)
     assert not opts.get("shell")
     assert opts["stderr"] == asyncio.subprocess.DEVNULL
     assert opts["env"]["COMPOSE_DISABLE_ENV_FILE"] == "1"
+    assert "COMPOSE_ENV_FILES" not in opts["env"]
     assert "DOCKER_CONTEXT" not in opts["env"]
     assert opts["env"]["LAB_POSTGRES_PASSWORD"] != "private-marker"
     process.kill.assert_called_once()
