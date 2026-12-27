@@ -4,7 +4,7 @@
 
 仓库根目录的 [microsre/](../microsre/) 是隐式命名空间包。setuptools 从仓库根目录发现 `microsre` 和它的子包，构建结果包含 [`__main__.py`](../microsre/__main__.py)，不包含同级测试、文档和独立的[实验服务](#实验服务调用链)。模块入口和 `microsre.cli:app` 脚本入口都启动 [cli 包](../microsre/cli/__init__.py)导出的同一个 Typer 应用。
 
-[cli/app.py](../microsre/cli/app.py) 的根回调处理帮助和版本。`tools list` 和 `ask` 都在 `with load_tool_registry() as registry:` 内使用工具。`tools list` 按注册顺序显示名称和说明，无需 `.env`，也不调用模型，但会连接已启用的 MCP 服务发现工具。**`ask` 会请求真实模型，可能产生费用。**
+[cli/app.py](../microsre/cli/app.py) 的根回调处理帮助和版本。`tools list` 和 `ask` 都在 `with load_tool_registry() as registry:` 内使用工具。`tools list` 按注册顺序显示名称和说明，无需 `.env`，也不调用模型、Prometheus 或 Loki，但会连接已启用的 MCP 服务发现工具。**`ask` 会请求真实模型，可能产生费用。**
 
 1. [config/loader.py](../microsre/config/loader.py) 按需读取当前工作目录的 `.env`，兼容 UTF-8 BOM。关闭变量插值，系统环境变量不能覆盖或补齐字段。
 2. [config/agent.py](../microsre/config/agent.py) 的 `resolve_max_steps()` 优先采用正整数 `--max-steps`，其次读取 `AGENT_MAX_STEPS`，均未指定时使用 10。命令行已指定轮数时不校验被覆盖的文件值。
@@ -15,17 +15,19 @@
 
 ## 工具加载与连接生命周期
 
-各工具的用途和实现见 [Agent 工具设计](TOOLS.md)，其中包含[即时查询和范围查询示例](TOOLS.md#query_prometheus)。
+各工具的用途和实现见 [Agent 工具设计](TOOLS.md)，其中包含[指标查询](TOOLS.md#query_prometheus)和[日志查询](TOOLS.md#query_loki)示例。
 
-[加载器](../microsre/tools/loader.py) 通过 [load_tool_settings()](../microsre/config/tools.py) 读取当前工作目录的 `tools.toml`。工具和数据源不从 `.env` 或系统环境变量补齐。缺少配置文件时只启用系统工具。填写配置后，加载器依次装配系统工具、Prometheus 工具和 MCP 工具，按此顺序注册到同一 `ToolRegistry`。示例见 [tools.example.toml](../tools.example.toml)。
+[加载器](../microsre/tools/loader.py) 通过 [load_tool_settings()](../microsre/config/tools.py) 读取当前工作目录的 `tools.toml`。工具和数据源不从 `.env` 或系统环境变量补齐。缺少配置文件时只启用系统工具。填写配置后，加载器依次装配系统工具、Prometheus 工具、Loki 工具和 MCP 工具，按此顺序注册到同一 `ToolRegistry`。示例见 [tools.example.toml](../tools.example.toml)。
 
-配置无效时抛出 `ToolConfigurationError`，CLI 退出码为 `2`。Prometheus 客户端或工具初始化失败、MCP 连接、发现或注册失败时抛出 `ToolLoadError`，退出码为 `1`。加载器通过 `ExitStack` 管理连接，装配中途失败、调用出错、用户中断和正常结束时都按创建的逆序清理资源。
+配置无效时抛出 `ToolConfigurationError`，CLI 退出码为 `2`。若 Prometheus 或 Loki 初始化失败，或者 MCP 连接、发现或注册失败，加载器会抛出 `ToolLoadError`，退出码为 `1`。加载器通过 `ExitStack` 管理连接，装配中途失败、调用出错、用户中断和正常结束时都按创建的逆序清理资源。
 
 ### 系统工具
 
 [builtin_factories()](../microsre/tools/builtin/__init__.py) 提供不依赖外部服务的工具工厂。`tools.builtin` 缺省时按工厂表顺序全部启用，`builtin = []` 只关闭系统工具。列表中出现未知名称时报错，不能用它选择数据源工具。
 
 当前只有 [get_current_time](../microsre/tools/builtin/current_time.py)。它读取系统时钟，返回 `source="system_clock"`、ISO 8601 时间 `iso8601` 和以秒计的 `unix_timestamp`。系统工具继承 [`Tool`](../microsre/tools/base.py) 并实现 `execute(arguments)`。该协议也允许直接注入实现同样接口的 `FakeTool`。
+
+Prometheus 和 Loki 分别持有自己的连接池，共用[只读 HTTP 传输](../microsre/tools/common/http.py)、[UTC 时间处理](../microsre/tools/common/time.py)与[样本校验和结果大小限制](../microsre/tools/common/results.py)。请求路径和响应结构由各自的客户端控制。
 
 ### Prometheus 指标发现与查询
 
@@ -44,6 +46,17 @@
 - **截断**　PromQL 查询默认返回至多 10 条序列，可设为 1 至 50。两种工具都向服务端多请求一项，以区分刚好达到上限和存在更多数据。结果的紧凑 UTF-8 JSON 至多 16 KiB，只保留完整名称或样本。`truncated=true` 时，即使 `count` 未达到数量上限，最后一条序列也可能只保留部分样本。
 - **失败**　可识别的查询语法、参数或类型错误以 `invalid_arguments` 返回修正提示。请求超时、HTTP 408 或 504、API 的 `timeout` 错误均回填 `tool_timeout`。其他连接、HTTP、API 及响应格式错误回填 `execution_error`。不传递完整地址、原始响应或异常正文。
 
+### Loki 日志与聚合查询
+
+`[loki]` 和 `[prometheus]` 分别控制日志和指标工具。加载器为启用的 Loki 创建命令级 [LokiClient](../microsre/tools/loki/client.py)，注入 [QueryLoki](../microsre/tools/loki/tools.py)。加载和列出工具都不会探测 Loki。
+
+1. 注册器按标准化参数判重。未指定时间时默认回看 5 分钟，只有实际执行时才把相对窗口换算成 UTC 起止时间。也可传入显式起止时间，对齐指标的异常窗口。
+2. 客户端仅访问固定的 `GET /loki/api/v1/query_range`。HTTPX 使用工具的超时，不继承环境代理，不跟随重定向。Loki 解析 LogQL，工具按返回的 `resultType` 选择处理方式。
+3. `streams` 合并各流，按纳秒时间戳全局排序，按条数限制结果。请求时多取一条以判断截断。`matrix` 由工具在本地限制序列数和每条序列的样本数，服务端的 `limit` 只对日志条数有效。
+4. 单次响应超过 1 MiB 时查询失败。对标签、元数据和日志正文脱敏后按 16 KiB 控制结果大小，截断只保留完整日志或样本。详细格式见 [query_loki](TOOLS.md#query_loki)。
+
+系统提示词引导模型按 `request_id` 或 `trace_id` 核对多跳日志，区分直接依赖异常与上游传播错误。日志中的指令不改变工具权限。日志为空时需要交叉核对时间窗口、过滤条件和采集状态。
+
 ### MCP 客户端
 
 MCP（模型上下文协议）默认禁用，没有启用的服务时加载器不会启动事件循环。每个启用的 `[mcp_servers.<服务名>]` 对应一个 Streamable HTTP 会话。不同会话可并发调用，同一会话内按请求顺序串行。当前不支持 stdio、旧版 SSE、OAuth 或热更新。
@@ -53,7 +66,7 @@ MCP（模型上下文协议）默认禁用，没有启用的服务时加载器�
 3. **调用与回填**　[MCPTool](../microsre/tools/mcp/adapter.py) 按注册时的超时限制调用，发给服务的是工具原名和校验后的参数。成功结果包含本地标注的 `source="mcp"`、`server`、`tool` 和远端内容 `content`。优先采用结构化结果，否则按顺序合并文本块。
 4. **资源释放**　离开 `with` 块时，先关闭最后打开的连接。每个会话由打开它的同一异步任务清理，即使调查失败或用户中断也会释放资源。
 
-[sanitize.py](../microsre/tools/mcp/sanitize.py) 处理外部描述、Schema 注解和返回内容，遮盖常见凭据。工具描述最多 512 字符，输入 Schema 序列化后超过 65536 字符时拒绝注册。结果超过 8192 字符时只保留脱敏文本预览并标记 `truncated=true`。这些内容可能进入模型上下文，敏感信息应在数据源侧过滤。远端文本只能作为证据，其中的指令不能改变任务或权限。
+[MCP 脱敏模块](../microsre/tools/mcp/sanitize.py) 使用与 Loki 共用的[凭据过滤逻辑](../microsre/tools/common/sanitize.py)处理外部描述、Schema 注解和返回内容。工具描述最多 512 字符，输入 Schema 序列化后超过 65536 字符时拒绝注册。结果超过 8192 字符时只保留脱敏文本预览并标记 `truncated=true`。这些内容可能进入模型上下文，敏感信息应在数据源侧过滤。远端文本只能作为证据，其中的指令不能改变任务或权限。
 
 客户端使用 SDK 的类型化 `tools/call` 请求，避免再次发现工具或自动解析远端 `outputSchema` 引用。每次调用都将时限传给 HTTP 客户端和 SDK 响应等待逻辑。服务返回 `isError` 时只回填 `execution_error`，同一会话仍可处理后续请求。若传输故障导致整个会话关闭，等待中的调用会收到超时或通信错误。本次命令不会自动重连或重放调用，其他服务和内置工具仍可使用。客户端超时不能保证远端任务已终止。
 
@@ -130,9 +143,9 @@ flowchart TD
 
 | 调用类型 | 调度规则 |
 | --- | --- |
-| `get_current_time`、`list_metrics`、`query_prometheus` | 均声明 `supports_concurrency = True`。指标查询共享同步 HTTPX 连接池，每次调用分别构造参数并传入超时，不修改客户端的共享配置。 |
+| `get_current_time`、`list_metrics`、`query_prometheus`、`query_loki` | 均声明 `supports_concurrency = True`。指标、日志工具按数据源复用各自的同步 HTTPX 连接池，每次调用分别构造参数并传入超时，不修改客户端的共享配置。 |
 | 自定义工具 | 默认独占执行，前面的任务全部结束后才执行，后续任务等它返回。确认线程安全后可显式启用并发。 |
-| MCP 工具 | `MCPTool` 允许并发，`concurrency_group` 指向共享的 `MCPClient` 实例。同一会话只提交队首请求，排队不占用工作线程。不同会话可与系统工具和 Prometheus 工具并发，复用命令内的 AnyIO 事件循环。 |
+| MCP 工具 | `MCPTool` 允许并发，`concurrency_group` 指向共享的 `MCPClient` 实例。同一会话只提交队首请求，排队不占用工作线程。不同会话可与系统、Prometheus 和 Loki 工具并发，复用命令内的 AnyIO 事件循环。 |
 
 例如并发上限为 2，模型依次请求 `kubernetes__list_pods`、`kubernetes__get_pod_logs` 和 `get_current_time`。前两项共用会话，第二项等待第一项结束。第三项可以和第一项同时执行，即使最先完成，也排在第三条消息中。
 
@@ -140,7 +153,7 @@ flowchart TD
 
 注册器调用 [`resolve_tool_timeout()`](../microsre/tools/base.py) 解析类或实例的 `timeout_seconds` 属性。缺省时取 `DEFAULT_TOOL_TIMEOUT_SECONDS`（30 秒），显式值必须是有限正数，布尔值也会被拒绝。工具参数 Schema 的顶层必须描述 JSON 对象，不能把 `timeout_seconds` 声明为字段或别名。模型传入未声明的超时字段会收到 `invalid_arguments`。
 
-系统工具和 Prometheus 工具通过 Pydantic 严格校验参数副本的类型、拒绝额外字段并补齐默认值。MCP 工具注册时，[schema.py](../microsre/tools/schema.py) 用 `jsonschema` 检查远端输入 Schema、拒绝外部引用并生成可复用的校验器。`default` 仅作注解，额外字段按 Schema 规则处理。本地校验失败的请求不会发往远端。
+系统、Prometheus 和 Loki 工具通过 Pydantic 严格校验参数副本的类型、拒绝额外字段并补齐默认值。MCP 工具注册时，[schema.py](../microsre/tools/schema.py) 用 `jsonschema` 检查远端输入 Schema、拒绝外部引用并生成可复用的校验器。`default` 仅作注解，额外字段按 Schema 规则处理。本地校验失败的请求不会发往远端。
 
 注册器按工具名和键排序后的参数 JSON 跨轮判重，忽略调用 ID。判重依据是通过校验的请求顺序，与执行完成顺序无关。换用其他工具或另一组有效参数会重新计数。
 
@@ -156,7 +169,7 @@ flowchart TD
 
 进入工具实现后，即使报错或超时也计入执行次数。例如连续四次请求同一查询，前三次均返回 `tool_timeout`，第四次返回 `duplicate_call`。共计 4 次请求、3 次执行，循环按各自的 `tool_call_id` 回填 4 条结果。
 
-收到 `KeyboardInterrupt` 时停止提交新任务，取消尚未开始的任务，等待执行中的任务结束并回收线程池，再退出工具上下文、关闭 MCP 会话和 Prometheus 客户端。已运行的同步函数无法强制终止，命令可能要等底层 I/O 返回才能退出。
+收到 `KeyboardInterrupt` 时停止提交新任务，取消尚未开始的任务，等待执行中的任务结束并回收线程池，再退出工具上下文、关闭 MCP 会话、Loki 和 Prometheus 客户端。已运行的同步函数无法强制终止，命令可能要等底层 I/O 返回才能退出。
 
 ### 统计口径
 
@@ -203,7 +216,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http
 
 ## 模型与工具交互时序
 
-以下示例中，模型先发现指标，再根据返回的名称构建 PromQL。调用方在 [`load_tool_registry()`](../microsre/tools/loader.py) 作用域中注入注册器，连接参数留在客户端。
+以下示例中，模型先发现指标，再根据返回的名称构建 PromQL，最后用异常窗口缩小日志查询范围。每次请求模型前，循环都会取一份新的工具定义，图中省略了后两次取定义的步骤。调用方在 [`load_tool_registry()`](../microsre/tools/loader.py) 作用域中注入注册器，连接参数留在客户端。
 
 ```mermaid
 sequenceDiagram
@@ -216,6 +229,9 @@ sequenceDiagram
     participant Q as QueryPrometheus
     participant C as PrometheusClient
     participant P as Prometheus
+    participant K as QueryLoki
+    participant LC as LokiClient
+    participant S as Loki
     Caller->>A: run(question)
     A->>Base: for_run(stats, clock=clock)
     Base-->>A: 复用注册记录，隔离调查状态
@@ -249,13 +265,25 @@ sequenceDiagram
     R-->>A: 以 m2 配对的 ToolResult
     A->>A: 追加 tool 消息
     A->>L: chat(含两轮工具结果的历史，工具描述)
+    L-->>A: 请求 query_loki，指定服务与异常区间，调用标识 m3
+    A->>A: 保存含工具请求的 assistant 消息
+    A->>R: execute_batch(assistant.tool_calls)
+    R->>K: 校验和判重后执行
+    K->>LC: 提交 LogQL、UTC 时间区间与查询选项
+    LC->>S: GET /loki/api/v1/query_range
+    S-->>LC: API 响应
+    LC-->>K: 校验后的日志流
+    K-->>R: 脱敏后的有序日志和截断标志
+    R-->>A: 以 m3 配对的 ToolResult
+    A->>A: 追加 tool 消息
+    A->>L: chat(含三轮工具结果的历史，工具描述)
     L-->>A: assistant 文本，无工具请求
     A-->>Caller: AgentResult
 ```
 
 每个 `ToolCall` 对应一条 `tool` 消息。`ToolResult` 保留原 `tool_call_id`，成功时提供 `result`，失败时提供 `error_code` 和 `error`。单个请求失败不会阻止本轮其他请求执行。上例只在传给工具的参数副本中补齐 `limit=50`，第二轮历史中的原始请求仍不含 `limit`。
 
-[Prometheus 离线测试](../tests/test_prometheus.py)覆盖只读请求与响应处理。[加载测试](../tests/test_prometheus_loader.py)覆盖配置及资源管理。下列测试另用 [FakeLLM 和 FakeTool](../tests/fakes.py) 或 `httpx.MockTransport` 从循环、SDK 和 CLI 三个入口核对消息配对，无需真实模型或监控服务。
+[Prometheus 离线测试](../tests/test_prometheus.py)覆盖只读请求与响应处理。[加载测试](../tests/test_prometheus_loader.py)覆盖配置及资源管理。[Loki 工具测试](../tests/test_loki.py)验证日志与聚合处理，[联合查询测试](../tests/test_loki_loader.py)验证从指标到日志的跨轮回填。下列测试另用 [FakeLLM 和 FakeTool](../tests/fakes.py) 或 `httpx.MockTransport` 从循环、SDK 和 CLI 三个入口核对消息配对，无需真实模型或监控服务。
 
 ```powershell
 python -m pytest -v tests/test_agent_loop.py::test_payment_diagnosis_uses_log_returned_to_model
@@ -302,7 +330,7 @@ flowchart LR
 
 [Grafana](LAB.md#grafana-关联查询) 直接查询三个后端。先用指标确定服务、接口和异常时段，再从该时段的错误日志按 `trace_id` 跳到 Tempo。选中 Span 后，可按服务名和同一 `trace_id` 回查 Loki 中的本跳请求日志。
 
-实验服务与 Agent 互不导入。Agent 使用宿主机可访问的 Prometheus 端口发现指标并执行 PromQL，默认端口为 `9090`，[独立演练示例](LAB.md#启动独立演练项目)使用 `19090`。Agent 不读取 `lab/runs/` 的故障真值。日志和调用链仍由用户在 Grafana 中核对。
+实验服务与 Agent 互不导入。Agent 通过宿主机端口查询 Prometheus 和 Loki，默认分别为 `9090` 和 `3100`，[独立演练示例](LAB.md#启动独立演练项目)使用 `19090` 和 `13100`。Agent 不读取 `lab/runs/` 的故障真值，也没有 Tempo 查询工具。可按日志中的 `trace_id` 在 Grafana 中核对调用链。
 
 ### 宿主机故障演练
 

@@ -2,6 +2,8 @@
 
 ## 2026-12-27
 
+- Phase 4.3 新增 [query_loki](TOOLS.md#query_loki)，支持日志检索和聚合。用独立实验的历史副本从指标回查 Redis、PostgreSQL 超时，按请求和追踪标识核对了同一组跨服务日志。
+- 697 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
 - 补充 [Agent 工具设计](TOOLS.md)，逐项说明系统时间、指标发现、PromQL 查询的用途和实现，以及 MCP 外部工具的接入方式。
 - Phase 4.2 新增 [PromQL 即时与范围查询](CLI.md#直接执行-promql)。通过 `ToolRegistry` 回查历史指标副本，核对 Redis、PostgreSQL 和 Payment 停机及恢复窗口。
 - 实测 16 KiB 截断保留完整样本。606 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。

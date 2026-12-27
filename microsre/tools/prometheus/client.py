@@ -1,17 +1,12 @@
 """限定只读端点、响应大小和错误边界的同步 Prometheus 客户端。"""
 
 import json
-import math
 import re
-from types import TracebackType
-from typing import Any, Literal, Self
-
-import httpx
+from typing import Any, Literal
 
 from microsre.tools.base import ToolArgumentError
-
-_MAX_RESPONSE_BYTES = 1024 * 1024
-_NUMBER = re.compile(r"NaN|[+-]?Inf|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+from microsre.tools.common.http import ReadOnlyClient
+from microsre.tools.common.results import valid_labels, valid_matrix_series, valid_sample
 
 
 class PrometheusHTTPError(RuntimeError):
@@ -53,50 +48,23 @@ def _check_api_error(payload: dict[str, Any], *, promql: bool) -> None:
     raise PrometheusAPIError
 
 
-def _read_response(response: httpx.Response, *, promql: bool) -> dict[str, Any]:
-    """按实际读取字节数限制响应，不回显远端错误正文或请求地址。"""
-    if response.status_code in (408, 504):
-        raise TimeoutError
-    if response.is_redirect:
-        raise PrometheusHTTPError
-    # 请求只接受未压缩的 JSON，避免解压缩后才发现数据量超限。
-    if response.headers.get("content-encoding", "identity").lower() != "identity":
-        raise PrometheusResponseError
-    body = bytearray()
-    for chunk in response.iter_bytes():
-        if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
-            raise PrometheusResponseError
-        body.extend(chunk)
-
+def _read_response(status: int, body: bytes, *, promql: bool) -> dict[str, Any]:
+    """从 JSON 和 HTTP 状态分别识别 API 错误和传输错误。"""
     try:
         payload = json.loads(body.decode("utf-8"))
     except (ValueError, RecursionError):
-        if not response.is_success:
+        if not 200 <= status < 300:
             raise PrometheusHTTPError from None
         raise PrometheusResponseError from None
 
     # API 错误也可能随非 2xx 状态返回，例如查询超时对应的 503。
     if isinstance(payload, dict) and payload.get("status") == "error":
         _check_api_error(payload, promql=promql)
-    if not response.is_success:
+    if not 200 <= status < 300:
         raise PrometheusHTTPError
     if not isinstance(payload, dict) or payload.get("status") != "success":
         raise PrometheusResponseError
     return payload
-
-
-def _check_sample(sample: object, *, text: bool = False) -> None:
-    """校验时间戳与样本对，数值始终保留原始字符串，包含 NaN 和正负无穷。"""
-    if not isinstance(sample, list) or len(sample) != 2:
-        raise PrometheusResponseError
-    timestamp, value = sample
-    if (
-        type(timestamp) not in (int, float)
-        or not math.isfinite(timestamp)
-        or not isinstance(value, str)
-        or (not text and not _NUMBER.fullmatch(value))
-    ):
-        raise PrometheusResponseError
 
 
 def _query_data(payload: dict[str, Any]) -> dict[str, Any]:
@@ -106,58 +74,32 @@ def _query_data(payload: dict[str, Any]) -> dict[str, Any]:
         raise PrometheusResponseError
     kind, result = data.get("resultType"), data["result"]
     if kind in ("scalar", "string"):
-        _check_sample(result, text=kind == "string")
+        if not valid_sample(result, text=kind == "string"):
+            raise PrometheusResponseError
     elif kind in ("vector", "matrix"):
-        key = "value" if kind == "vector" else "values"
         for series in result:
             if not isinstance(series, dict):
                 raise PrometheusResponseError
             if "histogram" in series or "histograms" in series:
                 raise UnsupportedPrometheusResult
-            labels = series.get("metric")
-            if (
-                set(series) != {"metric", key}
-                or not isinstance(labels, dict)
-                or not all(isinstance(v, str) for v in labels.values())
-                or not isinstance(series[key], list)
+            if kind == "matrix":
+                if not valid_matrix_series(series):
+                    raise PrometheusResponseError
+            elif (
+                series.keys() != {"metric", "value"}
+                or not valid_labels(series["metric"])
+                or not valid_sample(series["value"])
             ):
                 raise PrometheusResponseError
-            if kind == "vector":
-                _check_sample(series[key])
-            else:
-                for point in series[key]:
-                    _check_sample(point)
     else:
         raise UnsupportedPrometheusResult
     return data
 
 
-class PrometheusClient:
+class PrometheusClient(ReadOnlyClient):
     """一次工具加载共用一个连接池，查询参数和超时均按请求传入。"""
 
-    def __init__(self, url: str, *, transport: httpx.BaseTransport | None = None) -> None:
-        """只初始化连接池，测试可注入离线传输层。"""
-        self._http = httpx.Client(
-            base_url=url,
-            follow_redirects=False,
-            trust_env=False,
-            headers={"Accept": "application/json", "Accept-Encoding": "identity"},
-            transport=transport,
-        )
-
-    def __enter__(self) -> Self:
-        """进入命令作用域，无需检查服务连通性。"""
-        self._http.__enter__()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        """在工具执行结束后关闭本次命令的连接池。"""
-        self._http.__exit__(exc_type, exc, traceback)
+    response_error = PrometheusResponseError
 
     def _get(
         self,
@@ -170,17 +112,8 @@ class PrometheusClient:
         if promql:
             # Prometheus 的 timeout 和 step 均可使用以秒为单位的数值。
             params["timeout"] = str(timeout_seconds)
-        try:
-            with self._http.stream(
-                "GET", f"api/v1/{endpoint}", params=params, timeout=timeout_seconds
-            ) as response:
-                return _read_response(response, promql=promql)
-        except httpx.TimeoutException:
-            raise TimeoutError from None
-        except (httpx.DecodingError, httpx.RemoteProtocolError):
-            raise PrometheusResponseError from None
-        except httpx.RequestError:
-            raise ConnectionError from None
+        status, body = self._request(f"api/v1/{endpoint}", params, timeout_seconds)
+        return _read_response(status, body, promql=promql)
 
     def list_metrics(self, *, prefix: str, limit: int, timeout_seconds: float) -> list[str]:
         """仅查询指标名称，保留部署在反向代理路径下的基础地址。"""

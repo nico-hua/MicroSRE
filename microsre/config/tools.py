@@ -16,8 +16,8 @@ class ToolConfigurationError(ValueError):
     """工具配置无法读取、结构非法或名称不可用。"""
 
 
-class PrometheusSettings(BaseModel, extra="forbid", strict=True, hide_input_in_errors=True):
-    """只有显式启用并提供合法地址时才装配指标工具。"""
+class _HTTPSourceSettings(BaseModel, extra="forbid", strict=True, hide_input_in_errors=True):
+    """只读 HTTP 数据源共用启用开关和地址约束。"""
 
     enabled: bool = False
     url: str = Field(default="", repr=False)
@@ -29,8 +29,16 @@ class PrometheusSettings(BaseModel, extra="forbid", strict=True, hide_input_in_e
             address = _validate_server_url(self.url)
             # 拒绝主机名中经过编码的分隔符，保留代理路径中的合法百分号编码。
             if "%" in address.host:
-                raise ValueError("Prometheus 主机名不能包含百分号编码")
+                raise ValueError("数据源主机名不能包含百分号编码")
         return self
+
+
+class PrometheusSettings(_HTTPSourceSettings):
+    """Prometheus 指标发现和 PromQL 查询共用的端点。"""
+
+
+class LokiSettings(_HTTPSourceSettings):
+    """Loki 日志与聚合查询使用的端点。"""
 
 
 class MCPServerSettings(BaseModel, extra="forbid", strict=True, hide_input_in_errors=True):
@@ -52,6 +60,7 @@ class ToolSettings(_ToolsTable):
     """提供系统工具选择、独立数据源和按声明顺序加载的 MCP 服务。"""
 
     prometheus: PrometheusSettings = Field(default_factory=PrometheusSettings)
+    loki: LokiSettings = Field(default_factory=LokiSettings)
     mcp_servers: dict[str, MCPServerSettings] = Field(default_factory=dict)
 
 
@@ -60,6 +69,7 @@ class _ToolsFile(BaseModel, extra="forbid", strict=True, hide_input_in_errors=Tr
 
     tools: _ToolsTable = Field(default_factory=_ToolsTable)
     prometheus: PrometheusSettings = Field(default_factory=PrometheusSettings)
+    loki: LokiSettings = Field(default_factory=LokiSettings)
     mcp_servers: dict[str, MCPServerSettings] = Field(default_factory=dict)
 
 
@@ -130,9 +140,9 @@ def load_tool_settings() -> ToolSettings:
             raise ToolConfigurationError(
                 "tools.toml 的 tools.max_concurrency 必须是正整数。"
             ) from None
-        if location[0] == "prometheus":
+        if location[0] in ("prometheus", "loki"):
             raise ToolConfigurationError(
-                "tools.toml 的 [prometheus] 仅支持布尔值 enabled 和字符串 url。"
+                f"tools.toml 的 [{location[0]}] 仅支持布尔值 enabled 和字符串 url。"
                 "启用时须填写不含凭据、查询串或片段的 HTTP(S) 地址。"
             ) from None
         if location[0] == "mcp_servers":
@@ -141,7 +151,7 @@ def load_tool_settings() -> ToolSettings:
                 "字符串 url 和字符串数组 allowed_tools。"
             ) from None
         raise ToolConfigurationError(
-            "tools.toml 仅支持 [tools]、[prometheus] 和 [mcp_servers.服务名]。"
+            "tools.toml 仅支持 [tools]、[prometheus]、[loki] 和 [mcp_servers.服务名]。"
             "请检查 tools.builtin 字符串数组和 tools.max_concurrency 正整数。"
         ) from None
 
@@ -158,5 +168,6 @@ def load_tool_settings() -> ToolSettings:
         builtin=settings.tools.builtin,
         max_concurrency=settings.tools.max_concurrency,
         prometheus=settings.prometheus,
+        loki=settings.loki,
         mcp_servers=settings.mcp_servers,
     )

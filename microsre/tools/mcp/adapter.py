@@ -6,8 +6,9 @@ from mcp import types
 from pydantic import JsonValue
 
 from microsre.tools.base import DEFAULT_TOOL_TIMEOUT_SECONDS, Tool
+from microsre.tools.common.sanitize import clean_text
 from microsre.tools.mcp.client import MCPClient
-from microsre.tools.mcp.sanitize import clean_text, safe_content, safe_schema
+from microsre.tools.mcp.sanitize import safe_content, safe_schema
 
 
 class MCPTool(Tool):

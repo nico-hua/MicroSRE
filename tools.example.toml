@@ -10,6 +10,11 @@ builtin = ["get_current_time"]
 enabled = false
 url = "http://127.0.0.1:9090"
 
+# 启用后注册 query_loki。实验默认端口为 3100，独立演练示例为 13100。
+[loki]
+enabled = false
+url = "http://127.0.0.1:3100"
+
 # 启用前确认服务可信，并填写非空的只读工具白名单，使用精确的原始工具名。
 [mcp_servers.example]
 enabled = false

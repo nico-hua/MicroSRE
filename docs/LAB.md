@@ -1,6 +1,6 @@
 # 微服务实验环境设计
 
-结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。用[本机流量工具](#本机流量工具)产生请求，在 [Grafana](#grafana-关联查询) 中从 Prometheus 的错误率和延迟找到异常时段，再从 Loki 的错误日志进入 Tempo，定位单笔结账失败的环节。Payment 不扣款，实验无需模型。实验服务与 Agent 互不导入，Agent 可通过 [Prometheus](#prometheus-监控) 发现指标名并查询样本。
+结账请求超时，能否再提交一次？[lab/](../lab/) 用三个 FastAPI 服务、PostgreSQL 和 Redis 演示订单落库、模拟支付与故障恢复。用[本机流量工具](#本机流量工具)产生请求，在 [Grafana](#grafana-关联查询) 中从 Prometheus 的错误率和延迟找到异常时段，再从 Loki 的错误日志进入 Tempo，定位单笔结账失败的环节。Payment 不扣款，实验无需模型。实验服务与 Agent 互不导入，Agent 可通过 [Prometheus](#prometheus-监控) 发现指标名、查询样本，再用 [Loki](#从指标回查日志) 关联业务日志。
 
 ## 启动与数据保留
 
@@ -334,6 +334,25 @@ Compose 默认开启日志导出。启动前设置 `$env:LAB_LOGS_ENABLED = 'fal
 ```
 
 `dependency_timeout` 表示直接依赖超时，`dependency_unavailable` 表示访问依赖失败。`downstream_timeout` 可能是本跳 HTTP 超时，也可能是下游返回了 504。沿同一请求检查 `downstream_status`、下一跳日志和存储 Span。即使 Order 日志有 `dependency="postgresql"`，若错误码是 `downstream_error`，也不能据此判断 PostgreSQL 故障。
+
+### 从指标回查日志
+
+可直接用 [ToolRegistry 查询示例](CLI.md#直接执行-logql)验证，无需模型。在宿主机当前目录的 `tools.toml` 中启用 `[prometheus]` 和 `[loki]`，两者必须指向同一实验项目。默认分别使用 `http://127.0.0.1:9090` 和 `http://127.0.0.1:3100`，[独立演练示例](#启动独立演练项目)分别使用 `19090` 和 `13100`。
+
+1. 先用 [`query_prometheus`](CLI.md#直接执行-promql) 执行[接口 5xx 错误率和依赖错误频率查询](#近-30-秒的-promql)，从返回标签和样本找出异常服务及时间段。将该区间的 UTC 起止时间传给 `query_loki` 的 `start`、`end`，两端留出请求传播时间。
+2. 用上面的结账查询选一笔成功请求，再用下式寻找同一窗口中的失败请求。若没有 5xx，先核对窗口与指标，不要把没有错误样本当作已验证故障。
+
+   ```logql
+   {service_name="gateway"} | json route="route", status="status_code" | route="/checkout" | status >= 500 | __error__=""
+   ```
+
+3. 从返回的 `data` 中选取一条记录，复制 `line.request_id`，代入上面的 `rid` 查询。若同条日志带有 `line.trace_id`，再单独执行 `tid` 查询。比较两次关联的服务、错误码和时间，确认有无截断。仅从查询结果获取标识，不把演练报告或故障目标交给 Agent。
+4. 正常的新结账通常有 Gateway、Order、Payment 三跳，查单只有 Gateway、Order。Redis 不可用时检查 Payment 是否报告直接依赖错误，再核对 Order 与 Gateway 的传播错误。服务缺失、提前返回、日志丢失或已支付订单重放都可能减少跳数。需要核对实际调用时，保留 `trace_id`，在 [Grafana](#grafana-关联查询) 中查看 Tempo。
+5. 要对照错误日志数量，运行下式并设置 `step_seconds=30`。每个聚合点统计该服务前 30 秒的 5xx 日志条数。一笔失败可能在多跳各记一条，跨服务相加会重复计算业务请求。
+
+```logql
+sum by (service_name) (count_over_time({service_name=~"gateway|order|payment"} | json status="status_code" | status >= 500 | __error__="" [30s]))
+```
 
 ## Grafana 关联查询
 

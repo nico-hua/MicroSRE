@@ -7,6 +7,8 @@ from contextlib import ExitStack, contextmanager
 from microsre.config.tools import MCPServerSettings, ToolConfigurationError, load_tool_settings
 from microsre.tools.base import Tool
 from microsre.tools.builtin import builtin_factories
+from microsre.tools.loki.client import LokiClient
+from microsre.tools.loki.tools import QueryLoki
 from microsre.tools.mcp.adapter import MCPTool
 from microsre.tools.mcp.client import MCPClient, mcp_connections
 from microsre.tools.prometheus.client import PrometheusClient
@@ -87,6 +89,13 @@ def load_tool_registry() -> Iterator[ToolRegistry]:
                 registry.register(QueryPrometheus(client))
             except Exception:
                 raise ToolLoadError("Prometheus 客户端或指标工具初始化失败。") from None
+
+        if settings.loki.enabled:
+            try:
+                loki = stack.enter_context(LokiClient(settings.loki.url))
+                registry.register(QueryLoki(loki))
+            except Exception:
+                raise ToolLoadError("Loki 客户端或日志工具初始化失败。") from None
 
         enabled = [(name, cfg) for name, cfg in settings.mcp_servers.items() if cfg.enabled]
         if enabled:

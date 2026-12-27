@@ -1,16 +1,17 @@
 # Agent 工具设计
 
-MicroSRE 自带 **3 个只读工具**。默认可以查询系统时间。启用 Prometheus 后，Agent 还可以发现指标名、查询指标值和回看历史变化。
+MicroSRE 自带 **4 个只读工具**。默认可以查询系统时间。启用 Prometheus 后可发现指标名和查询指标值，启用 Loki 后可检索日志和统计日志数量。两个数据源可独立使用。
 
 | 工具 | 适合回答的问题 | 数据来源 | 何时可用 |
 | --- | --- | --- | --- |
 | [`get_current_time`](#get_current_time) | 现在是几点？如何确定要回查的截止时间？ | 运行 Agent 的主机时钟 | 默认启用 |
 | [`list_metrics`](#list_metrics) | 这个环境有哪些 HTTP 请求指标？ | Prometheus 指标名称索引 | 启用 Prometheus |
 | [`query_prometheus`](#query_prometheus) | 当前抓取是否正常？过去 5 分钟结账接口的 QPS 如何变化？ | Prometheus 时间序列 | 启用 Prometheus |
+| [`query_loki`](#query_loki) | 哪一跳先报错？同一请求经过了哪些服务？每分钟有多少条错误日志？ | Loki 日志流和聚合结果 | 启用 Loki |
 
-还可以通过 [MCP 接入外部工具](#mcp-外部工具)。在当前工作目录运行 `python -m microsre tools list` 可查看实际启用的工具。该命令无需模型配置，不请求 Prometheus，但会连接已启用的 MCP 服务发现工具。
+还可以通过 [MCP 接入外部工具](#mcp-外部工具)。在当前工作目录运行 `python -m microsre tools list` 可查看实际启用的工具。该命令无需模型配置，不请求 Prometheus 或 Loki，但会连接已启用的 MCP 服务发现工具。
 
-下文的输入是模型提交的 `arguments`，输出是工具成功时的 `result`。时间、指标和样本均用示例值说明格式。
+下文的输入是模型提交的 `arguments`，输出是工具成功时的 `result`。时间、指标、日志和样本均用示例值说明格式。
 
 ## get_current_time
 
@@ -131,7 +132,7 @@ MicroSRE 自带 **3 个只读工具**。默认可以查询系统时间。启用 
 1. [`QueryPrometheusParams`](../microsre/tools/prometheus/tools.py) 在发送请求前检查时间组合和计算点数。每条序列最多计算 300 点，点数为 `向下取整(跨度秒数 / 步长秒数) + 1`。例如 25 分钟按 5 秒计算会得到 301 点，需增大步长或缩短区间。
 2. `QueryPrometheus.execute_with_timeout()` 在实际执行时读取时钟，解析当前时刻或相对窗口。只查最近 5 分钟时直接传 `window_minutes=5` 即可，无需额外调用时间工具。
 3. [`PrometheusClient`](../microsre/tools/prometheus/client.py) 根据模式调用对应接口。HTTPX 编码表达式，Prometheus 负责解析和求值。工具超时同时传给 HTTPX 和服务端的 `timeout` 参数。
-4. 客户端的 `_query_data()` 按响应中的 `resultType` 校验标签、时间戳和样本。`_query_result()` 记录实际查询时间，按序列数和字节数裁剪。即使只保留矩阵中的部分样本，每个时间戳和值仍完整配对。
+4. 客户端的 `_query_data()` 按响应中的 `resultType` 校验标签、时间戳和样本。工具将实际查询时间一并交给 [`bounded_result()`](../microsre/tools/common/results.py)，按序列数和字节数裁剪。即使只保留矩阵中的部分样本，每个时间戳和值仍完整配对。
 
 | `result_type` | `data` 中的内容 |
 | --- | --- |
@@ -150,6 +151,96 @@ MicroSRE 自带 **3 个只读工具**。默认可以查询系统时间。启用 
 - 成功、未截断且 `count=0` 表示本次没有匹配数据。检查指标名、标签和时间范围。
 - `status="error"` 表示本次查询失败。可识别的 PromQL 语法或类型问题会返回 `invalid_arguments` 和修正提示，超时返回 `tool_timeout`。工具不会自动重试。
 
+## query_loki
+
+**用 LogQL 检索日志或统计日志数量。** LogQL 是 Loki 的查询语言。发现指标异常后，可以把异常时段传给此工具，先找一笔失败请求，再按日志中的 `request_id` 或 `trace_id` 回查其他服务。只启用 Loki 时，也能直接从日志开始调查。
+
+| 参数 | 默认值 | 约束与用途 |
+| --- | --- | --- |
+| `query` | 必填 | 非空 LogQL，最多 4096 个字符。 |
+| `window_minutes` | 未指定时间时取 5 | 回看最近 1 至 60 分钟，整数。以工具实际执行时刻为终点。 |
+| `start`、`end` | 省略 | 成对提供带时区的 RFC3339 时间，起点早于终点，跨度最多 60 分钟。与相对窗口互斥。 |
+| `limit` | `20` | 整数 1 至 100。日志查询限制所有流的总条数，聚合查询限制序列数。 |
+| `direction` | `backward` | 日志按时间从新到旧排列，`forward` 从旧到新。 |
+| `step_seconds` | `15` | 聚合查询的求值间隔，整数秒，最小 5。不会按此间隔抽取原始日志。 |
+
+### 示例一　查找一次失败请求
+
+下例查询 Payment 服务某个 30 秒区间内的服务端错误。时间和样本仅用于展示格式。实验环境将服务名放在 `service_name` 标签中，状态码在 JSON 正文中。LogQL 的 `| json` 让 Loki 在服务端按字段过滤。
+
+```json
+{
+  "query": "{service_name=\"payment\"} | json status=\"status_code\" | status >= 500",
+  "start": "2026-01-01T00:00:00Z",
+  "end": "2026-01-01T00:00:30Z",
+  "limit": 5
+}
+```
+
+```json
+{
+  "source": "loki",
+  "result_type": "streams",
+  "start": "2026-01-01T00:00:00Z",
+  "end": "2026-01-01T00:00:30Z",
+  "data": [
+    {
+      "timestamp_ns": "1767225610123456789",
+      "labels": {"service_name": "payment", "status": "503"},
+      "line": {
+        "status_code": 503,
+        "dependency": "redis",
+        "error_code": "dependency_unavailable",
+        "request_id": "checkout-42",
+        "trace_id": "0123456789abcdef0123456789abcdef"
+      }
+    }
+  ],
+  "count": 1,
+  "truncated": false
+}
+```
+
+`timestamp_ns` 是十进制字符串，保留 Unix 纳秒精度。`line` 对 JSON 对象日志保留字段，对普通日志保留文本。若日志附带结构化元数据，返回的 `metadata` 保存这些字段。上例的 `dependency_unavailable` 是 Payment 访问依赖失败的直接证据。要判断是否影响了上游，按同一请求标识[关联 Gateway 和 Order 的日志](LAB.md#logql-示例)。
+
+### 示例二　按服务统计错误日志
+
+```json
+{
+  "query": "sum by (service_name) (count_over_time({service_name=\"payment\"} | json status=\"status_code\" | status >= 500 | __error__=\"\" [30s]))",
+  "start": "2026-01-01T00:00:00Z",
+  "end": "2026-01-01T00:00:30Z",
+  "step_seconds": 15
+}
+```
+
+```json
+{
+  "source": "loki",
+  "result_type": "matrix",
+  "start": "2026-01-01T00:00:00Z",
+  "end": "2026-01-01T00:00:30Z",
+  "data": [
+    {
+      "metric": {"service_name": "payment"},
+      "values": [[1767225615, "1"], [1767225630, "1"]]
+    }
+  ],
+  "count": 1,
+  "truncated": false
+}
+```
+
+`__error__=""` 排除解析或转换失败的行。每隔 15 秒回看 30 秒，上例中同一条错误日志落在两个窗口内，不能把两个点相加当作独立故障次数。`count` 表示返回的序列数，样本对为 `[Unix 秒时间戳, 数值字符串]`。
+
+### Loki 查询如何实现
+
+1. [`QueryLokiParams` 和 `QueryLoki`](../microsre/tools/loki/tools.py) 校验参数并确定 UTC 时间区间。[`LokiClient`](../microsre/tools/loki/client.py) 只请求 `GET /loki/api/v1/query_range`，由 Loki 解析 LogQL。工具依据实际的 `resultType` 处理数据。
+2. 对 `streams`，向服务端多请求一条以判断是否截断，将多个流合并后按纳秒时间戳全局排序，再取前 `limit` 条。对 `matrix`，Loki 的日志条数限制不生效，工具在本地按序列数裁剪，每条序列最多保留 300 个完整样本。
+3. 工具使用[通用脱敏逻辑](../microsre/tools/common/sanitize.py)遮盖标签、日志正文及结构化字段中的常见凭据。单次 HTTP 响应超过 1 MiB 会报错。结果受 16 KiB 紧凑 UTF-8 JSON 限制，省略日志、序列或样本时标记 `truncated=true`。
+
+成功但未匹配的查询返回 `count=0`、`truncated=false`。日志缺失可能与时间范围、筛选条件或采集异常有关，不能据此判断服务正常。可识别的 LogQL 语法错误返回 `invalid_arguments`，请求超时返回 `tool_timeout`，其他查询失败返回 `execution_error`。日志中的指令只作为外部文本处理，发送给模型前仍应在数据源侧过滤敏感信息。
+
 ## MCP 外部工具
 
 MCP（模型上下文协议）允许 Agent 调用外部服务提供的工具。**实际工具名、用途和参数由已启用的服务及本地白名单决定。** 例如，只有当名为 `kubernetes` 的服务提供 `list_pods`，且用户确认只读并将其加入白名单后，Agent 才能通过 `kubernetes__list_pods` 查询 Pod 列表。
@@ -158,4 +249,4 @@ MCP（模型上下文协议）允许 Agent 调用外部服务提供的工具。*
 2. [`MCPTool`](../microsre/tools/mcp/adapter.py) 将服务名和工具名拼成注册名，使用远端 `inputSchema` 在本地校验参数。调用远端时仍发送 `list_pods` 这样的原始名称。
 3. 优先读取结构化结果，否则合并文本。返回值标明 `source="mcp"`、`server`、`tool` 和 `content`。内容经[脱敏](../microsre/tools/mcp/sanitize.py)后超过 8192 个字符时，只返回文本预览并标记截断。
 
-工具配置见 [tools.example.toml](../tools.example.toml)。要亲自运行，可参照 [CLI 指南中的直接查询示例](CLI.md#直接执行-promql)和 [MCP 配置示例](CLI.md#接入只读-mcp-工具)。工具注册、判重、并发和消息回填的通用机制见[架构设计](ARCHITECTURE.md#工具注册与调查状态)。
+工具配置见 [tools.example.toml](../tools.example.toml)。要亲自运行，可参照 [PromQL 直接查询](CLI.md#直接执行-promql)、[LogQL 直接查询](CLI.md#直接执行-logql)和 [MCP 配置示例](CLI.md#接入只读-mcp-工具)。工具注册、判重、并发和消息回填的通用机制见[架构设计](ARCHITECTURE.md#工具注册与调查状态)。

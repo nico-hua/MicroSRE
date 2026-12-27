@@ -1,0 +1,41 @@
+"""清理来自工具数据源的控制字符、凭据字段和文本中的常见密钥。"""
+
+import re
+from typing import Any
+
+from pydantic import JsonValue
+
+_HIDDEN = "[已隐藏]"
+SENSITIVE_FIELD = re.compile(
+    r"api[ _-]?key|token|secret|password|passwd|pwd|authorization|cookie|"
+    r"private[ _-]?key|access[ _-]?key|idempotency[ _-]?key|session[ _-]?id|"
+    r"\bauth\b|credentials?",
+    re.I,
+)
+_CREDENTIAL = re.compile(
+    rf"""(?i)((?:{SENSITIVE_FIELD.pattern})["']?\s*[:=]\s*(?:bearer\s+|basic\s+)?"""
+    r"""|\b(?:bearer|basic)\s+)(?:"[^"\n]*(?:"|$)|'[^'\n]*(?:'|$)|[^\s,}]+)"""
+)
+
+
+def clean_text(text: str) -> str:
+    """移除控制序列和常见凭据，保留文本换行。"""
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    text = re.sub(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", " ", text)
+    # 整行遮盖多段 Cookie 和带认证方案的请求头，兼顾 key=value 日志。
+    text = re.sub(r"(?i)(\b(?:cookie|authorization)\s*[:=]\s*)[^\n]+", r"\1" + _HIDDEN, text)
+    text = _CREDENTIAL.sub(r"\1" + _HIDDEN, text)
+    text = re.sub(r"(://)[^/\s@]+@", r"\1" + _HIDDEN + "@", text)
+    return re.sub(r"\bsk-[a-zA-Z0-9_-]{8,}", _HIDDEN, text)
+
+
+def redact(value: Any) -> JsonValue:
+    """递归遮盖凭据字段和文本中的凭据，不修改 SDK 响应。"""
+    if isinstance(value, dict):
+        return {
+            clean_text(key): _HIDDEN if SENSITIVE_FIELD.search(key) else redact(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    return clean_text(value) if isinstance(value, str) else value

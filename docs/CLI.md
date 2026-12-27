@@ -2,7 +2,7 @@
 
 MicroSRE 用 `ask` 发起一次问答或故障调查。每次执行都从新问题开始，不会记住上一次的对话。本文示例使用 Windows PowerShell，默认已按 [README](../README.md#安装) 安装项目。
 
-**`ask` 会调用真实模型，可能产生费用。** 默认只启用系统时间工具。Prometheus 和 MCP 都需显式启用，配置只从当前工作目录的 `tools.toml` 读取。
+**`ask` 会调用真实模型，可能产生费用。** 默认只启用系统时间工具。Prometheus、Loki 和 MCP 都需显式启用，配置只从当前工作目录的 `tools.toml` 读取。
 
 ## 先确认安装
 
@@ -25,13 +25,14 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 
 ## 查看和选择工具
 
-`python -m microsre tools list` 按注册顺序显示工具名称和描述。它不读取模型配置，不调用模型或 Prometheus。若已启用 MCP，加载时会连接相应服务获取工具清单。
+`python -m microsre tools list` 按注册顺序显示工具名称和描述。它不读取模型配置，不调用模型、Prometheus 或 Loki。若已启用 MCP，加载时会连接相应服务获取工具清单。
 
 | 来源 | 工具 | 何时注册 |
 | --- | --- | --- |
 | 本机系统时钟 | `get_current_time` | 默认启用。返回 `source=system_clock`、`iso8601` 和秒级 Unix 时间戳 `unix_timestamp` |
 | Prometheus | `list_metrics` | `[prometheus]` 显式启用后自动注册，仅发现指标名 |
 | Prometheus | `query_prometheus` | 与 `list_metrics` 一起注册，按 PromQL 查询即时值或一段时间的样本 |
+| Loki | `query_loki` | `[loki]` 显式启用后自动注册，按 LogQL 查询日志或聚合序列 |
 | MCP | `服务名__工具原名` | 启用对应服务后，按服务声明顺序和 `allowed_tools` 顺序注册 |
 
 缺少 `tools.toml` 时只会列出 `get_current_time`。可将 [tools.example.toml](../tools.example.toml) 复制为当前目录下的 `tools.toml`。若已有配置，请编辑相应表，避免重复声明。修改后重新运行命令生效。
@@ -51,8 +52,8 @@ url = "http://127.0.0.1:9090"
 ```
 
 - `[prometheus]` 与 `[tools]` 同级。启用时必须填写 HTTP(S) 基础地址，可保留反向代理的路径前缀，省略 `/api/v1`。地址不能包含凭据、查询串或片段。默认实验端口为 `9090`，[独立演练示例](LAB.md#启动独立演练项目)使用 `http://127.0.0.1:19090`。宿主机端口改变时手动更新 `url`，Agent 不读取 Compose 环境变量。
-- `tools.builtin` 只控制系统工具。省略时全部启用，`builtin = []` 时全部关闭。若要纯文本问答，还需关闭 Prometheus 和所有 MCP 服务。
-- 运行 `python -m microsre tools list`。按上面的配置且未启用 MCP 时，应依次看到 `get_current_time`、`list_metrics`、`query_prometheus`。只想用 Prometheus 时，设置 `builtin = []`。不要将数据源工具名填入 `builtin`。
+- `tools.builtin` 只控制系统工具。省略时全部启用，`builtin = []` 时全部关闭。若要纯文本问答，还需关闭 Prometheus、Loki 和所有 MCP 服务。
+- 运行 `python -m microsre tools list`。按上面的配置且未启用 Loki 或 MCP 时，应依次看到 `get_current_time`、`list_metrics`、`query_prometheus`。只想用 Prometheus 时，设置 `builtin = []`。不要将数据源工具名填入 `builtin`。
 - 旧配置若含失效工具名，命令会提示未知工具并返回退出码 `2`。从 `builtin` 移除相应名称后重试。
 
 ### 验证指标发现
@@ -133,11 +134,61 @@ with load_tool_registry() as registry:
 - `truncated=true` 表示序列或样本不完整。若连一个样本也放不下，`data` 为空且 `count=0`。检查实际返回的样本时间，必要时收紧标签筛选、缩短窗口或增大步长。增大 `limit` 仍受 16 KiB 结果上限约束。
 - 失败时查看 `error_code` 和 `error`。遇到 `invalid_arguments`，按提示调整时间参数或 PromQL。范围查询若误用了 `up[1m]` 这类区间向量，可将表达式改为 `up`，用 `window_minutes` 控制回看时长。`tool_timeout` 和 `execution_error` 表示查询未成功，工具不会自动重试。
 
+### 启用 Loki
+
+在当前工作目录的 `tools.toml` 中设置独立的 `[loki]` 表。它与 `[prometheus]` 同级，两个数据源可分别启用。请填写不带凭据、查询串、片段或 API 后缀的 HTTP(S) 基础地址。默认端口为 `3100`，[独立演练项目](LAB.md#启动独立演练项目)使用 `13100`。
+
+```toml
+[loki]
+enabled = true
+url = "http://127.0.0.1:3100"
+```
+
+运行 `python -m microsre tools list` 确认有 `query_loki`。若只想注册这一个工具，在 `[tools]` 中设置 `builtin = []`，保持 Prometheus 和 MCP 关闭。
+
+### 直接执行 LogQL
+
+在启用 Loki 且已产生业务请求的实验环境执行以下 PowerShell 示例，无需 `.env` 或模型。第一条查询取 Gateway 最新的 3 条日志，第二条统计各服务每分钟的日志条数，二者都默认回看最近 5 分钟。仅在允许查看日志的终端运行。
+
+```powershell
+@'
+from microsre.agent.messages import ToolCall
+from microsre.tools.loader import load_tool_registry
+
+calls = [
+    ToolCall(
+        tool_call_id="recent",
+        name="query_loki",
+        arguments={"query": '{service_name="gateway"}', "limit": 3},
+    ),
+    ToolCall(
+        tool_call_id="counts",
+        name="query_loki",
+        arguments={
+            "query": (
+                'sum by (service_name) '
+                '(count_over_time({service_name=~"gateway|order|payment"}[1m]))'
+            ),
+            "step_seconds": 60,
+        },
+    ),
+]
+with load_tool_registry() as registry:
+    for result in registry.execute_batch(calls):
+        print(result.model_dump_json(indent=2, exclude_none=True))
+'@ | python -
+```
+
+- 先看 `status`。若为 `error`，按 `invalid_arguments` 提示修正时间或表达式。遇到 `tool_timeout` 或 `execution_error` 时检查 Loki 地址、服务状态和查询范围。
+- 成功后查看 `result.result_type`。`streams` 的 `count` 是日志条数，`data` 中每条包含纳秒时间戳、标签和正文。默认从新到旧，设置 `direction="forward"` 可从旧到新。`matrix` 的 `count` 是序列数，样本时间以秒计。
+- `truncated=true` 表示有内容未返回。先缩短时间窗口或按服务和请求标识缩小范围。空结果时核对时间、选择器和[日志导出状态](LAB.md#loki-业务日志)，记录缺失不能证明服务正常。
+- 替换 `query` 即可运行[其他 LogQL 示例](LAB.md#logql-示例)。如需复查历史异常，给两个请求传入相同的 `start`、`end`，不要同时指定 `window_minutes`。详见[参数与返回格式](TOOLS.md#query_loki)。
+
 ### 设置同一轮的并发上限
 
 在 `tools.toml` 的 `[tools]` 表中设置 `max_concurrency`，无需修改 `.env` 或传入命令行选项。默认值为 4，必须填写正整数。设为 1 时严格按模型请求顺序串行执行。`0`、`true`、`2.5` 和 `"4"` 都会触发配置错误。
 
-例如设为 2，同轮查系统时间并分别请求两个不同前缀的指标名时，最多同时执行两项。不同 MCP 会话可与系统工具和 Prometheus 工具并发，同一 MCP 会话按请求顺序逐个执行。工具默认超时 30 秒，从开始执行时计时，排队不占用这个时限。
+例如设为 2，同轮查系统时间并分别请求两个不同前缀的指标名时，最多同时执行两项。不同 MCP 会话可与系统工具、Prometheus 和 Loki 工具并发，同一 MCP 会话按请求顺序逐个执行。工具默认超时 30 秒，从开始执行时计时，排队不占用这个时限。
 
 ### 接入只读 MCP 工具
 
@@ -153,7 +204,7 @@ allowed_tools = ["list_pods", "get_pod_logs"]
 ```
 
 1. `allowed_tools` 必须是非空数组，按服务端原名精确匹配，区分大小写，不接受重复名称或通配符。只填写已确认只读的工具。若服务明确将某个白名单工具标记为可写，加载会失败。
-2. 运行 `python -m microsre tools list` 复核。MCP 工具排在系统工具和 Prometheus 工具之后。上例对应 `kubernetes__list_pods`、`kubernetes__get_pod_logs`。结果标为 `source=mcp`，可按 `server` 和 `tool` 追溯来源。
+2. 运行 `python -m microsre tools list` 复核。MCP 工具排在系统、Prometheus 和 Loki 工具之后。上例对应 `kubernetes__list_pods`、`kubernetes__get_pod_logs`。结果标为 `source=mcp`，可按 `server` 和 `tool` 追溯来源。
 3. 配好[模型](#配置模型)后即可提问。示例中的命名空间须替换为你有权查看的范围。
 
 ```powershell
@@ -223,6 +274,12 @@ python -m microsre ask "先发现可用的请求指标，再用 PromQL 查询近
 
 可参考[实验查询示例](LAB.md#近-30-秒的-promql)核对模型选择的口径。`list_metrics` 发现的名称可能来自历史序列，判断指定时段的变化需要结合 `query_prometheus` 返回的样本。
 
+[启用 Loki](#启用-loki) 并确认允许发送相关日志给模型服务后，可继续用同一时间段的日志核实异常。下面的命令需要同时启用两个数据源。
+
+```powershell
+python -m microsre ask "用指标检查近 10 分钟的结账错误率。若有异常，用 LogQL 回查该时段，按 request_id 核对各服务错误并保留 trace_id。" -v
+```
+
 `--max-steps` 统计模型轮数。一轮可以请求多个工具。如果只给 1 轮，模型在该轮请求工具后，程序仍会执行并回填结果，但没有下一轮让模型总结，命令会以退出码 `3` 结束。
 
 ## 读懂输出
@@ -258,7 +315,7 @@ if ($code -eq 0) {
 | `3` | 达到最大轮数，尚无最终答案 | 用 `-v` 检查工具失败或重复调用，缩小问题范围或适当增加 `--max-steps` |
 | `130` | 用户中断 | 根据需要重新发起调查 |
 
-若详细记录中出现 `duplicate_call`，说明按模型请求顺序已连续执行三次相同查询。可在问题中缩小指标前缀范围。工具加载成功后，单次调用超时或执行异常会回填 `tool_timeout` 或 `execution_error`，其他调用仍可继续。`LLM_TIMEOUT_SECONDS` 只影响模型请求。
+若详细记录中出现 `duplicate_call`，说明按模型请求顺序已连续执行三次相同查询。可缩小指标前缀范围，或改用更具体的日志筛选条件。工具加载成功后，单次调用超时或执行异常会回填 `tool_timeout` 或 `execution_error`，其他调用仍可继续。`LLM_TIMEOUT_SECONDS` 只影响模型请求。
 
 工具执行期间按下 `Ctrl+C`，程序会停止调度并取消未开始的任务。已启动的同步调用可能仍在等待 I/O，程序会等它们结束，回收线程池并释放连接后再退出。
 
