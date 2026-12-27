@@ -9,9 +9,12 @@ from pydantic import BaseModel
 from microsre.agent.messages import Message
 from microsre.agent.stats import ContextRound
 from microsre.context.budget import ContextBudget
-from microsre.context.stats import estimate_context
+from microsre.context.compression import ToolResultCompressor
+from microsre.context.stats import prepare_context
 from microsre.context.tokens import HeuristicTokenEstimator, TokenEstimator
+from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.base import ToolDefinition
+from microsre.tools.evidence import ReadEvidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,13 +34,6 @@ class ModelContext:
     def tools(self) -> list[ToolDefinition]:
         """即使客户端修改嵌套 Schema，重试仍能取得原定义。"""
         return deepcopy(list(self._tools))
-
-    def _can_extend(self, history: tuple[Message, ...], tools: tuple[ToolDefinition, ...]) -> bool:
-        """只有原输入保持不变，且新增历史未拆开一批调用与结果时才能复用。"""
-        offset = len(self._messages)
-        if len(history) < offset or (len(history) > offset and history[offset].role == "tool"):
-            return False
-        return _same_input(tools, self._tools) and _same_input(history[:offset], self._messages)
 
 
 def _same_input(left: object, right: object) -> bool:
@@ -69,43 +65,65 @@ class ContextManager:
         self,
         token_estimator: TokenEstimator | None = None,
         budget: ContextBudget | None = None,
+        *,
+        tool_result_compression_threshold_tokens: int | None = None,
+        evidence_store: EvidenceStore | None = None,
     ) -> None:
         """使用调用方提供的估算器，未指定预算时只统计输入组成。"""
         self._estimator = (
             token_estimator if token_estimator is not None else HeuristicTokenEstimator()
         )
         self._budget = budget
+        self._compressor = None
+        if evidence_store is not None and tool_result_compression_threshold_tokens is not None:
+            self._compressor = ToolResultCompressor(
+                tool_result_compression_threshold_tokens, evidence_store, self._estimator
+            )
+        self._original: tuple[Message, ...] = ()
         self._previous: ModelContext | None = None
         self._round_number = 0
 
     def invalidate_cache(self) -> None:
         """要求下轮全量重估，保留本次调查的逻辑轮次编号。"""
         self._previous = None
+        self._original = ()
 
     def build(self, messages: Sequence[Message], tools: Sequence[ToolDefinition]) -> ModelContext:
         """首次或输入改变时完整估算，历史仅追加时只处理新增消息。"""
         history = tuple(messages)
         definitions = tuple(tools)
         previous = self._previous
-        if previous is not None and previous._can_extend(history, definitions):
-            # 旧前缀只在管理器内部共享，新消息在进入缓存前与原始历史隔离。
-            history = previous._messages + deepcopy(history[len(previous._messages) :])
+        offset = len(self._original)
+        # 只与未压缩前缀比较，补齐上一批未配对结果时也要从头估算。
+        if (
+            previous is not None
+            and len(history) >= offset
+            and (len(history) == offset or history[offset].role != "tool")
+            and _same_input(definitions, previous._tools)
+            and _same_input(history[:offset], self._original)
+        ):
+            suffix = deepcopy(history[offset:])
+            original = self._original + suffix
+            inputs = previous._messages + suffix
             definitions = previous._tools
         else:
             previous = None
-            history = deepcopy(history)
+            original = inputs = deepcopy(history)
             definitions = deepcopy(definitions)
 
-        row = estimate_context(
-            history,
+        can_read = any(tool["name"] == ReadEvidence.name for tool in definitions)
+        sent, row = prepare_context(
+            inputs,
             definitions,
             self._estimator,
             previous.stats if previous else None,
             round_number=self._round_number + 1,
+            compressor=self._compressor if can_read else None,
         )
         if self._budget is not None:
             row.budget = self._budget.evaluate(row.estimated_input_tokens)
         self._round_number = row.round_number
         # 对外的统计会继续写入请求次数和 usage，缓存仅保留构建时的独立计数。
-        self._previous = ModelContext(history, definitions, row.model_copy(deep=True))
-        return ModelContext(history, definitions, row)
+        self._original = original
+        self._previous = ModelContext(sent, definitions, row.model_copy(deep=True))
+        return ModelContext(sent, definitions, row)

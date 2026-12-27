@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import httpx
+import pytest
 
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
@@ -22,24 +23,27 @@ def _request(call_id: str, name: str, **args: Any) -> Message:
     return Message(role="assistant", tool_calls=[call])
 
 
-def test_agent_reads_loki_evidence_before_fetching_trace() -> None:
+@pytest.mark.parametrize("threshold", [None, 512])
+def test_agent_reads_loki_evidence_before_fetching_trace(threshold: int | None) -> None:
     """从快照第二条日志取 Trace ID，复用循环时不得读到上次调查的证据。"""
     trace_id = "0123456789abcdef" * 2
     span_id = "0123456789abcdef"
     requests: list[tuple[str, str]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
-        """模拟两条相邻日志，仅第二条含有待核对的错误 Span。"""
+        """只有第二条普通日志含目标标识，另外几条明确的错误日志会优先展示。"""
         requests.append((request.url.host, request.url.path))
         if request.url.host == "loki.invalid":
-            line = {"trace_id": trace_id, "span_id": span_id, "password": "private-marker"}
-            stream = {
-                "stream": {"service_name": "payment"},
-                "values": [
-                    ["1767225615000000001", "响应完成"],
-                    ["1767225615000000000", json.dumps(line)],
-                ],
-            }
+            values = []
+            for i in range(12):
+                line = {
+                    "level": "error" if 2 <= i <= 5 else "info",
+                    "message": f"请求 {i} " + "完成处理" * 40,
+                }
+                if i == 1:
+                    line.update(trace_id=trace_id, span_id=span_id, password="private-marker")
+                values.append([str(1767225615000000001 - i), json.dumps(line)])
+            stream = {"stream": {"service_name": "payment"}, "values": values}
             data = {"resultType": "streams", "result": [stream]}
             return httpx.Response(200, json={"status": "success", "data": data})
         span = {
@@ -58,7 +62,12 @@ def test_agent_reads_loki_evidence_before_fetching_trace() -> None:
         """从实际工具响应取得本次调查分配的证据编号。"""
         logs = history[-1].tool_result
         assert logs and logs.tool_call_id == "logs" and logs.evidence_id == "E001"
-        assert isinstance(logs.result, dict) and logs.result["count"] == 2
+        assert isinstance(logs.result, dict) and logs.result["count"] == 12
+        assert not logs.result["truncated"]
+        if threshold is not None:
+            assert logs.result["compressed"] and logs.result["omitted_count"] > 0
+            assert 1 not in {item["offset"] for item in logs.result["data"]}
+            assert trace_id not in logs.model_dump_json()
         return _request("page", "read_evidence", evidence_id=logs.evidence_id, offset=1, limit=1)
 
     def fetch_trace(history: Sequence[Message]) -> Message:
@@ -66,6 +75,7 @@ def test_agent_reads_loki_evidence_before_fetching_trace() -> None:
         page = history[-1].tool_result
         assert page and page.tool_call_id == "page" and page.evidence_id is None
         assert isinstance(page.result, dict) and page.result["evidence_id"] == "E001"
+        assert page.result["offset"] == 1 and not page.result["page_truncated"]
         (entry,) = page.result["data"]
         assert entry["line"]["password"] == "[已隐藏]"
         return _request("trace", "get_trace", trace_id=entry["line"]["trace_id"])
@@ -100,8 +110,10 @@ def test_agent_reads_loki_evidence_before_fetching_trace() -> None:
         TempoClient("https://tempo.invalid", transport=httpx.MockTransport(respond)) as tempo,
     ):
         registry = ToolRegistry([QueryLoki(loki), GetTrace(tempo)], evidence_enabled=True)
-        agent = AgentLoop(model, registry=registry)
-        result = agent.run("核对支付请求日志和调用链。")
+        agent = AgentLoop(
+            model, registry=registry, tool_result_compression_threshold_tokens=threshold
+        )
+        result = agent.run("核对支付请求的第二条日志和对应调用链。")
         following = agent.run("查看 E001。")
 
     assert registry.list_names() == ["query_loki", "get_trace"]
@@ -114,7 +126,18 @@ def test_agent_reads_loki_evidence_before_fetching_trace() -> None:
     assert result.final_answer == "POST /payments 的状态为 ERROR"
     assert result.model_call_count == result.stats.model_request_count == 4
     assert result.tool_call_count == result.stats.tool_execution_count == 3
-    assert model.histories[3] == result.messages[:-1]
+    original = result.messages[2].tool_result
+    page = model.histories[2][-1].tool_result
+    assert original and page and "compressed" not in original.result
+    assert len(original.result["data"]) == 12
+    assert page.result["data"] == [original.result["data"][1]]
+    if threshold is None:
+        assert model.histories[3] == result.messages[:-1]
+    else:
+        assert model.histories[3][2] == model.histories[1][2] != result.messages[2]
+        assert model.histories[3][3:] == result.messages[3:-1]
+        assert [row.compressed_result_count for row in result.stats.context_rounds] == [0, 1, 1, 1]
+    assert following.stats.compressed_result_count == 0
     assert set(result.stats.context_rounds[-1].tool_result_tokens_by_name) == {
         "query_loki",
         "read_evidence",

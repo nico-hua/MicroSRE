@@ -8,7 +8,7 @@
 
 1. [config/loader.py](../microsre/config/loader.py) 按需读取当前工作目录的 `.env`，兼容 UTF-8 BOM。关闭变量插值，系统环境变量不能覆盖或补齐字段。
 2. [config/agent.py](../microsre/config/agent.py) 的 `resolve_max_steps()` 优先采用正整数 `--max-steps`，其次读取 `AGENT_MAX_STEPS`，均未指定时使用 10。命令行已指定轮数时不校验被覆盖的文件值。
-3. [config/llm.py](../microsre/config/llm.py) 的 `load_llm_settings()` 校验密钥、地址、模型名称、请求超时、重试次数和可选的上下文预算。`ask` 据此创建 `OpenAICompatibleClient`，把客户端、注册器、轮数、重试次数、预算和[系统提示词](../microsre/agent/prompts.py)传给 `AgentLoop`。
+3. [config/llm.py](../microsre/config/llm.py) 的 `load_llm_settings()` 校验密钥、地址、模型名称、请求超时、重试次数、可选的上下文预算及工具结果压缩阈值。`ask` 据此创建 `OpenAICompatibleClient`，将客户端、注册器、执行配置和[系统提示词](../microsre/agent/prompts.py)传给 `AgentLoop`。
 4. `ask` 在上下文管理器内调用 `run(question)`，退出时释放连接。最终答案写入标准输出，调查记录和错误写入标准错误。轮数用完仍无终答时以退出码 3 结束，不展示中间回答。
 
 启用 `--verbose` 或 `-v` 时，[cli/display.py](../microsre/cli/display.py) 根据 `AgentResult` 按轮展示脱敏记录和统计。每轮独立按 `tool_call_id` 匹配请求与结果，避免跨轮复用标识时发生误配。
@@ -127,13 +127,15 @@ flowchart TD
     Steps -->|否| Stop["返回 max_steps，保留历史和统计"]
     Steps -->|是| Round["开始一轮，模型轮数加一"]
     Round --> Definitions["调用 get_definitions 取得工具定义副本"]
-    Definitions --> Build["ContextManager 构建本轮输入，估算并记录可选预算"]
+    Definitions --> PrepareInput["ContextManager 对照原始历史，复用未变的前缀"]
+    PrepareInput --> Compress["按需压缩可完整回读且节省 Token 的工具消息副本"]
+    Compress --> Build["按实际发送版本统计输入并检查可选预算"]
     Build --> Copy["从 ModelContext 复制消息和工具定义"]
     Copy --> Chat["发送请求，记录实际请求次数"]
     Chat --> Outcome{"请求成功？"}
     Outcome -->|否| Retry{"可恢复且还有重试次数？"}
     Retry -->|否| Error["抛出脱敏的模型异常"]
-    Retry -->|是| Wait["指数退避，同一轮重发原历史"]
+    Retry -->|是| Wait["指数退避，复用同一轮输入快照"]
     Wait --> Copy
     Outcome -->|是| Save["追加 assistant，累计已报告的 Token"]
     Save --> Calls{"有工具请求？"}
@@ -216,6 +218,7 @@ CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`�
 | `tool_call_count`、`tool_execution_count` | 前者包括所有请求。后者只统计通过查找、校验和判重后进入工具实现的次数。 |
 | `usage`、`usage_complete` | 分别累计已报告的输入、输出和总 Token。未报告过的字段为 `None`，真实零值保留。任一请求失败或缺报时标记统计不完整。 |
 | `context_rounds` | 按逻辑轮次保存输入组成、历史与工具数量、分工具结果占用、模型请求和重试次数及本轮回复报告的用量。 |
+| `compressed_result_count`、`saved_tokens`、`savings_ratio` | 按轮累计精简结果的展示次数和估算节省量，比例的分母是压缩前累计估算输入。同轮重试只计一次。 |
 | `peak_context`、`peak_reported_input_tokens`、`cumulative_estimated_input_tokens` | 分别取估算输入峰值轮、已报告的单轮实际输入峰值和各轮估算输入之和。 |
 | `peak_budget_round`、`warning_rounds`、`exceeded_rounds` | 预算使用率峰值轮、预警轮数与超出预算的轮数。没有预算样本时均为 `None`。 |
 | `elapsed_seconds` | 从 `run()` 开始到返回结果的单调时钟差，包含模型调用、退避和工具处理，不含 CLI 初始化、MCP 工具发现与排版。 |
@@ -224,9 +227,11 @@ CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`�
 
 ### 逐轮上下文
 
-每轮首次请求前，管理器调用 [estimate_context](../microsre/context/stats.py)，复用协议转换函数，将每条消息和整份工具列表分别编码为紧凑 JSON，交给可注入的 [TokenEstimator](../microsre/context/tokens.py)。管理器对照上轮快照检查嵌套内容。历史仅追加完整批次且定义未变时，只处理新增消息。替换消息、历史变短、工具变化或显式清除缓存时全量重估，逻辑轮次不重置。
+每轮首次请求前，管理器调用 [prepare_context](../microsre/context/stats.py)，复用协议转换函数，将每条消息和整份工具列表分别编码为紧凑 JSON，交给可注入的 [TokenEstimator](../microsre/context/tokens.py)。管理器对照上轮原始前缀检查嵌套内容。历史仅追加完整批次且定义未变时，复用已准备的消息和计数，只处理新增部分。替换消息、历史变短、工具变化或显式清除缓存时全量重建，逻辑轮次不重置。
 
-若已配置窗口，[ContextBudget](../microsre/context/budget.py) 从窗口扣除输出预留和安全余量，用本轮完整估算输入计算使用率。达到 80% 进入预警，严格超过 100% 才记为超出预算。结果只进入 `ContextRound.budget` 与统计摘要，未配置时为空。任何状态都保留原请求，无新增 API 参数或停止原因。
+启用调查证据且设置 `LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS` 时，[ToolResultCompressor](../microsre/context/compression.py) 对超过阈值的成功消息核对工具、当批调用标识与证据快照。按[各来源的规则](CONTEXT.md#工具结果压缩)生成候选视图，用相同协议重新估算，并用 `read_evidence` 的分页函数检查单条回读。只有能复核且节省输入时才替换模型副本中的 `result`。`AgentResult.messages`、原始 `ToolResult` 和证据库不变。算法完全本地执行，不新增模型请求。
+
+若已配置窗口，[ContextBudget](../microsre/context/budget.py) 从窗口扣除输出预留和安全余量，按本轮实际发送版本的估算输入计算使用率。达到 80% 进入预警，严格超过 100% 才记为超出预算。结果只进入 `ContextRound.budget` 与统计摘要，未配置时为空。预算状态不触发压缩、修改请求参数或改变停止条件。
 
 重试沿用同一行，成功时单独记录该回复的实际用量。停在 `max_steps` 时，历史中最后一批未再发送的请求和结果不进入上下文统计。统计不参与轮数、重试或工具调度。详见[估算方法与示例](CONTEXT.md)及[离线测试](../tests/test_context.py)。
 
@@ -254,7 +259,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http
 | --- | --- |
 | 工具定义 | 每个 `ToolDefinition` 转成 `type="function"` 的工具，`function` 包含 `name`、`description` 和参数 JSON Schema（`parameters`）。有工具时设置 `tool_choice="auto"`，无工具时同时省略 `tools` 和 `tool_choice`。 |
 | 助手回复 | 同时保留文本和按顺序返回的全部 `tool_calls`。将每个调用的 `id` 存入 `ToolCall.tool_call_id`，将 `function.arguments` 从 JSON 字符串解析为对象。没有工具请求时必须提供非空文本。 |
-| 下一轮历史 | 保留 `system`、`user` 和 `assistant` 消息，重新将工具参数编码为 JSON 字符串。每条 `tool` 消息用 `tool_call_id` 关联原请求，`content` 是完整 `ToolResult` 的 JSON 字符串。发送前按标识检查每个请求与结果是否一一配对。 |
+| 下一轮历史 | 保留 `system`、`user` 和 `assistant` 消息，重新将工具参数编码为 JSON 字符串。每条 `tool` 消息用 `tool_call_id` 关联原请求，`content` 是本轮输入快照中 `ToolResult` 的 JSON 字符串。发送前按标识检查每个请求与结果是否一一配对。 |
 
 [模型异常](../microsre/llm/exceptions.py)统一继承 `LLMError`，涵盖配置、认证、连接、超时、限流、服务和协议错误。旧版 `function_call` 触发 `LLMUnsupportedToolError`。响应结构无效、参数无法解析为 JSON 对象、同轮调用 ID 重复，或服务标明工具调用被截断或过滤时，适配层抛出 `LLMInvalidResponseError`，整批工具都不会执行。
 

@@ -379,6 +379,12 @@ def test_tool_response_usage_stays_out_of_replayed_history() -> None:
     assert assistant == {"role": "assistant", "content": None, "tool_calls": [call]}
 
 
+def _estimate_sent(value: object) -> int:
+    """从 SDK 实际发出的 JSON 重算，不使用本地消息模型或协议转换函数。"""
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return HeuristicTokenEstimator().estimate(text)
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_evidence_in_http_request_and_estimate(enabled: bool) -> None:
     """从实际 HTTP 正文核对读取定义与证据编号的估算，关闭时保留旧版空字段。"""
@@ -416,14 +422,84 @@ def test_evidence_in_http_request_and_estimate(enabled: bool) -> None:
     else:
         assert result.evidence_index == []
     assert reply["content"] == json.dumps(payload, separators=(",", ":"))
-    estimator = HeuristicTokenEstimator()
     row = result.stats.context_rounds[-1]
-    assert row.tool_result_tokens == estimator.estimate(
-        json.dumps(reply, ensure_ascii=False, separators=(",", ":"))
-    )
-    assert row.tool_definition_tokens == estimator.estimate(
-        json.dumps(second["tools"], ensure_ascii=False, separators=(",", ":"))
-    )
+    assert row.tool_result_tokens == _estimate_sent(reply)
+    assert row.tool_definition_tokens == _estimate_sent(second["tools"])
+
+
+@pytest.mark.parametrize("evidence_enabled", [False, True])
+def test_compression_in_http_request_and_retry(evidence_enabled: bool) -> None:
+    """对照相同数据的两次调查，压缩只减少发送的副本，不改历史、证据和服务端用量。"""
+    metrics = [f"service_{i}_request_duration_seconds_bucket" for i in range(51)]
+
+    def investigate(threshold: int | None) -> tuple[AgentResult, bytes]:
+        """第二轮模拟临时故障，要求重试逐字节复用输入且只查一次指标。"""
+        call = function_call(name="list_metrics")
+        replies = iter(
+            [
+                completion({"role": "assistant", "tool_calls": [call]}, "tool_calls"),
+                httpx.Response(503, text=MARKER),
+                completion({"role": "assistant", "content": "完成"}, usage={"prompt_tokens": 99}),
+            ]
+        )
+        api = MockAPI(lambda _: next(replies))
+        prom = MockAPI(httpx.Response(200, json={"status": "success", "data": metrics}))
+        clock = FakeClock()
+        with (
+            PrometheusClient("https://prom.invalid", transport=prom.transport) as source,
+            OpenAICompatibleClient(transport=api.transport) as client,
+        ):
+            registry = ToolRegistry([ListMetrics(source)], evidence_enabled=evidence_enabled)
+            result = AgentLoop(
+                client,
+                registry=registry,
+                tool_result_compression_threshold_tokens=threshold,
+                clock=clock,
+                sleep=clock.sleep,
+            ).run("列出指标")
+        first, attempt, retry = api.requests
+        assert first.content != attempt.content == retry.content
+        assert len(prom.requests) == result.stats.tool_execution_count == 1
+        assert result.model_call_count == 2 and result.stats.model_request_count == 3
+        initial, row = result.stats.context_rounds
+        assert initial.compressed_result_count == 0
+        assert row.retry_count == result.stats.retry_count == 1
+        assert row.usage.prompt_tokens == result.stats.usage.prompt_tokens == 99
+        assert not result.stats.usage_complete
+        sent = json.loads(retry.content)
+        expected = sum(_estimate_sent(m) for m in sent["messages"]) + _estimate_sent(sent["tools"])
+        assert row.estimated_input_tokens == expected
+        assert row.tool_result_tokens == _estimate_sent(sent["messages"][-1])
+        return result, retry.content
+
+    baseline, plain = investigate(None)
+    result, actual = investigate(128)
+    assert result.messages == baseline.messages
+    original = result.messages[2].tool_result
+    assert original and original.result["metrics"] == metrics[:50]
+    assert json.loads(plain)["messages"][-1]["content"] == original.model_dump_json()
+    row = result.stats.context_rounds[-1]
+    before = baseline.stats.context_rounds[-1].estimated_input_tokens
+    assert row.estimated_input_tokens_before_compression == before
+    if not evidence_enabled:
+        assert actual == plain and result.evidence_index == []
+        assert row.compressed_result_count == row.saved_tokens == 0
+        return
+
+    assert result.get_evidence("E001").result == original.result
+    reply = json.loads(actual)["messages"][-1]
+    payload = json.loads(reply["content"])
+    assert reply["tool_call_id"] == payload["tool_call_id"] == "c1"
+    assert payload["status"] == "success" and payload["evidence_id"] == "E001"
+    summary = payload["result"]
+    assert summary["compressed"] and summary["truncated"] and summary["source"] == "prometheus"
+    assert 0 < len(summary["metrics"]) == summary["shown_count"] < summary["count"] == 50
+    assert summary["omitted_count"] == 50 - summary["shown_count"]
+    for item in summary["metrics"]:
+        assert item["name"] == metrics[item["offset"]]
+    assert row.compressed_result_count == result.stats.compressed_result_count == 1
+    assert row.saved_tokens == result.stats.saved_tokens == before - row.estimated_input_tokens > 0
+    assert row.savings_ratio == pytest.approx(row.saved_tokens / before)
 
 
 def _run_retry_investigation(settings: LLMSettings) -> tuple[AgentResult, list[bytes]]:
@@ -467,22 +543,19 @@ def _run_retry_investigation(settings: LLMSettings) -> tuple[AgentResult, list[b
     assert result.stop_reason == "final_answer" and result.final_answer == "订单服务报错。"
     assert clock.waits == [1, 2]
 
-    def estimate(value: object) -> int:
-        """从 SDK 实际发出的 JSON 重算，不使用本地消息模型或协议转换函数。"""
-        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-        return HeuristicTokenEstimator().estimate(text)
-
     initial, followup = result.stats.context_rounds
     sent = json.loads(fourth.content)
     expected_keys = {"model", "stream", "messages", "tool_choice", "tools"}
     assert set(json.loads(first.content)) == set(sent) == expected_keys
     user, assistant, observation = sent["messages"]
-    assert initial.user_tokens == followup.user_tokens == estimate(user)
+    assert initial.user_tokens == followup.user_tokens == _estimate_sent(user)
     assert (
-        initial.tool_definition_tokens == followup.tool_definition_tokens == estimate(sent["tools"])
+        initial.tool_definition_tokens
+        == followup.tool_definition_tokens
+        == _estimate_sent(sent["tools"])
     )
-    assert followup.assistant_tokens == estimate(assistant)
-    assert followup.tool_result_tokens_by_name == {tool.name: estimate(observation)}
+    assert followup.assistant_tokens == _estimate_sent(assistant)
+    assert followup.tool_result_tokens_by_name == {tool.name: _estimate_sent(observation)}
     assert (initial.usage.prompt_tokens, followup.usage.prompt_tokens) == (5, 15)
     assert (followup.model_request_count, followup.retry_count) == (3, 2)
     return result, [request.content for request in api.requests]

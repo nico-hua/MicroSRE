@@ -3,7 +3,7 @@
 import pytest
 
 from microsre.agent.messages import AgentResult, Message, ToolCall, ToolResult
-from microsre.agent.stats import ExecutionStats, TokenUsage
+from microsre.agent.stats import ContextRound, ExecutionStats, TokenUsage
 from microsre.cli.display import format_answer, format_model_error, show_trace
 from microsre.llm.exceptions import LLMConfigurationError, LLMConnectionError
 
@@ -116,6 +116,42 @@ def test_trace_distinguishes_unreported_usage_from_zero(
     trace = capsys.readouterr().err
     assert "输入 Token 8" in trace and "输出 Token 0" in trace
     assert expected in trace and "不完整" in trace
+
+
+def test_trace_distinguishes_compression_estimates_from_usage(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """压缩汇总以累计输入作分母，服务端用量独立展示。"""
+    stats = ExecutionStats(
+        compression_enabled=True,
+        context_rounds=[
+            ContextRound(round_number=1, message_count=1, tool_count=2, user_tokens=20),
+            ContextRound(
+                round_number=2,
+                message_count=3,
+                tool_count=2,
+                user_tokens=20,
+                tool_result_tokens_by_name={"list_metrics": 30},
+                compressed_result_count=1,
+                saved_tokens=30,
+            ),
+        ],
+        usage=TokenUsage(prompt_tokens=65, completion_tokens=8, total_tokens=73),
+    )
+    result = AgentResult(
+        final_answer="完成",
+        messages=[],
+        model_call_count=2,
+        tool_call_count=1,
+        stop_reason="final_answer",
+        stats=stats,
+    )
+    show_trace(result, {"list_metrics"}, evidence_enabled=True)
+    trace = capsys.readouterr().err
+    assert "工具结果压缩（本地估算）" in trace and "按轮累计展示 1 次" in trace
+    assert "压缩前 100" in trace and "压缩后 70" in trace
+    assert "节省 30 Token（30.0%）" in trace
+    assert "输入 Token 65" in trace and "总 Token 73" in trace
 
 
 def test_answer_excludes_reasoning_credentials_and_terminal_controls() -> None:

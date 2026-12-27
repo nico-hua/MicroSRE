@@ -26,6 +26,8 @@ class ContextRound(BaseModel, extra="forbid"):
     assistant_tokens: int = 0
     tool_definition_tokens: int = 0
     tool_result_tokens_by_name: dict[str, int] = Field(default_factory=dict)
+    compressed_result_count: int = Field(default=0, ge=0)
+    saved_tokens: int = Field(default=0, ge=0)
     model_request_count: int = 0
     retry_count: int = 0
     usage: TokenUsage = Field(default_factory=TokenUsage)
@@ -53,6 +55,17 @@ class ContextRound(BaseModel, extra="forbid"):
         total = self.estimated_input_tokens
         return self.tool_result_tokens / total if total else 0.0
 
+    @property
+    def estimated_input_tokens_before_compression(self) -> int:
+        """还原本轮不压缩工具结果时的完整输入估算。"""
+        return self.estimated_input_tokens + self.saved_tokens
+
+    @property
+    def savings_ratio(self) -> float:
+        """以本轮完整输入估算为分母，零输入时不报告节省。"""
+        before = self.estimated_input_tokens_before_compression
+        return self.saved_tokens / before if before else 0.0
+
 
 class ExecutionStats(BaseModel, extra="forbid"):
     """每次调查独立计数，模型重试和工具拒绝都与正常执行分开记录。"""
@@ -66,6 +79,7 @@ class ExecutionStats(BaseModel, extra="forbid"):
     usage: TokenUsage = Field(default_factory=TokenUsage)
     usage_complete: bool = True
     context_rounds: list[ContextRound] = Field(default_factory=list)
+    compression_enabled: bool = False
 
     @property
     def peak_context(self) -> ContextRound | None:
@@ -82,6 +96,27 @@ class ExecutionStats(BaseModel, extra="forbid"):
     def cumulative_estimated_input_tokens(self) -> int:
         """累计每轮发送的上下文，重复出现的历史计入各轮，同轮重试只算一次。"""
         return sum(row.estimated_input_tokens for row in self.context_rounds)
+
+    @property
+    def compressed_result_count(self) -> int:
+        """累计各轮输入中压缩结果的展示次数，包括再次发送的历史。"""
+        return sum(row.compressed_result_count for row in self.context_rounds)
+
+    @property
+    def saved_tokens(self) -> int:
+        """按逻辑轮次累计节省的估算输入，重试不重复计算。"""
+        return sum(row.saved_tokens for row in self.context_rounds)
+
+    @property
+    def cumulative_estimated_input_tokens_before_compression(self) -> int:
+        """按轮累计使用完整结果时的输入估算。"""
+        return self.cumulative_estimated_input_tokens + self.saved_tokens
+
+    @property
+    def savings_ratio(self) -> float:
+        """以累计完整输入为分母，不对各轮比例取算术平均。"""
+        before = self.cumulative_estimated_input_tokens_before_compression
+        return self.saved_tokens / before if before else 0.0
 
     @property
     def peak_budget_round(self) -> ContextRound | None:

@@ -28,6 +28,7 @@ class AgentLoop:
         system_prompt: str | None = None,
         token_estimator: TokenEstimator | None = None,
         context_budget: ContextBudget | None = None,
+        tool_result_compression_threshold_tokens: int | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -46,6 +47,10 @@ class AgentLoop:
         self._system_prompt = system_prompt
         self._token_estimator = token_estimator
         self._context_budget = context_budget
+        threshold = tool_result_compression_threshold_tokens
+        if threshold is not None and (type(threshold) is not int or threshold <= 0):
+            raise ValueError("tool_result_compression_threshold_tokens 必须为正整数")
+        self._compression_threshold = threshold
         self._registry = registry if registry is not None else ToolRegistry(tools or ())
 
     def run(self, question: str) -> AgentResult:
@@ -53,7 +58,15 @@ class AgentLoop:
         started = self._clock()
         stats = ExecutionStats()
         registry = self._registry.for_run(stats, clock=self._clock)
-        manager = ContextManager(self._token_estimator, self._context_budget)
+        stats.compression_enabled = (
+            self._compression_threshold is not None and registry.evidence_store is not None
+        )
+        manager = ContextManager(
+            self._token_estimator,
+            self._context_budget,
+            tool_result_compression_threshold_tokens=self._compression_threshold,
+            evidence_store=registry.evidence_store,
+        )
         messages: list[Message] = []
         if self._system_prompt is not None:
             messages.append(Message(role="system", content=self._system_prompt))

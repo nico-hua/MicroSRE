@@ -7,7 +7,7 @@ import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from microsre.agent.messages import Message, ToolCall
+from microsre.agent.messages import Message, ToolCall, ToolResult
 from microsre.agent.stats import TokenUsage
 from microsre.llm.exceptions import LLMError, LLMInvalidResponseError, LLMUnsupportedToolError
 from microsre.tools.base import ToolDefinition
@@ -52,6 +52,15 @@ def _call_parameter(call: ToolCall) -> ChatCompletionMessageFunctionToolCallPara
     }
 
 
+def tool_message_parameter(result: ToolResult) -> ChatCompletionMessageParam:
+    """工具消息的实际请求结构，供历史转换与压缩候选估算复用。"""
+    return {
+        "role": "tool",
+        "tool_call_id": result.tool_call_id,
+        "content": result.model_dump_json(),
+    }
+
+
 def message_parameters(messages: Sequence[Message]) -> list[ChatCompletionMessageParam]:
     """按原顺序转换历史，发送前确保每批工具请求与结果一一配对。"""
     if not messages:
@@ -64,13 +73,7 @@ def message_parameters(messages: Sequence[Message]) -> list[ChatCompletionMessag
             if result is None or result.tool_call_id not in pending:
                 raise LLMError("工具结果缺少匹配的调用或已重复回填")
             pending.remove(result.tool_call_id)
-            payload.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": result.tool_call_id,
-                    "content": result.model_dump_json(),
-                }
-            )
+            payload.append(tool_message_parameter(result))
         elif pending:
             raise LLMError("工具请求尚未全部回填，不能插入其他消息")
         elif message.tool_calls:

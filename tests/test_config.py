@@ -55,6 +55,7 @@ def test_removed_budget_keys_are_ignored(tmp_path: Path) -> None:
         "LLM_CONTEXT_WINDOW",
         "LLM_RESERVED_OUTPUT_TOKENS",
         "LLM_CONTEXT_SAFETY_MARGIN",
+        "LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS",
         "AGENT_MAX_STEPS",
     }
 
@@ -164,9 +165,42 @@ def test_dotenv_defaults_and_key_redaction(tmp_path: Path) -> None:
     assert settings.timeout_seconds == 30
     assert settings.max_retries == 2
     assert settings.context_budget is None
+    assert settings.tool_result_compression_threshold_tokens is None
     assert marker not in str(settings)
     assert marker not in repr(settings)
     assert marker not in settings.model_dump_json()
+
+
+def test_compression_threshold_uses_only_file_without_requiring_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """仅从当前目录读取正整数阈值，独立于上下文窗口和系统环境。"""
+    key = "LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS"
+    monkeypatch.setenv(key, "99")
+    path = tmp_path / ".env"
+    base = "LLM_API_KEY=offline-marker\nLLM_BASE_URL=https://example.invalid\nLLM_MODEL=test\n"
+    path.write_text(base, encoding="utf-8")
+    assert load_llm_settings().tool_result_compression_threshold_tokens is None
+    path.write_text(base + f'{key}=" 2048 "\n', encoding="utf-8-sig")
+    settings = load_llm_settings()
+    assert settings.tool_result_compression_threshold_tokens == 2048
+    assert settings.context_budget is None
+
+
+@pytest.mark.parametrize(
+    "suffix", ["", "=", "=0", "=-1", "=1.0", "=true", "=private-marker", "=${LLM_API_KEY}"]
+)
+def test_invalid_compression_threshold_is_sanitized(tmp_path: Path, suffix: str) -> None:
+    """显式空值、无效数字或插值只提示键名，不泄露填写内容。"""
+    key = "LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS"
+    (tmp_path / ".env").write_text(
+        "LLM_API_KEY=offline-marker\nLLM_BASE_URL=https://example.invalid\nLLM_MODEL=test\n"
+        f"{key}{suffix}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(LLMConfigurationError, match=key) as error:
+        load_llm_settings()
+    assert "marker" not in str(error.value) and "LLM_API_KEY" not in str(error.value)
 
 
 def test_context_budget_uses_only_explicit_file_settings(

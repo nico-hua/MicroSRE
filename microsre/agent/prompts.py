@@ -26,7 +26,9 @@ pg_up 和 redis_up 反映 Exporter 观察到的数据库可达性。抓取失败
 没有可用工具或证据不足时，说明未知信息和核实方法，不把推测写成定论。"""
 
 
-def build_system_prompt(max_steps: int, *, evidence_enabled: bool = False) -> str:
+def build_system_prompt(
+    max_steps: int, *, evidence_enabled: bool = False, compression_enabled: bool = False
+) -> str:
     """按调查能力补充证据读取提示，并提醒模型为最终回答预留轮次。"""
     prompt = SYSTEM_PROMPT
     if evidence_enabled:
@@ -34,6 +36,11 @@ def build_system_prompt(max_steps: int, *, evidence_enabled: bool = False) -> st
             "\n优先复用历史结果。仅在需要核对细节时，按本次调查返回的 evidence_id "
             "调用 read_evidence，避免重复查询或反复读取。快照不能补回原查询已截断的数据。"
         )
+        if compression_enabled:
+            prompt += (
+                "\ncompressed=true 表示只展示了部分记录或样本，不能据此排除未展示的异常。"
+                "用 read_evidence 核对细节，offset 按原记录顺序从 0 开始，矩阵按整条序列读取。"
+            )
     return (
         f"{prompt}\n本次最多 {max_steps} 轮模型请求，每条助手消息占一轮。"
         "合并独立取证，尽早总结。最后一轮直接回答，不再调用工具，即使证据不完整。"

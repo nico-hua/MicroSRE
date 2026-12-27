@@ -367,6 +367,48 @@ def test_ask_reads_evidence_without_printing_snapshots(
     assert "read_evidence" in context and "未知工具" not in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("evidence", "threshold", "verbose"),
+    [(True, True, True), (True, True, False), (True, False, True), (False, True, True)],
+)
+def test_compression_needs_evidence_and_a_threshold(
+    evidence: bool, threshold: bool, verbose: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """双开关生效时才压缩并提示复核，详细统计仍不输出结果正文。"""
+    if threshold:
+        write_model_config(tmp_path, "LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS=1\n")
+    (tmp_path / "tools.toml").write_text(
+        f"[tools]\nevidence_enabled = {str(evidence).lower()}\n" + PROMETHEUS, encoding="utf-8"
+    )
+    metrics = [f"private_metric_{i}_" + "x" * 60 for i in range(40)]
+    query = MagicMock(return_value=metrics)
+    monkeypatch.setattr("microsre.tools.prometheus.client.PrometheusClient.list_metrics", query)
+    model = FakeLLM(
+        Message(role="assistant", tool_calls=[ToolCall(tool_call_id="a", name="list_metrics")]),
+        Message(role="assistant", content="完成"),
+    )
+    use_model(monkeypatch, model)
+    result = CliRunner().invoke(app, ["ask", "查询指标", *(["-v"] if verbose else [])])
+    assert result.exit_code == 0, result.exception
+    query.assert_called_once()
+    assert result.stdout.strip() == "完成" and "private_metric" not in result.output
+    prompt = model.histories[0][0].content
+    feedback = model.histories[1][-1].tool_result
+    assert prompt and feedback and isinstance(feedback.result, dict)
+    enabled = evidence and threshold
+    assert ("compressed" in prompt) == enabled
+    assert ("read_evidence" in prompt) == evidence
+    assert feedback.result.get("compressed", False) is enabled
+    if enabled:
+        assert "offset" in prompt and "未展示" in prompt
+        assert feedback.evidence_id == "E001"
+    else:
+        assert feedback.result["metrics"] == metrics
+    assert ("工具结果压缩（本地估算）" in result.stderr) == (enabled and verbose)
+    if not verbose:
+        assert not result.stderr
+
+
 def test_ask_follows_the_evidence_and_shows_only_safe_activity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -594,6 +636,7 @@ def test_configuration_errors_are_safe(tmp_path: Path, monkeypatch: pytest.Monke
         "LLM_CONTEXT_WINDOW",
         "LLM_RESERVED_OUTPUT_TOKENS",
         "LLM_CONTEXT_SAFETY_MARGIN",
+        "LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS",
     ],
 )
 def test_invalid_settings_report_only_safe_setting_names(

@@ -169,6 +169,15 @@ def _show_context(console: Console, stats: ExecutionStats, tool_names: set[str])
         f"按轮累计估算输入 {stats.cumulative_estimated_input_tokens}"
         f"    实际输入峰值 {_token_count(stats.peak_reported_input_tokens)}（仅计服务端已报告值）"
     )
+    if stats.compression_enabled:
+        console.print(
+            f"工具结果压缩（本地估算）    按轮累计展示 {stats.compressed_result_count} 次"
+        )
+        console.print(
+            f"压缩前 {stats.cumulative_estimated_input_tokens_before_compression} Token"
+            f"    压缩后 {stats.cumulative_estimated_input_tokens} Token"
+            f"    节省 {stats.saved_tokens} Token（{stats.savings_ratio:.1%}）"
+        )
 
 
 def show_trace(

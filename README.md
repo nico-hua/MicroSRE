@@ -111,7 +111,7 @@ python -m microsre ask "检查最近 10 分钟的结账错误率。若有异常�
 
 工具结果用 `source` 标明来源。`system_clock` 表示本机系统时间，`prometheus`、`loki` 和 `tempo` 分别表示指标、日志和调用链服务，`mcp` 结果还包含具体服务名和工具名。
 
-启用证据后，`ask -v` 会标出成功查询的编号，如 `E001`。需要复核时模型可按页读取本次调查的内存快照，无需再次访问数据源。每次 `ask` 重新编号，不保存到磁盘。原始查询已经截断的部分无法通过翻页补回。完整消息历史仍会发送给模型，复核也会占用输入 Token。
+启用证据后，`ask -v` 会标出成功查询的编号，如 `E001`。需要复核时模型可按页读取本次调查的内存快照，无需再次访问数据源。每次 `ask` 重新编号，不保存到磁盘。原始查询已经截断的部分无法通过翻页补回。模型会同时看到之前的查询结果或其精简版本以及读取页，两者都占用输入 Token。
 
 | 选项 | 作用 |
 | --- | --- |
@@ -136,11 +136,14 @@ python -m microsre ask "检查最近 10 分钟的结账错误率。若有异常�
 | `LLM_CONTEXT_WINDOW` | 可选的上下文窗口，正整数 Token。默认关闭预算统计 |
 | `LLM_RESERVED_OUTPUT_TOKENS` | 输出预留，非负整数 Token，默认 0 |
 | `LLM_CONTEXT_SAFETY_MARGIN` | 安全余量，非负整数 Token，默认 0 |
+| `LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS` | 可选的单条工具消息压缩阈值，正整数 Token。默认关闭，需同时启用证据 |
 | `AGENT_MAX_STEPS` | 最大模型轮数，默认 10。必须是正整数，命令行 `--max-steps` 可覆盖 |
 
 调查只限制模型轮数。工具请求数、累计 Token 和总耗时仅用于统计。旧版 `.env` 中的这三项上限和全局工具超时配置会被忽略。
 
-[单轮输入预算](docs/CONTEXT.md#配置单轮预算)等于窗口减去两项预留。使用预留项须同时指定窗口，预留之和必须小于窗口。`ask -v` 会显示预算使用率峰值、预警与超出轮数。超过预算仍发送完整请求，模型服务自身的上下文限制依然有效。
+[单轮输入预算](docs/CONTEXT.md#配置单轮预算)等于窗口减去两项预留。使用预留项须同时指定窗口，预留之和必须小于窗口。`ask -v` 会显示预算使用率峰值、预警与超出轮数。超出预算仍发送本轮请求，模型服务自身的上下文限制依然有效。
+
+要减少长查询结果反复占用的输入，在 `tools.toml` 的 `[tools]` 下设置 `evidence_enabled = true`，并在 `.env` 中设置 `LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS=2048`。超过阈值的结果仅在能完整回读且估算确有减少时才会[结构化压缩](docs/CONTEXT.md#工具结果压缩)。`ask -v` 展示本地估算节省量，原始调查记录和证据保持完整。该配置可独立于输入预算使用。
 
 以下 Python 示例只进行文本问答。`AgentLoop` 本身不会加载 `tools.toml`。运行示例会发出真实请求，可能产生费用。修改 `.env` 后，重新加载配置并创建客户端。
 
@@ -201,14 +204,20 @@ from microsre.tools.loader import load_tool_registry
 with load_tool_registry() as registry:
     settings = load_llm_settings()
     steps = resolve_max_steps()
+    threshold = settings.tool_result_compression_threshold_tokens
     with OpenAICompatibleClient(settings=settings) as client:
         agent = AgentLoop(
             llm=client,
             registry=registry,
-            system_prompt=build_system_prompt(steps, evidence_enabled=registry.evidence_enabled),
+            system_prompt=build_system_prompt(
+                steps,
+                evidence_enabled=registry.evidence_enabled,
+                compression_enabled=threshold is not None,
+            ),
             max_steps=steps,
             max_retries=settings.max_retries,
             context_budget=settings.context_budget,
+            tool_result_compression_threshold_tokens=threshold,
         )
         result = agent.run("先查找 microsre_http_ 开头的指标名，再用 PromQL 查询各接口 QPS。")
         print(result.final_answer or result.stop_reason)
@@ -316,7 +325,7 @@ Agent 源码位于 [microsre/](microsre/)，测试位于 [tests/](tests/)。Agen
 | [cli](microsre/cli/) | Typer 命令、依赖组装、终端展示与脱敏 |
 | [config](microsre/config/) | 读取当前目录的 `.env` 和 `tools.toml`，校验轮数、模型和工具设置 |
 | [agent](microsre/agent/) | 同步执行循环、消息、统计与系统提示词 |
-| [context](microsre/context/) | 构建每轮输入快照、离线估算 Token、检查可选的单轮预算 |
+| [context](microsre/context/) | 构建每轮输入快照、按需压缩工具结果、离线估算 Token 和检查单轮预算 |
 | [diagnosis](microsre/diagnosis/) | 在一次调查内保存已脱敏的查询结果，提供证据索引和按编号读取 |
 | [llm](microsre/llm/) | 模型接口、OpenAI 兼容客户端与协议转换 |
 | [tools](microsre/tools/) | 按配置加载系统、Prometheus、Loki、Tempo、Docker 和 MCP 工具，管理连接，统一注册、校验和执行 |

@@ -66,6 +66,7 @@ class LLMSettings(BaseSettings):
     timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     max_retries: int = Field(default=2, ge=0, strict=True)
     context_budget: ContextBudget | None = None
+    tool_result_compression_threshold_tokens: int | None = Field(default=None, ge=1, strict=True)
 
     @classmethod
     def settings_customise_sources(
@@ -81,16 +82,17 @@ class LLMSettings(BaseSettings):
         fields: dict[str, object] = {"context_budget": _read_budget(values)}
         for name, key in _MODEL_KEYS.items():
             if key in values:
-                value = values[key]
-                if value and "${" in value:
+                # 只有缺省才用默认值，文件中仅写键名时按显式空值校验。
+                value = values[key] or ""
+                if "${" in value:
                     raise LLMConfigurationError(f"{key} 不支持变量插值")
                 fields[name] = value
         return (InitSettingsSource(settings_cls, fields),)
 
-    @field_validator("max_retries", mode="before")
+    @field_validator("max_retries", "tool_result_compression_threshold_tokens", mode="before")
     @classmethod
-    def parse_max_retries(cls, value: object) -> object:
-        """只转换纯数字文本，避免将 1.0 等小数字符串当作重试次数。"""
+    def parse_integer(cls, value: object) -> object:
+        """只转换纯数字文本，重试次数与压缩阈值分别校验各自的下限。"""
         if isinstance(value, str) and value.strip().isdecimal():
             return int(value)
         return value

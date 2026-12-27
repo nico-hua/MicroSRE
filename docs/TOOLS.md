@@ -473,6 +473,8 @@ MicroSRE 提供 **8 个系统和数据源工具**，以及一个可选的调查�
 
 在 `tools.toml` 的 `[tools]` 下设置 `evidence_enabled = true`。每次调查从 `E001` 开始。Prometheus、Loki、Tempo、Docker 和白名单 MCP 工具查询成功后，回填的 `ToolResult` 在 `result` 同级附上 `evidence_id`。空结果、未找到 Trace 的成功响应和已截断结果同样编号。系统时间、失败请求和读取本身不编号。
 
+开启[工具结果压缩](CONTEXT.md#工具结果压缩)后，模型收到的 `result.compressed=true` 表示只展示部分记录或样本。`count` 是快照中的记录数，`shown_count` 和 `omitted_count` 表示展示和省略的记录数。展示条目的 `offset` 指向快照中的原始位置。矩阵按序列读取，`omitted_samples` 在每条序列内单独统计。需要核实时，可用对应的 `evidence_id`、`offset` 和 `limit=1` 取回该记录。回读页本身不参与压缩。`truncated` 仍描述原查询，`page_truncated` 只描述当前读取页。
+
 | 参数 | 约束 |
 | --- | --- |
 | `evidence_id` | 必填，使用本次调查已返回的编号，如 `E001`。编号仅在当前调查内有效。 |

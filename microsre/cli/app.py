@@ -98,6 +98,7 @@ def ask(
         with _load_registry() as registry:
             steps = resolve_max_steps(max_steps)
             settings = load_llm_settings()
+            threshold = settings.tool_result_compression_threshold_tokens
             with OpenAICompatibleClient(settings=settings) as client:
                 agent = AgentLoop(
                     llm=client,
@@ -105,9 +106,12 @@ def ask(
                     max_steps=steps,
                     max_retries=settings.max_retries,
                     system_prompt=build_system_prompt(
-                        steps, evidence_enabled=registry.evidence_enabled
+                        steps,
+                        evidence_enabled=registry.evidence_enabled,
+                        compression_enabled=threshold is not None,
                     ),
                     context_budget=settings.context_budget,
+                    tool_result_compression_threshold_tokens=threshold,
                 )
                 result = agent.run(question.strip())
 

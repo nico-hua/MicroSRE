@@ -1,6 +1,38 @@
-# 上下文管理、输入预算与 Token 统计
+# 上下文管理、工具结果压缩与 Token 统计
 
-用 `ask -v` 可以查看每轮输入有多大、增长来自哪里，以及服务端报告了多少 Token。配置窗口后，还能看到预算使用率峰值、剩余或超出数量以及预警和超出预算的轮数。程序每次运行都记录统计，只有详细模式才在标准错误中展示。**超出预算仍发送完整请求**，不裁剪消息、不改变工具选择、重试或停止条件。
+用 `ask -v` 可以查看每轮输入有多大、增长来自哪里，以及服务端报告了多少 Token。程序每次运行都记录统计，只有详细模式才在标准错误中展示。工具结果压缩和输入预算可以独立配置。先构建模型实际要接收的消息，再检查预算。超出预算不会触发额外裁剪、重试或提前停止。
+
+## 工具结果压缩
+
+默认发送原始工具结果。要开启压缩，在当前目录的 `tools.toml` 已有的 `[tools]` 下设置 `evidence_enabled = true`，并在 `.env` 中设置一项正整数阈值。
+
+```dotenv
+LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS=2048
+```
+
+注释或移除该项可关闭压缩，保留证据读取。程序调用时将 `tool_result_compression_threshold_tokens=2048` 传给 `AgentLoop`，并传入启用证据的注册器。无需配置上下文窗口。
+
+[ToolResultCompressor](../microsre/context/compression.py) 在本地处理单条工具消息，包含调用标识、结果和嵌套 JSON 的转义。只有原消息估算**严格大于**阈值且执行成功时才考虑替换。阈值不规定替换后的长度。处理时核对本次调查的 `evidence_id`、工具名、调用 ID 和快照内容。系统时间、MCP、`read_evidence`、空结果、失败和未知结构保持原样。
+
+| 数据 | 模型看到的内容 |
+| --- | --- |
+| Prometheus 指标名、即时向量 | 从首尾和中间选取名称或完整序列。名称改为含 `offset` 与 `name` 的记录。标量和字符串原样保留 |
+| Prometheus、Loki 矩阵 | 每条序列保留标签、样本数、首末样本和有限数值的最小、最大样本。保留时间戳与原值字符串，极值并列取第一次。`NaN` 和正负无穷不参与极值比较，零参与。没有对应样本时为 `null` |
+| Loki 日志 | 优先保留明确的错误级别、错误码和 4xx、5xx 记录，兼顾普通文本与结构化日志。入选记录保留时间、标签、关联标识和脱敏后的正文 |
+| Tempo 搜索与详情 | 搜索优先保留高耗时调用链。详情保留根、错误 Span 以及快照中可用的祖先，按原调用树顺序展示 |
+| Docker 快照与事件 | 快照优先保留异常、重启或退出实例。历史优先展示 OOM、退出、健康异常和启停变化，保留实例标识和事件时间 |
+
+除矩阵和调用树外，每次最多选取 5 条，条数较少时最多取一半向上取整。按优先级选取，展示顺序与快照一致。只保留完整记录或完整样本对，算法不生成诊断结论。若压缩不能减少估算输入、结果超过 16 KiB，或任一记录连同分页元数据无法装入单条回读页，则保留原消息。
+
+### 从精简结果复核证据
+
+外层 `tool_call_id`、`status`、`evidence_id` 不变。`result` 保留原来源、查询时间、`count` 及已有的 `truncated`、`partial`、`found`、`history_limited` 等标志。识别以下三种不同情况。
+
+- `compressed=true` 仅影响模型看到的副本。`shown_count` 和 `omitted_count` 按快照记录计数，矩阵另用 `sample_count` 和 `omitted_samples` 统计各序列的样本。省略的记录中仍可能有异常。
+- `truncated=true` 表示工具原查询已经截断。证据库只保存工具实际返回的内容，无法还原未返回的数据。
+- `page_truncated=true` 表示当前读取页受字节限制。读取按 `count` 推进，`has_more` 表示后面还有记录。单条复核用 `limit=1`。
+
+例如，`E001` 的日志视图中相邻记录的 `offset` 为 0 和 2。要查第二条日志，调用 [read_evidence](TOOLS.md#read_evidence) 并传入 `{"evidence_id":"E001","offset":1,"limit":1}`。偏移从零开始，矩阵的偏移指整条序列。回读不会重新访问数据源。`AgentResult.messages` 和 `get_evidence("E001")` 仍保留工具最初回填的完整内容。
 
 ## 配置单轮预算
 
@@ -76,15 +108,15 @@ show_trace(result, {tool.name})
 | `user_tokens` | 用户消息的角色和正文 |
 | `assistant_tokens` | 已进入历史的助手消息，含文本、函数名称、调用 ID 和原始参数编码的 JSON 字符串 |
 | `tool_definition_tokens` | `tools` 列表中的函数类型、名称、描述和完整参数 Schema。无工具时省略，计 0 |
-| `tool_result_tokens` | 每条工具消息的角色、调用 ID 和序列化的完整 `ToolResult`，成功和错误结果都计入 |
+| `tool_result_tokens` | 实际发送的每条工具消息的角色、调用 ID 和序列化的 `ToolResult`，包括精简结果、回读页及错误 |
 
 消息中嵌套的 JSON 字符串包含转义字符。Schema 中声明的默认值可见，执行时才补齐的参数不加入助手历史。历史 `usage`、本地超时、并发设置和统计记录都不发送。估算不含消息数组外层括号与消息间逗号、请求头、模型名、`stream`、`tool_choice` 等请求选项。
 
 ### 证据读取对上下文的影响
 
-在 `tools.toml` 的 `[tools]` 下开启 `evidence_enabled = true` 后，CLI 的复核提示计入 `system_tokens`，[read_evidence](TOOLS.md#read_evidence) 的定义从第一轮计入 `tool_definition_tokens`。查询成功后，下一轮会收到含 `evidence_id` 的完整工具消息。编号与原结果一起计入该工具，证据索引和库内副本不另计。未编号的消息保留原序列化格式。
+开启证据后，CLI 的复核和可选压缩提示计入 `system_tokens`，[read_evidence](TOOLS.md#read_evidence) 的定义从第一轮计入 `tool_definition_tokens`。编号与实际展示的结果一起计入该工具，证据索引和库内副本不另计。未编号的消息保留原序列化格式。
 
-例如，先查 Loki 再读快照。第三轮输入同时包含原始日志结果和读取页，分工具统计分别列在 `query_loki` 和 `read_evidence` 下。读取能避免重复访问数据源，仍会增加上下文和工具次数。没有裁剪、摘要或自动替换。末轮回填若未再发送，证据仍能从 `AgentResult` 读取，但不会增加输入估算。
+例如，先查 Loki 再读快照。第三轮同时发送之前的日志视图和读取页，分别计入 `query_loki` 和 `read_evidence`。读取仍会增加上下文和工具次数。末轮回填若未再发送，证据仍能从 `AgentResult` 读取，但不会增加输入估算。
 
 若自定义客户端的消息无法按 Chat Completions 协议编码，例如工具参数含非有限数值，仅对这批消息改用去掉 `usage` 的内部消息 JSON 近似估算。客户端仍收到原消息，OpenAI 兼容客户端的校验规则保持不变。
 
@@ -100,13 +132,13 @@ show_trace(result, {tool.name})
 
 每次 [AgentLoop.run()](../microsre/agent/loop.py) 创建独立的 [ContextManager](../microsre/context/manager.py)。CLI 将 [LLMSettings](../microsre/config/llm.py) 的 `context_budget` 传给循环。程序直接构造 `AgentLoop` 时，可显式传入 `context_budget` 和 `token_estimator`，省略预算时仍保留逐轮估算。
 
-1. 每轮调用一次 `manager.build(messages, tools)`，生成本轮 `ModelContext`。管理器隔离输入快照，调用 `estimate_context()` 创建 [ContextRound](../microsre/agent/stats.py)，按需用 [ContextBudget](../microsre/context/budget.py) 比较本轮估算输入与预算。
+1. 每轮调用一次 `manager.build(messages, tools)`，生成本轮 `ModelContext`。管理器用 `prepare_context()` 处理输入副本并创建 [ContextRound](../microsre/agent/stats.py)，按需用 [ContextBudget](../microsre/context/budget.py) 比较实际发送版本的估算输入与预算。
 2. 循环将 `context.stats` 加入调查统计。每次调用 `LLMClient.chat()` 都从 `context.messages` 和 `context.tools` 取得新的深拷贝。即便客户端原地改动嵌套参数或 Schema，重试也能从同一份快照恢复原输入。
 3. 循环负责模型重试、记录服务端用量、执行工具和追加原始历史。统计只保存计数、分工具分布及预算信息。管理器只在本次调查期间保留最近一轮输入快照。
 
 ### 增量估算和失效
 
-管理器按内容比较工具定义和历史前缀，包含嵌套字段、值类型和键顺序。历史只追加且工具定义未变时，复用旧计数，仅复制并估算新增消息。旧历史仍完整发送，缓存仅省去重复估算。等长替换、缩短历史或更改工具定义都会触发全量重估。也可以调用 `manager.invalidate_cache()` 强制下一轮重新估算，轮次编号继续递增。
+管理器保留上轮原始前缀和发送快照，按嵌套内容、值类型和键顺序比较原始历史与工具定义。仅追加完整批次时复用已准备的消息和计数，只处理新增部分。等长替换、缩短历史、更改工具定义或调用 `manager.invalidate_cache()` 都会从原始历史重新构建输入，逻辑轮次继续递增。
 
 ## 统计口径
 
@@ -119,6 +151,10 @@ show_trace(result, {tool.name})
 | `row.usage` | 本轮收到的服务端 `prompt_tokens`、`completion_tokens`、`total_tokens`。按字段保留 `None` 和真实的 0 |
 | `row.tool_result_tokens_by_name`、`row.tool_result_ratio` | 本轮输入中各工具历史结果的估算值，以及全部工具结果占本轮估算输入的比例。估算总量为 0 时比例记 0 |
 | `row.budget` | 未开启时为 `None`。开启时提供 `input_budget_tokens`、`usage_ratio`、`status`、`remaining_tokens`、`exceeded_tokens` |
+| `row.estimated_input_tokens_before_compression`、`row.estimated_input_tokens` | 同一轮使用完整工具结果和实际发送版本时的估算输入。其余消息、提示词和工具定义完全相同 |
+| `row.compressed_result_count`、`row.saved_tokens`、`row.savings_ratio` | 本轮展示的精简结果数、节省的估算 Token 和占压缩前输入的比例 |
+| `stats.cumulative_estimated_input_tokens_before_compression`、`stats.saved_tokens`、`stats.savings_ratio` | 按逻辑轮累计的压缩前输入、节省量和两者的比值。分母为零时比例记 0 |
+| `stats.compressed_result_count` | 各轮精简结果的展示次数之和。同一历史结果随三轮输入发送计三次，同轮重试不再计入 |
 | `stats.peak_budget_round` | 使用率最高的一行。通过其 `round_number` 和 `budget.usage_ratio` 查看峰值轮和使用率，并列取最早一轮 |
 | `stats.warning_rounds`、`stats.exceeded_rounds` | 分别统计预警和超出预算的逻辑轮数。无预算样本时两项与峰值轮都为 `None` |
 | `stats.peak_context` | 估算输入最大的一行，并列取最早一轮。CLI 展示这一轮的工具分布 |
@@ -154,7 +190,18 @@ python -m pytest -v tests/test_context.py tests/integration/test_diagnosis.py
 python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http_history_and_configured_timeout
 python -m pytest -v tests/test_openai_compatible.py::test_evidence_in_http_request_and_estimate
 python -m pytest -v tests/test_evidence.py tests/integration/test_evidence.py
+python -m pytest -v tests/test_compression.py tests/test_compression_sources.py
+python -m pytest -v tests/test_openai_compatible.py::test_compression_in_http_request_and_retry
 python -m pytest -v tests/test_cli.py tests/test_display.py
 ```
 
 [联合调查回归](VALIDATION.md#离线回归)检查首轮即超出预算后能否继续取证、回填和回答。模拟 HTTP 测试从 SDK 发出的请求重算各部分，逐字节比较预算开启前后的请求正文，含同轮重试。离线结果不能替代真实模型的用量报告。
+
+下表是本次离线对照。两组都启用证据，直接构造 `AgentLoop`，保持相同消息和工具定义，只改变压缩阈值。数字为各逻辑轮输入的本地估算之和，不能用于推算模型费用或其他调查的节省比例。
+
+| 用例 | 阈值 | 关闭压缩 | 开启压缩 | 减少 |
+| --- | ---: | ---: | ---: | ---: |
+| [指标名发现与模拟 HTTP 重试](../tests/test_openai_compatible.py)，2 轮 | 128 | 2,880 | 2,054 | 826（28.68%） |
+| [Loki → 回读第二条日志 → Tempo](../tests/integration/test_evidence.py)，4 轮 | 512 | 18,688 | 13,552 | 5,136（27.48%） |
+
+第一组验证重试时请求正文逐字节一致。第二组的目标 `trace_id` 只出现在省略的日志中，回读后才用于查询 Tempo。两次调查各访问 Loki 一次，均保留 12 条原始日志。

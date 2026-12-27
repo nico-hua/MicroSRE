@@ -33,7 +33,7 @@ def _records(result: JsonValue) -> list[JsonValue]:
     return result if isinstance(result, list) else [result]
 
 
-def _page(entry: Evidence, offset: int, limit: int) -> dict[str, JsonValue]:
+def evidence_page(entry: Evidence, offset: int, limit: int) -> dict[str, JsonValue]:
     """保留查询范围及原始完整性信息，另行标记本页是否受字节上限影响。"""
     result = entry.result
     records = _records(result)
@@ -111,4 +111,4 @@ class ReadEvidence(Tool):
         entry = self._store.get(params.evidence_id)
         if entry is None:
             raise ToolArgumentError(hint="本次调查中没有该证据，请核对已返回的 evidence_id。")
-        return _page(entry, params.offset, params.limit)
+        return evidence_page(entry, params.offset, params.limit)
