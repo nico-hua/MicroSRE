@@ -56,7 +56,7 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 | `agent` | 执行循环、消息历史、系统提示词、轮数控制和统计。通过接口调用模型和工具，不直接依赖 HTTP 框架或供应商 SDK。 |
 | `llm` | 适配模型请求与响应，隔离供应商 SDK，允许注入 Mock 或 Fake 实现。 |
 | `tools` | `builtin/` 只放无外部依赖的系统工具。按数据源分包，如 `prometheus/client.py` 负责 HTTP 请求与响应校验，`prometheus/tools.py` 定义参数并转换结果。`loader.py` 按命令装配工具和管理连接，`registry.py` 负责注册、校验、判重与批量调度。MCP 异步通信留在 `tools/mcp/` 内。 |
-| `context` | 处理工具结果和历史压缩，保留调用配对及证据引用。 |
+| `context` | 复用模型请求格式，离线估算各轮输入组成和工具结果占用。只读统计，不修改或裁剪历史。 |
 | `diagnosis` | 管理证据，分析调用链，生成带引用的报告。 |
 | `api` | 解析 HTTP 参数，调用核心服务，输出 SSE（服务端推送的事件流）。 |
 | `storage` | 持久化会话、调查记录和必要的执行状态。 |
@@ -65,6 +65,7 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 ## Agent 执行约束
 
 - 调查只按模型轮数设限。`--max-steps` 优先于 `.env` 的 `AGENT_MAX_STEPS`，默认 10，必须为正整数。每次 `run()` 独立记录工具次数、Token 和总耗时，这三项只用于统计。
+- [上下文统计](docs/CONTEXT.md)按逻辑轮次在首次请求前取样。重试不重复累计估算，未再发送的末轮结果不计入。只按当批调用 ID 归属工具结果。估算值不能补齐服务端缺报，真实零值须保留。协议变化时用模拟 HTTP 请求核对统计范围。
 - 模型每次请求使用 `LLM_TIMEOUT_SECONDS`。SDK 自动重试保持关闭，由循环按 `LLM_MAX_RETRIES` 对可恢复的模型错误进行指数退避。重试计入实际请求数，不增加轮数，不重放工具。
 - 每轮将全部工具请求一次性交给 `ToolRegistry.execute_batch()`。在调用线程按请求顺序校验、标准化和跨轮判重，按原始索引收齐结果并汇总统计。成功和失败都保留 `tool_call_id`，按请求顺序回填完毕才能进入下一轮。最后一轮也要完整回填。正常停止原因只有 `final_answer` 和 `max_steps`。
 - `tools.toml` 中 `[tools]` 的 `max_concurrency` 为正整数，默认 4，设为 1 时严格按请求顺序串行。并发上限不限制请求总数。新工具默认独占执行，确认线程安全后才声明 `supports_concurrency = True`。共享同一 MCP 客户端的工具用 `concurrency_group` 标识该实例，每组只提交队首，排队不占用线程。
@@ -113,6 +114,6 @@ Docker 工具用可注入的命令执行器和可控时钟验证隔离、超时�
 
 - 不配置 GitHub Actions、CI/CD、pre-commit 或 Git Hooks。
 - 不擅自切换分支、重新初始化仓库、暂存、提交或推送。禁止破坏性 Git 操作。不得提交 `.env`、密钥、本地数据库或运行日志。用户要求提交时用清晰的 Conventional Commits 信息，如 `test(cli): 覆盖非法参数`。
-- `docs/` 包含[架构设计](docs/ARCHITECTURE.md)、[Agent 工具设计](docs/TOOLS.md)、[开发进度](docs/PROGRESS.md)、[CLI 使用指南](docs/CLI.md)和[微服务实验环境设计](docs/LAB.md)。按变更范围更新文档。修改实验接口、服务拓扑或错误映射时，同步检查实验设计和 README 中的复现步骤。
+- `docs/` 包含[架构设计](docs/ARCHITECTURE.md)、[Agent 工具设计](docs/TOOLS.md)、[上下文统计](docs/CONTEXT.md)、[开发进度](docs/PROGRESS.md)、[CLI 使用指南](docs/CLI.md)、[实验环境设计](docs/LAB.md)和[联合验收](docs/VALIDATION.md)。按变更范围更新文档。修改实验接口、服务拓扑或错误映射时，同步检查实验设计和 README 中的复现步骤。
 - 完成开发任务后，在开发进度中用 `## YYYY-MM-DD` 记录当天实际完成的工作。日期从新到旧排列，同一天合并在一个标题下，用几条短句概括主要改动和必要的验证结果。
 - 交付前运行 `git diff --check` 和 `git status --short`，另行核对新增未跟踪文件，确认变更范围。

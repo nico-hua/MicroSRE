@@ -1,20 +1,25 @@
 """在 MicroSRE 消息和 Chat Completions 的 function 协议之间转换。"""
 
+from __future__ import annotations
+
 import json
 import math
 from collections.abc import Sequence
-
-from openai.types.chat import (
-    ChatCompletion,
-    ChatCompletionFunctionToolParam,
-    ChatCompletionMessageFunctionToolCallParam,
-    ChatCompletionMessageParam,
-)
+from typing import TYPE_CHECKING
 
 from microsre.agent.messages import Message, ToolCall
 from microsre.agent.stats import TokenUsage
 from microsre.llm.exceptions import LLMError, LLMInvalidResponseError, LLMUnsupportedToolError
 from microsre.tools.base import ToolDefinition
+
+if TYPE_CHECKING:
+    # 离线统计也复用请求转换，运行时只需要普通字典和消息对象。
+    from openai.types.chat import (
+        ChatCompletion,
+        ChatCompletionFunctionToolParam,
+        ChatCompletionMessageFunctionToolCallParam,
+        ChatCompletionMessageParam,
+    )
 
 
 def tool_parameters(tools: Sequence[ToolDefinition]) -> list[ChatCompletionFunctionToolParam]:

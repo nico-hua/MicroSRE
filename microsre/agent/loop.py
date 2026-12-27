@@ -6,6 +6,8 @@ from copy import deepcopy
 
 from microsre.agent.messages import AgentResult, Message
 from microsre.agent.stats import ExecutionStats
+from microsre.context.stats import estimate_context
+from microsre.context.tokens import HeuristicTokenEstimator, TokenEstimator
 from microsre.llm.base import LLMClient
 from microsre.llm.exceptions import LLMError
 from microsre.tools.base import Tool
@@ -24,6 +26,7 @@ class AgentLoop:
         max_steps: int = 10,
         max_retries: int = 2,
         system_prompt: str | None = None,
+        token_estimator: TokenEstimator | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -40,6 +43,9 @@ class AgentLoop:
         self._clock = clock
         self._sleep = sleep
         self._system_prompt = system_prompt
+        self._token_estimator = (
+            token_estimator if token_estimator is not None else HeuristicTokenEstimator()
+        )
         self._registry = registry if registry is not None else ToolRegistry(tools or ())
 
     def run(self, question: str) -> AgentResult:
@@ -87,11 +93,21 @@ class AgentLoop:
             # 每次尝试使用独立副本，避免客户端修改历史或后续请求中的工具定义。
             history = deepcopy(messages)
             definitions = registry.get_definitions()
+            if attempt == 0:
+                # 在发送前取样。未进入下一轮的末尾工具结果不属于已发送上下文。
+                previous = stats.context_rounds[-1] if stats.context_rounds else None
+                context = estimate_context(history, definitions, self._token_estimator, previous)
+                stats.context_rounds.append(context)
+
             stats.model_request_count += 1
             if attempt:
                 stats.retry_count += 1
             try:
                 reply = self._llm.chat(history, definitions)
+                context.model_request_count = attempt + 1
+                context.retry_count = attempt
+                if reply.usage is not None:
+                    context.usage = reply.usage.model_copy()
                 return reply.model_copy(deep=True)
             except LLMError as exc:
                 # 异常请求也可能消耗 Token，不能把未知用量当成零。

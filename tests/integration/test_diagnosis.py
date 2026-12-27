@@ -94,6 +94,21 @@ def _run(
     assert result.stop_reason == "final_answer"
     assert result.stats.model_request_count == len(model.histories)
     assert model.histories[-1] == result.messages[:-1]
+    # 将每条逻辑轮次记录展开到真实请求，同轮重试必须沿用同一个历史长度。
+    rounds = result.stats.context_rounds
+    assert len(rounds) == result.stats.model_call_count
+    assert [row.message_count for row in rounds for _ in range(row.model_request_count)] == [
+        len(history) for history in model.histories
+    ]
+    assert sum(row.retry_count for row in rounds) == result.stats.retry_count
+    for row in rounds:
+        sent = result.messages[: row.message_count]
+        assert row.tool_count == 8 and row.tool_definition_tokens > 0
+        assert row.system_tokens > 0 and row.user_tokens > 0
+        assert set(row.tool_result_tokens_by_name) == {
+            call.name for message in sent for call in message.tool_calls
+        }
+        assert row.usage == TokenUsage()
     for history in model.histories:
         assert history == result.messages[: len(history)]
         ids = [call.tool_call_id for m in history for call in m.tool_calls]

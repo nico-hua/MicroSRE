@@ -303,6 +303,7 @@ def test_ask_uses_selected_tools_in_order(tmp_path: Path, monkeypatch: pytest.Mo
     assert isinstance(feedback.result, dict) and feedback.result["source"] == "system_clock"
     assert feedback.result["iso8601"] and "unix_timestamp" in feedback.result
     assert "调用次数" not in result.output
+    assert not result.stderr
 
 
 def test_reasoning_alone_is_not_an_answer(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -376,9 +377,50 @@ def test_ask_follows_the_evidence_and_shows_only_safe_activity(
     assert "模型总请求次数 3" in trace and "重试次数 0" in trace
     assert "工具执行次数 3" in trace
     assert "输入 Token 未知" in trace and "输出 Token 未知" in trace and "总 Token 未知" in trace
+    assert "实际输入峰值 未知" in trace
     assert "总耗时" in trace and "停止原因" in trace and "final_answer" in trace
     for hidden in ("中间分析不可见", "私密参数", "Redis connection refused", "排查订单"):
         assert hidden not in result.output
+
+
+def test_verbose_context_distinguishes_estimates_and_reported_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """按轮展示输入构成，合并未注册工具的统计，不回显原始名称或消息。"""
+    registry = ToolRegistry([FakeTool({"私密参数": "私密结果"})])
+    monkeypatch.setattr(cli, "load_tool_registry", lambda: nullcontext(registry))
+    calls = [
+        ToolCall(tool_call_id="私密标识", name="fake_logs", arguments={"service": "私密参数"}),
+        ToolCall(tool_call_id="b", name="私密名称一"),
+        ToolCall(tool_call_id="c", name="私密名称二"),
+    ]
+    model = FakeLLM(
+        Message(role="assistant", content="私密分析", tool_calls=calls),
+        Message(role="assistant", content="结论", usage=TokenUsage(prompt_tokens=0)),
+    )
+    use_model(monkeypatch, model)
+    result = CliRunner().invoke(app, ["ask", "私密问题", "--verbose"])
+
+    assert result.exit_code == 0, result.exception
+    assert result.stdout.strip() == "结论"
+    assert "私密" not in result.output and "不可信" not in result.output
+    context = result.stderr.partition("逐轮上下文")[2]
+    header = "轮次 System User Assistant 工具定义 工具结果 估算输入 实际输入"
+    assert header in " ".join(context.split())
+    table, _, _ = context.partition("估算输入峰值")
+    first, second = [line.split() for line in table.splitlines() if line.strip()[:1].isdigit()]
+    assert first[0] == "1" and first[-1] == "未知"
+    assert second[0] == "2" and second[-1] == "0"
+    assert first[3] == first[5] == "0"
+    assert int(second[3]) > 0 and int(second[5]) > 0
+    peak = int(second[6])
+    assert f"估算输入峰值 {peak}（第 2 轮）" in context
+    assert f"按轮累计估算输入 {int(first[6]) + peak}" in context
+    assert "实际输入峰值 0" in context
+    assert f"峰值轮工具结果占估算输入 {int(second[5]) / peak:.1%}" in context
+    tools = context.partition("峰值轮工具结果（估算 Token）")[2].splitlines()[0].split()
+    assert sorted(tools[::2]) == ["fake_logs", "未知工具"]
+    assert sum(map(int, tools[1::2])) == int(second[5])
 
 
 @pytest.mark.parametrize(
@@ -485,6 +527,7 @@ def test_old_limits_do_not_interrupt_investigation(
     assert "停止原因 final_answer" in result.stderr and "中间回答" not in result.output
     assert "工具执行次数 2" in result.stderr and "总耗时 180.00 秒" in result.stderr
     assert "输入 Token 37" in result.stderr and "输出 Token 13" in result.stderr
+    assert "实际输入峰值 30" in result.stderr
     assert "总 Token 50" in result.stderr and "不完整" not in result.stderr
     assert "ignored-marker" not in result.output
 

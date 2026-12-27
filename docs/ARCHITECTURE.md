@@ -117,7 +117,10 @@ flowchart TD
     Steps -->|否| Stop["返回 max_steps，保留历史和统计"]
     Steps -->|是| Round["开始一轮，模型轮数加一"]
     Round --> Definitions["调用 get_definitions 取得工具定义副本"]
-    Definitions --> Chat["发送请求，记录实际请求次数"]
+    Definitions --> First{"本轮首次请求？"}
+    First -->|是| Estimate["估算输入，记录本轮上下文"]
+    Estimate --> Chat["发送请求，记录实际请求次数"]
+    First -->|重试| Chat
     Chat --> Outcome{"请求成功？"}
     Outcome -->|否| Retry{"可恢复且还有重试次数？"}
     Retry -->|否| Error["抛出脱敏的模型异常"]
@@ -201,9 +204,17 @@ CLI 把同一个解析后的上限传给 `build_system_prompt(steps)` 和 `Agent
 | `model_call_count`、`model_request_count`、`retry_count` | 每轮首次请求计一轮。实际请求数包含初次请求和已发出的重试。 |
 | `tool_call_count`、`tool_execution_count` | 前者包括所有请求。后者只统计通过查找、校验和判重后进入工具实现的次数。 |
 | `usage`、`usage_complete` | 分别累计已报告的输入、输出和总 Token。未报告过的字段为 `None`，真实零值保留。任一请求失败或缺报时标记统计不完整。 |
+| `context_rounds` | 按逻辑轮次保存输入组成、历史与工具数量、分工具结果占用、模型请求和重试次数及本轮回复报告的用量。 |
+| `peak_context`、`peak_reported_input_tokens`、`cumulative_estimated_input_tokens` | 分别取估算输入峰值轮、已报告的单轮实际输入峰值和各轮估算输入之和。 |
 | `elapsed_seconds` | 从 `run()` 开始到返回结果的单调时钟差，包含模型调用、退避和工具处理，不含 CLI 初始化、MCP 工具发现与排版。 |
 
 适配层从同一 HTTP 响应的原始 JSON 校验非负整数，避免 SDK 把布尔值或数字字符串转换为用量。下一轮历史不发送 `usage`。
+
+### 逐轮上下文
+
+每轮首次请求前，[estimate_context](../microsre/context/stats.py) 复用协议转换函数，将每条消息和整份工具列表分别编码为紧凑 JSON，交给可注入的 [TokenEstimator](../microsre/context/tokens.py)。默认实现按字符类别离线估算。工具清单在本次调查内固定，历史只追加，后续轮次复用前一轮计数，只处理新增的助手与工具消息。每批按调用 ID 重新匹配工具名。
+
+重试沿用同一行，成功时单独记录该回复的实际用量。停在 `max_steps` 时，历史中最后一批未再发送的请求和结果不进入上下文统计。统计不参与轮数、重试或工具调度。详见[估算方法与示例](CONTEXT.md)及[离线测试](../tests/test_context.py)。
 
 [工具执行测试](../tests/test_executor.py)验证单次调用和连续判重。[循环测试](../tests/test_execution.py)验证轮数、超时、配对与状态隔离。[批处理测试](../tests/test_concurrency.py)通过同步点控制完成顺序，检查并发上限和消息回填。[MCP 并发测试](../tests/test_mcp_concurrency.py)检查同一会话排队、跨会话并发和中断时的清理顺序。
 

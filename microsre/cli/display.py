@@ -1,6 +1,7 @@
 """在命令行展示最终回答、脱敏调用记录和执行统计。"""
 
 import re
+from collections import Counter
 
 from rich import box
 from rich.console import Console
@@ -8,6 +9,7 @@ from rich.table import Table
 from rich.text import Text
 
 from microsre.agent.messages import AgentResult, ToolCall, ToolResult
+from microsre.agent.stats import ExecutionStats
 from microsre.config import CONFIG_KEYS
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
@@ -55,6 +57,11 @@ def format_answer(answer: str) -> str:
     return re.sub(r"(?a)\bsk-[a-zA-Z0-9_-]{8,}", "[已隐藏]", text).strip()
 
 
+def _tool_label(name: str, tool_names: set[str]) -> str:
+    """工具名来自模型请求，只允许展示本次已注册的名称。"""
+    return name if name in tool_names else "未知工具"
+
+
 def _argument_summary(call: ToolCall) -> str:
     """只显示有界的数量限制，隐藏自由文本和其他未经确认的参数。"""
     args = call.arguments
@@ -81,6 +88,60 @@ def _token_count(count: int | None) -> str:
     return "未知" if count is None else str(count)
 
 
+def _show_context(console: Console, stats: ExecutionStats, tool_names: set[str]) -> None:
+    """逐轮对照本地估算和服务端用量，并展示估算输入峰值轮的工具结果构成。"""
+    peak = stats.peak_context
+    if peak is None:
+        return
+
+    table = Table(
+        title="逐轮上下文（Token，除实际输入外均为估算）",
+        box=box.SIMPLE,
+        header_style="bold cyan",
+        collapse_padding=True,
+        pad_edge=False,
+    )
+    for label in (
+        "轮次",
+        "System",
+        "User",
+        "Assistant",
+        "工具定义",
+        "工具结果",
+        "估算输入",
+        "实际输入",
+    ):
+        table.add_column(label, justify="right")
+    for row in stats.context_rounds:
+        table.add_row(
+            str(row.round_number),
+            str(row.system_tokens),
+            str(row.user_tokens),
+            str(row.assistant_tokens),
+            str(row.tool_definition_tokens),
+            str(row.tool_result_tokens),
+            str(row.estimated_input_tokens),
+            _token_count(row.usage.prompt_tokens),
+        )
+    console.print(table)
+    console.print(
+        f"估算输入峰值 {peak.estimated_input_tokens}（第 {peak.round_number} 轮）"
+        f"    峰值轮工具结果占估算输入 {peak.tool_result_ratio:.1%}"
+    )
+
+    # 多个未注册名称共用一个展示项，仍保留它们贡献的全部 Token。
+    counts: Counter[str] = Counter()
+    for name, tokens in peak.tool_result_tokens_by_name.items():
+        counts[_tool_label(name, tool_names)] += tokens
+    if counts:
+        details = "    ".join(f"{label} {tokens}" for label, tokens in counts.most_common())
+        console.print(f"峰值轮工具结果（估算 Token）  {details}")
+    console.print(
+        f"按轮累计估算输入 {stats.cumulative_estimated_input_tokens}"
+        f"    实际输入峰值 {_token_count(stats.peak_reported_input_tokens)}（仅计服务端已报告值）"
+    )
+
+
 def show_trace(result: AgentResult, tool_names: set[str]) -> None:
     """调查结束后将脱敏记录和执行循环的统计写入标准错误。"""
     console = Console(stderr=True, markup=False, highlight=False)
@@ -101,7 +162,7 @@ def show_trace(result: AgentResult, tool_names: set[str]) -> None:
         for call in message.tool_calls:
             table.add_row(
                 str(table.row_count + 1),
-                call.name if call.name in tool_names else "未知工具",
+                _tool_label(call.name, tool_names),
                 _argument_summary(call),
                 _status(results.get(call.tool_call_id)),
             )
@@ -109,6 +170,7 @@ def show_trace(result: AgentResult, tool_names: set[str]) -> None:
         console.print(table)
 
     stats = result.stats
+    _show_context(console, stats, tool_names)
     usage = stats.usage
     console.print(
         f"模型调用次数 {stats.model_call_count} 轮    模型总请求次数 {stats.model_request_count}"

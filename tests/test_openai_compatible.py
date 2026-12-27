@@ -18,6 +18,7 @@ from typer.testing import CliRunner
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
 from microsre.config import LLMSettings, load_llm_settings
+from microsre.context.tokens import HeuristicTokenEstimator
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
     LLMConfigurationError,
@@ -417,6 +418,23 @@ def test_agent_retry_keeps_http_history_and_configured_timeout(tmp_path: Path) -
     assert result.stats.usage.total_tokens == 25 and not result.stats.usage_complete
     assert result.stop_reason == "final_answer" and result.final_answer == "订单服务报错。"
     assert clock.waits == [1, 2]
+
+    def estimate(value: object) -> int:
+        """从 SDK 实际发出的 JSON 重算，不使用本地消息模型或协议转换函数。"""
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        return HeuristicTokenEstimator().estimate(text)
+
+    initial, followup = result.stats.context_rounds
+    sent = json.loads(fourth.content)
+    user, assistant, observation = sent["messages"]
+    assert initial.user_tokens == followup.user_tokens == estimate(user)
+    assert (
+        initial.tool_definition_tokens == followup.tool_definition_tokens == estimate(sent["tools"])
+    )
+    assert followup.assistant_tokens == estimate(assistant)
+    assert followup.tool_result_tokens_by_name == {tool.name: estimate(observation)}
+    assert (initial.usage.prompt_tokens, followup.usage.prompt_tokens) == (5, 15)
+    assert (followup.model_request_count, followup.retry_count) == (3, 2)
 
 
 def test_payment_investigation_with_function_calling() -> None:

@@ -11,6 +11,44 @@ class TokenUsage(BaseModel, extra="forbid", strict=True):
     total_tokens: int | None = Field(default=None, ge=0)
 
 
+class ContextRound(BaseModel, extra="forbid"):
+    """一个逻辑轮次的输入估算、实际请求次数和服务端用量，不保存消息正文。"""
+
+    round_number: int
+    message_count: int
+    tool_count: int
+    system_tokens: int = 0
+    user_tokens: int = 0
+    assistant_tokens: int = 0
+    tool_definition_tokens: int = 0
+    tool_result_tokens_by_name: dict[str, int] = Field(default_factory=dict)
+    model_request_count: int = 0
+    retry_count: int = 0
+    usage: TokenUsage = Field(default_factory=TokenUsage)
+
+    @property
+    def tool_result_tokens(self) -> int:
+        """汇总本轮输入中所有成功和失败的历史工具结果。"""
+        return sum(self.tool_result_tokens_by_name.values())
+
+    @property
+    def estimated_input_tokens(self) -> int:
+        """按互不重叠的五类输入求和，不包含本轮模型输出。"""
+        return (
+            self.system_tokens
+            + self.user_tokens
+            + self.assistant_tokens
+            + self.tool_definition_tokens
+            + self.tool_result_tokens
+        )
+
+    @property
+    def tool_result_ratio(self) -> float:
+        """返回工具结果占本轮估算输入的比例，估算总量为零时返回零。"""
+        total = self.estimated_input_tokens
+        return self.tool_result_tokens / total if total else 0.0
+
+
 class ExecutionStats(BaseModel, extra="forbid"):
     """每次调查独立计数，模型重试和工具拒绝都与正常执行分开记录。"""
 
@@ -22,6 +60,23 @@ class ExecutionStats(BaseModel, extra="forbid"):
     elapsed_seconds: float = 0.0
     usage: TokenUsage = Field(default_factory=TokenUsage)
     usage_complete: bool = True
+    context_rounds: list[ContextRound] = Field(default_factory=list)
+
+    @property
+    def peak_context(self) -> ContextRound | None:
+        """返回估算输入最大的轮次，并列时取最早一轮。"""
+        return max(self.context_rounds, key=lambda row: row.estimated_input_tokens, default=None)
+
+    @property
+    def peak_reported_input_tokens(self) -> int | None:
+        """只比较服务端实际报告的单轮输入，全部缺失时保留未知。"""
+        counts = (row.usage.prompt_tokens for row in self.context_rounds)
+        return max((count for count in counts if count is not None), default=None)
+
+    @property
+    def cumulative_estimated_input_tokens(self) -> int:
+        """累计每轮发送的上下文，重复出现的历史计入各轮，同轮重试只算一次。"""
+        return sum(row.estimated_input_tokens for row in self.context_rounds)
 
     def record_usage(self, usage: TokenUsage | None) -> None:
         """只累加已报告的各项数值，不从其他字段推算缺失的总量。"""
