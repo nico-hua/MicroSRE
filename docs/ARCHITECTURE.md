@@ -8,7 +8,7 @@
 
 1. [config/loader.py](../microsre/config/loader.py) 按需读取当前工作目录的 `.env`，兼容 UTF-8 BOM。关闭变量插值，系统环境变量不能覆盖或补齐字段。
 2. [config/agent.py](../microsre/config/agent.py) 的 `resolve_max_steps()` 优先采用正整数 `--max-steps`，其次读取 `AGENT_MAX_STEPS`，均未指定时使用 10。命令行已指定轮数时不校验被覆盖的文件值。
-3. [config/llm.py](../microsre/config/llm.py) 的 `load_llm_settings()` 校验模型配置。`ask` 用 `LLMSettings` 创建 `OpenAICompatibleClient`，由客户端管理连接、单次超时和额外重试次数。`ask` 将客户端、注册器、轮数上限、可选的输入预算和压缩阈值、[系统提示词](../microsre/agent/prompts.py)传给 `AgentLoop`。
+3. [config/llm.py](../microsre/config/llm.py) 的 `load_llm_settings()` 校验模型配置。`ask` 用 `LLMSettings` 创建 `OpenAICompatibleClient`，由客户端管理连接、单次超时和额外重试次数。`ask` 将客户端、注册器、轮数上限、[上下文预算与两种压缩设置](CONTEXT.md)、[系统提示词](../microsre/agent/prompts.py)传给 `AgentLoop`。
 4. `ask` 在上下文管理器内调用 `run(question)`，退出时释放连接。最终答案写入标准输出，调查记录和错误写入标准错误。轮数用完仍无终答时以退出码 3 结束，不展示中间回答。
 
 启用 `--verbose` 或 `-v` 时，[cli/display.py](../microsre/cli/display.py) 根据 `AgentResult` 按轮展示脱敏记录和统计。每轮独立按 `tool_call_id` 匹配请求与结果，避免跨轮复用标识时发生误配。
@@ -122,18 +122,29 @@ CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](..
 
 | 每轮调用 | 负责的工作 |
 | --- | --- |
-| `ContextManager.build()` | 根据原始历史与工具定义构建一次 `ModelContext`，处理可选压缩、输入估算与预算检查。 |
+| `ContextManager.build()` | 组装本轮候选输入，估算 Token 并检查预算。按需更新历史摘要，返回最终的 `ModelContext`。 |
 | [LLMClient.chat_with_retry()](../microsre/llm/base.py) | 完成一次模型决策。每次实际请求用独立副本调用 `chat()`，成功后用 `ChatResult` 返回助手消息和实际尝试次数。 |
 | `ExecutionStats.record_round()` | 登记一条上下文记录，统一累计逻辑轮数、请求和重试次数、服务端用量及其完整性。 |
 | `ToolRegistry.execute_for_step()` | 仅当助手请求工具时执行。按本轮请求顺序返回已配对的结果，包含可用的证据编号。 |
+| `ContextManager.build_tool_messages()` | 在证据保存后处理单条结果压缩，返回按请求顺序排列的工具消息，末轮也执行。 |
 
-`AgentRunner` 维护原始消息顺序，每次决策成功后只追加一条助手消息，随后逐条追加对应的工具消息。正常结束后，`AgentLoop` 记录总耗时并返回同一个 `AgentResult`。再次调用 `run(question)` 会重新创建历史、统计、判重状态和上下文缓存，启用证据时也会重新建库。
+`AgentRunner` 每次决策成功后只追加一条助手消息，随后追加全部配对的工具消息。`AgentResult.messages` 保留完整交互顺序，包含写入时已精简的结果，不含摘要请求和回复。正常结束后，`AgentLoop` 记录总耗时并返回同一个 `AgentResult`。历史、统计、判重状态、上下文缓存、摘要和证据都不会跨调查共享。
 
 ```mermaid
 flowchart TD
     Start["AgentLoop.run 启动计时，创建本次调查状态"] --> Init["ContextManager.build_initial_messages"]
     Init --> Spec["组装 AgentRunSpec，调用一次 AgentRunner.run"]
-    Spec --> Build["获取工具定义，ContextManager.build 构建本轮快照"]
+    subgraph Context["ContextManager.build"]
+        Build["估算固定消息、已有摘要、近期历史和工具定义"] --> Check{"已开启历史压缩且超预算？"}
+        Check -->|否| Snapshot["生成主模型快照和本轮统计"]
+        Check -->|是| Compact["HistoryCompactor 按完整批次选择历史，增量摘要"]
+        Compact --> Validate{"摘要有效、有收益且输入未超限？"}
+        Validate -->|是| Commit["更新摘要和覆盖边界"]
+        Commit --> Snapshot
+        Validate -->|仍超限且可继续裁剪| Compact
+        Validate -->|无法安全继续| Abort["抛出 ContextWindowExceededError"]
+    end
+    Spec --> Build
     subgraph Client["LLMClient.chat_with_retry"]
         Copy["复制本轮消息和工具定义"] --> Chat["chat 发出一次请求"]
         Chat --> Success{"请求成功？"}
@@ -141,7 +152,7 @@ flowchart TD
         Retry -->|是| Wait["指数退避"]
         Wait --> Copy
     end
-    Build --> Copy
+    Snapshot --> Copy
     Retry -->|否| Error["AgentRunner 记录失败轮次后抛出原异常"]
     Success -->|是| Record["ExecutionStats.record_round 登记一次决策"]
     Record --> Save["AgentRunner 追加 assistant 消息"]
@@ -149,10 +160,11 @@ flowchart TD
     Calls -->|否| Answer["final_answer"]
     subgraph Registry["ToolRegistry.execute_for_step"]
         Batch["execute_batch 校验、判重并调度"] --> Verify["按原顺序核对整批调用 ID"]
-        Verify --> Evidence["按需保存证据，返回全部结果"]
+        Verify --> Evidence["按需保存完整证据，返回已配对的结果"]
     end
     Calls -->|是| Batch
-    Evidence --> Append["AgentRunner 按请求顺序追加 tool 消息"]
+    Evidence --> Prepare["ContextManager.build_tool_messages 按需精简单条结果"]
+    Prepare --> Append["AgentRunner 按请求顺序追加 tool 消息"]
     Append --> Next{"还有可用轮次？"}
     Next -->|是| Build
     Next -->|否| Limit["max_steps"]
@@ -168,7 +180,7 @@ CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`�
 
 只有 `max_steps` 限制调查轮数，默认 10。每轮模型可以请求多个工具，即使最后一轮也要为每个请求回填一条结果。没有工具请求时返回 `final_answer`。若最后一轮仍有工具请求，全部处理完后返回 `max_steps`，`final_answer` 字段为 `None`。模型异常和用户中断沿异常路径处理。
 
-`LLM_TIMEOUT_SECONDS` 只控制模型请求的网络超时，默认 30 秒，每次请求独立使用。`LLM_MAX_RETRIES` 控制每轮额外重试次数，默认 2 次，0 表示关闭。SDK 自动重试保持关闭。`LLMClient.chat_with_retry()` 按 `LLMError.retryable` 决定是否重试，等待函数可注入，便于离线测试。
+`LLM_TIMEOUT_SECONDS` 只控制模型请求的网络超时，默认 30 秒，每次请求独立使用。每次主模型决策和每批摘要各自使用 `LLM_MAX_RETRIES`，默认允许额外重试 2 次，0 表示关闭。SDK 自动重试保持关闭。`LLMClient.chat_with_retry()` 按 `LLMError.retryable` 决定是否重试，等待函数可注入，便于离线测试。
 
 - 连接失败、超时（包括 HTTP 408 和 504）、临时 429、500、502、503 可以重试。适配层根据错误码、错误类型及常见的额度不足提示区分临时限流和额度耗尽。
 - 认证失败、配置错误、协议错误、额度耗尽和永久请求错误不重试。模型决策最终失败时，`LLMClient` 将实际请求次数写入 `LLMError.attempts`。`AgentRunner` 记录这一轮的尝试次数和未知用量，原样抛出最后一次异常，不追加助手消息。
@@ -180,7 +192,7 @@ CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`�
 
 1. **按序准备**　调用线程先计入整批请求数，再按请求顺序查找工具、深拷贝参数、校验、标准化并判重。未通过的请求在原位置记录错误。整批准备完成后才开始执行。
 2. **有界并发**　注册器按工具的并发声明分段。对连续且可并发的请求，`ThreadPoolExecutor` 只接收可以开始执行的任务。任一任务完成后即可调度下一项。并发设置不进入模型参数。
-3. **按序汇总**　工作线程只标记自己的任务是否开始执行，返回结果或结构化错误。调用线程按原始索引收齐结果，汇总实际执行次数。调查中，`execute_for_step()` 随后核对配对并按需保存证据，`AgentRunner` 将结果写入原始历史。
+3. **按序汇总**　工作线程只标记自己的任务是否开始执行，返回结果或结构化错误。调用线程按原始索引收齐结果，汇总实际执行次数。调查中，`execute_for_step()` 随后核对配对并按需保存证据。`AgentRunner` 将上下文管理器构建的工具消息写入历史。
 
 | 调用类型 | 调度规则 |
 | --- | --- |
@@ -220,11 +232,13 @@ CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`�
 
 | 字段 | 统计方式 |
 | --- | --- |
-| `model_call_count`、`model_request_count`、`retry_count` | 每轮首次请求计一轮。实际请求数包含初次请求和已发出的重试。 |
+| `model_call_count`、`model_request_count`、`retry_count` | 只统计主模型决策。每轮首次请求计一轮。实际请求数包含初次请求和已发出的重试。 |
+| `history_compaction_count`、`summary_request_count`、`summary_retry_count` | 成功更新历史摘要的次数，以及摘要的实际请求数和重试数。一次更新可能分多批请求。 |
+| `summary_usage`、`summary_usage_complete` | 摘要请求的服务端用量及完整性。这部分已计入调查总用量。 |
 | `tool_call_count`、`tool_execution_count` | 前者包括所有请求。后者只统计通过查找、校验和判重后进入工具实现的次数。 |
-| `usage`、`usage_complete` | 分别累计已报告的输入、输出和总 Token。未报告过的字段为 `None`，真实零值保留。任一请求失败或缺报时标记统计不完整。 |
+| `usage`、`usage_complete` | 累计主模型及摘要请求已报告的输入、输出和总 Token。未报告过的字段为 `None`，真实零值保留。任一请求失败或缺报时标记统计不完整。 |
 | `context_rounds` | 按逻辑轮次保存输入组成、历史与工具数量、分工具结果占用、模型请求和重试次数及本轮回复报告的用量。 |
-| `compressed_result_count`、`saved_tokens`、`savings_ratio` | 按轮累计精简结果的展示次数和估算节省量，比例的分母是压缩前累计估算输入。同轮重试只计一次。 |
+| `compressed_result_count`、`saved_tokens`、`savings_ratio` | 只累计主模型实际看到的精简工具结果及其估算收益。同轮重试只计一次，已被摘要覆盖的记录不再计入。 |
 | `peak_context`、`peak_reported_input_tokens`、`cumulative_estimated_input_tokens` | 分别取估算输入峰值轮、已报告的单轮实际输入峰值和各轮估算输入之和。 |
 | `peak_budget_round`、`warning_rounds`、`exceeded_rounds` | 预算使用率峰值轮、预警轮数与超出预算的轮数。没有预算样本时均为 `None`。 |
 | `elapsed_seconds` | 从 `AgentLoop.run()` 开始到返回结果的单调时钟差，包含调查初始化、模型调用、退避和工具处理，不含 CLI 初始化、MCP 工具发现与排版。 |
@@ -233,13 +247,13 @@ CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`�
 
 ### 逐轮上下文
 
-每轮首次请求前，管理器调用 [prepare_context](../microsre/context/stats.py)，复用协议转换函数，将每条消息和整份工具列表分别编码为紧凑 JSON，交给可注入的 [TokenEstimator](../microsre/context/tokens.py)。管理器对照上轮原始前缀检查嵌套内容。历史仅追加完整批次且定义未变时，复用已准备的消息和计数，只处理新增部分。替换消息、历史变短、工具变化或显式清除缓存时全量重建，逻辑轮次不重置。
+**工具回填时**，启用证据且配置单条阈值后，[ToolResultCompressor](../microsre/context/compression.py) 核对工具名、当批调用 ID 与完整快照。只有超过阈值、每条记录都能独立回读且估算确有减少时，才把[结构化精简结果](CONTEXT.md#工具结果压缩)写入调查历史。此步骤完全在本地执行。最后一批即便不再发送也完成回填，但不计入输入统计。
 
-启用调查证据且设置 `LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS` 时，[ToolResultCompressor](../microsre/context/compression.py) 对超过阈值的成功消息核对工具、当批调用标识与证据快照。按[各来源的规则](CONTEXT.md#工具结果压缩)生成候选视图，用相同协议重新估算，并用 `read_evidence` 的分页函数检查单条回读。只有能复核且节省输入时才替换模型副本中的 `result`。`AgentResult.messages`、原始 `ToolResult` 和证据库不变。算法完全本地执行，不新增模型请求。
+**主模型决策前**，[上下文统计](../microsre/context/stats.py)复用协议转换和 [TokenEstimator](../microsre/context/tokens.py)。历史仅追加且工具定义、摘要和覆盖边界未变时复用已有估算。消息替换、历史缩短或工具变化时重新估算，无需重做单条压缩。若修改了摘要已覆盖的历史，旧摘要失效。
 
-若已配置窗口，[ContextBudget](../microsre/context/budget.py) 从窗口扣除输出预留和安全余量，按本轮实际发送版本的估算输入计算使用率。达到 80% 进入预警，严格超过 100% 才记为超出预算。结果只进入 `ContextRound.budget` 与统计摘要，未配置时为空。预算状态不触发压缩、修改请求参数或改变停止条件。
+[ContextBudget](../microsre/context/budget.py) 从窗口扣除输出预留和安全余量。使用率达到 80% 预警，严格超过 100% 且启用[历史压缩](CONTEXT.md#历史压缩与增量摘要)时才调用 [HistoryCompactor](../microsre/context/compactor.py)。它保留固定消息、工具定义及近期完整批次，将原始问题、旧摘要和新增待覆盖历史交给同一客户端总结。摘要请求不带工具，输出须通过结构、证据引用和长度校验。无法安全满足预算时抛出异常。关闭历史压缩时预算仅供观测。
 
-重试沿用同一行，成功时单独记录该回复的实际用量。停在 `max_steps` 时，历史中最后一批未再发送的请求和结果不进入上下文统计。统计不参与轮数、重试或工具调度。详见[估算方法与示例](CONTEXT.md)及[离线测试](../tests/test_context.py)。
+最终快照以独立的 `assistant` 文本承载历史摘要，`ContextRound.summary_tokens` 单独记录该消息的占用。预算、消息数量和工具占比按主模型实际接收的快照计算。摘要调用不增加调查轮次或证据轮次。主模型重试复用快照和统计行，不重新触发摘要。
 
 [工具执行测试](../tests/test_executor.py)验证单次调用和连续判重。[循环测试](../tests/test_execution.py)验证轮数、超时、配对与状态隔离。[批处理测试](../tests/test_concurrency.py)通过同步点控制完成顺序，检查并发上限和消息回填。[MCP 并发测试](../tests/test_mcp_concurrency.py)检查同一会话排队、跨会话并发和中断时的清理顺序。
 
@@ -273,7 +287,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http
 
 ## 模型与工具交互时序
 
-下面的[离线用例](../tests/test_execution.py)中，第一轮模型请求查询日志。第二轮先遇到连接失败和超时，第三次尝试才拿到回答。图中的服务端请求均由 `FakeLLM` 模拟。
+下面的[离线用例](../tests/test_execution.py)关闭了历史压缩。第一轮模型请求查询日志。第二轮先遇到连接失败和超时，第三次尝试才拿到回答。图中的服务端请求均由 `FakeLLM` 模拟。
 
 ```mermaid
 sequenceDiagram
@@ -299,6 +313,8 @@ sequenceDiagram
     R->>T: execute_for_step，round_number=1
     T->>T: 批量执行，核对 ID，按需保存证据
     T-->>R: ToolResult
+    R->>C: build_tool_messages，按需压缩单条结果
+    C-->>R: 按请求顺序返回工具消息
     R->>R: 追加 tool 消息
     R->>T: get_definitions()
     T-->>R: 工具定义副本

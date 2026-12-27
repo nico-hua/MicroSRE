@@ -18,6 +18,7 @@ from typer.testing import CliRunner
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import AgentResult, Message, ToolCall, ToolResult
 from microsre.config import LLMSettings, load_llm_settings
+from microsre.context.budget import ContextBudget
 from microsre.context.tokens import HeuristicTokenEstimator
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
@@ -429,7 +430,7 @@ def test_evidence_in_http_request_and_estimate(enabled: bool) -> None:
 
 @pytest.mark.parametrize("evidence_enabled", [False, True])
 def test_compression_in_http_request_and_retry(evidence_enabled: bool) -> None:
-    """对照相同数据的两次调查，压缩只减少发送的副本，不改历史、证据和服务端用量。"""
+    """对照两次调查，压缩回填与实际发送版本一致，不改完整证据和服务端用量。"""
     metrics = [f"service_{i}_request_duration_seconds_bucket" for i in range(51)]
 
     def investigate(threshold: int | None) -> tuple[AgentResult, bytes]:
@@ -473,20 +474,23 @@ def test_compression_in_http_request_and_retry(evidence_enabled: bool) -> None:
 
     baseline, plain = investigate(None)
     result, actual = investigate(128)
-    assert result.messages == baseline.messages
-    original = result.messages[2].tool_result
+    assert result.messages[:2] == baseline.messages[:2]
+    assert result.messages[3:] == baseline.messages[3:]
+    original = baseline.messages[2].tool_result
     assert original and original.result["metrics"] == metrics[:50]
     assert json.loads(plain)["messages"][-1]["content"] == original.model_dump_json()
     row = result.stats.context_rounds[-1]
     before = baseline.stats.context_rounds[-1].estimated_input_tokens
     assert row.estimated_input_tokens_before_compression == before
     if not evidence_enabled:
+        assert result.messages == baseline.messages
         assert actual == plain and result.evidence_index == []
         assert row.compressed_result_count == row.saved_tokens == 0
         return
 
     assert result.get_evidence("E001").result == original.result
     reply = json.loads(actual)["messages"][-1]
+    assert reply["content"] == result.messages[2].tool_result.model_dump_json()
     payload = json.loads(reply["content"])
     assert reply["tool_call_id"] == payload["tool_call_id"] == "c1"
     assert payload["status"] == "success" and payload["evidence_id"] == "E001"
@@ -499,6 +503,92 @@ def test_compression_in_http_request_and_retry(evidence_enabled: bool) -> None:
     assert row.compressed_result_count == result.stats.compressed_result_count == 1
     assert row.saved_tokens == result.stats.saved_tokens == before - row.estimated_input_tokens > 0
     assert row.savings_ratio == pytest.approx(row.saved_tokens / before)
+
+
+def test_summary_and_decision_retries_keep_separate_http_snapshots() -> None:
+    """摘要和主模型各重试一次，在 SDK 发送边界复核预算、工具定义和回填次数。"""
+    clock = FakeClock()
+    budget = ContextBudget(context_window=4600, reserved_output_tokens=512, safety_margin=88)
+    # 主请求携带大工具定义，加入结果后超限。无工具的摘要请求能够一次容纳整批。
+    tool = FakeTool({"order": "无错误记录。" * 300})
+    tool.description += "x" * 9000
+    call = function_call(arguments='{"service":"order"}')
+    summary = {
+        "findings": [{"text": "目前未查到错误记录。", "evidence_ids": []}],
+        "hypotheses": [],
+        "counter_evidence": [],
+        "pending_checks": ["核实时间窗口。"],
+    }
+    usage = {"prompt_tokens": 30, "completion_tokens": 4, "total_tokens": 34}
+    summary_usage = {"prompt_tokens": 17, "completion_tokens": 5, "total_tokens": 22}
+    replies = iter(
+        [
+            completion({"role": "assistant", "tool_calls": [call]}, "tool_calls", usage=usage),
+            httpx.Response(503, text=MARKER),
+            completion({"role": "assistant", "content": json.dumps(summary)}, usage=summary_usage),
+            httpx.Response(503, text=MARKER),
+            completion({"role": "assistant", "content": "还需核实时间窗口。"}, usage=usage),
+        ]
+    )
+    api = MockAPI(lambda _: next(replies))
+    with OpenAICompatibleClient(transport=api.transport, sleep=clock.sleep) as client:
+        result = AgentLoop(
+            client,
+            [tool],
+            system_prompt="据实回答。",
+            max_steps=2,
+            context_budget=budget,
+            history_compaction_enabled=True,
+            summary_max_tokens=512,
+            clock=clock,
+        ).run("调查订单日志。")
+
+    initial, summarize, retry_summary, final, retry_final = api.requests
+    assert summarize.content == retry_summary.content != final.content == retry_final.content
+    assert clock.waits == [1, 1] and tool.calls == [{"service": "order", "limit": 10}]
+    first, compact, last = [json.loads(r.content) for r in (initial, summarize, final)]
+    assert "tools" not in compact and "tool_choice" not in compact
+    assert [m["role"] for m in compact["messages"]] == ["system", "user"]
+    payload = json.loads(compact["messages"][1]["content"])
+    assert payload["question"] == "调查订单日志。" and not payload["previous_summary"]
+    decision, response = payload["history"]
+    assert (decision["index"], response["index"]) == (2, 3)
+    assert decision["role"] == "assistant" and response["role"] == "tool"
+    assert decision["tool_calls"] == [
+        {"tool_call_id": "c1", "name": "fake_logs", "arguments": {"service": "order"}}
+    ]
+    assert response["tool_call_id"] == "c1" and response["tool_name"] == "fake_logs"
+    assert response["status"] == "success" and response["result"] == tool.logs["order"]
+    assert sum(map(_estimate_sent, compact["messages"])) <= budget.input_budget_tokens
+    assert first["tools"] == last["tools"] and first["tool_choice"] == last["tool_choice"] == "auto"
+    assert (
+        first["messages"]
+        == last["messages"][:2]
+        == [
+            {"role": "system", "content": "据实回答。"},
+            {"role": "user", "content": "调查订单日志。"},
+        ]
+    )
+    (sent_summary,) = last["messages"][2:]
+    assert sent_summary["role"] == "assistant" and "tool_calls" not in sent_summary
+    assert json.loads(sent_summary["content"].split("\n", 1)[1]) == summary
+    stats = result.stats
+    for row, sent in zip(stats.context_rounds, (first, last), strict=True):
+        expected = sum(map(_estimate_sent, sent["messages"])) + _estimate_sent(sent["tools"])
+        assert row.estimated_input_tokens == expected <= budget.input_budget_tokens
+        assert row.message_count == len(sent["messages"])
+    initial_row, final_row = stats.context_rounds
+    history_budget = budget.input_budget_tokens - initial_row.estimated_input_tokens
+    assert final_row.summary_tokens == _estimate_sent(sent_summary) <= min(512, history_budget // 4)
+    assert result.stop_reason == "final_answer" and len(result.messages) == 5
+    assert result.messages[2].tool_calls[0].arguments == {"service": "order"}
+    assert result.messages[3].tool_result.result == tool.logs["order"]
+    assert result.model_call_count == 2
+    assert stats.model_request_count == 3 and stats.retry_count == 1
+    assert stats.history_compaction_count == stats.summary_retry_count == 1
+    assert stats.summary_request_count == 2 and stats.summary_usage.model_dump() == summary_usage
+    assert stats.usage.total_tokens == 2 * usage["total_tokens"] + summary_usage["total_tokens"]
+    assert not stats.summary_usage_complete and not stats.usage_complete
 
 
 def _run_retry_investigation(settings: LLMSettings) -> tuple[AgentResult, list[bytes]]:

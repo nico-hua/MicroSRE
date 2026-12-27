@@ -9,10 +9,11 @@ from rich.table import Table
 from rich.text import Text
 
 from microsre.agent.messages import AgentResult, ToolCall, ToolResult
-from microsre.agent.stats import ExecutionStats
+from microsre.agent.stats import ExecutionStats, TokenUsage
 from microsre.config import CONFIG_KEYS
 from microsre.diagnosis.evidence import EVIDENCE_ID_PATTERN
 from microsre.llm.exceptions import (
+    ContextWindowExceededError,
     LLMAuthenticationError,
     LLMConfigurationError,
     LLMConnectionError,
@@ -34,6 +35,7 @@ def format_model_error(error: LLMError) -> str:
             return f"配置错误，请检查当前目录 .env 中的 {keys}。"
         return "配置错误，请检查当前目录的 .env 文件。"
     return {
+        ContextWindowExceededError: "上下文超出预算，请缩小调查范围或检查窗口和摘要配置。",
         LLMAuthenticationError: "模型认证失败，请检查密钥和访问权限。",
         LLMConnectionError: "无法连接模型服务，请检查服务地址和网络。",
         LLMTimeoutError: "模型请求超时，请检查服务状态或调整 LLM_TIMEOUT_SECONDS。",
@@ -96,6 +98,15 @@ def _token_count(count: int | None) -> str:
     return "未知" if count is None else str(count)
 
 
+def _format_usage(usage: TokenUsage) -> str:
+    """服务端报告的三项用量独立展示，缺项不通过其他值推算。"""
+    return (
+        f"输入 Token {_token_count(usage.prompt_tokens)}    "
+        f"输出 Token {_token_count(usage.completion_tokens)}    "
+        f"总 Token {_token_count(usage.total_tokens)}"
+    )
+
+
 def _show_budget(console: Console, stats: ExecutionStats) -> None:
     """仅在启用预算时展示估算使用率峰值和各类预警轮数。"""
     peak = stats.peak_budget_round
@@ -123,6 +134,7 @@ def _show_context(console: Console, stats: ExecutionStats, tool_names: set[str])
     if peak is None:
         return
 
+    show_summary = any(row.summary_tokens for row in stats.context_rounds)
     table = Table(
         title="逐轮上下文（Token，除实际输入外均为估算）",
         box=box.SIMPLE,
@@ -135,6 +147,7 @@ def _show_context(console: Console, stats: ExecutionStats, tool_names: set[str])
         "System",
         "User",
         "Assistant",
+        *(("摘要",) if show_summary else ()),
         "工具定义",
         "工具结果",
         "估算输入",
@@ -147,6 +160,7 @@ def _show_context(console: Console, stats: ExecutionStats, tool_names: set[str])
             str(row.system_tokens),
             str(row.user_tokens),
             str(row.assistant_tokens),
+            *((str(row.summary_tokens),) if show_summary else ()),
             str(row.tool_definition_tokens),
             str(row.tool_result_tokens),
             str(row.estimated_input_tokens),
@@ -219,19 +233,26 @@ def show_trace(
     stats = result.stats
     _show_context(console, stats, tool_names)
     _show_budget(console, stats)
-    usage = stats.usage
+    model = "主模型" if stats.summary_request_count else "模型"
     console.print(
-        f"模型调用次数 {stats.model_call_count} 轮    模型总请求次数 {stats.model_request_count}"
+        f"{model}调用次数 {stats.model_call_count} 轮"
+        f"    {model}总请求次数 {stats.model_request_count}"
         f"    重试次数 {stats.retry_count}"
     )
     console.print(
         f"工具调用次数 {stats.tool_call_count}（请求）    工具执行次数 {stats.tool_execution_count}"
     )
-    console.print(
-        f"输入 Token {_token_count(usage.prompt_tokens)}    "
-        f"输出 Token {_token_count(usage.completion_tokens)}    "
-        f"总 Token {_token_count(usage.total_tokens)}"
-    )
+    if stats.summary_request_count:
+        console.print(
+            f"历史压缩 {stats.history_compaction_count} 次"
+            f"    摘要模型请求次数 {stats.summary_request_count}"
+            f"    摘要重试次数 {stats.summary_retry_count}"
+        )
+        missing = "" if stats.summary_usage_complete else "，缺报"
+        console.print(f"摘要额外用量（服务端{missing}）    {_format_usage(stats.summary_usage)}")
+        console.print(f"调查总用量（含摘要）    {_format_usage(stats.usage)}")
+    else:
+        console.print(_format_usage(stats.usage))
     if not stats.usage_complete:
         console.print("Token 用量不完整，仅统计模型服务已报告的数据。")
     console.print(f"总耗时 {stats.elapsed_seconds:.2f} 秒    停止原因 {result.stop_reason}")

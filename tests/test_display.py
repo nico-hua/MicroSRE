@@ -5,7 +5,11 @@ import pytest
 from microsre.agent.messages import AgentResult, Message, ToolCall, ToolResult
 from microsre.agent.stats import ContextRound, ExecutionStats, TokenUsage
 from microsre.cli.display import format_answer, format_model_error, show_trace
-from microsre.llm.exceptions import LLMConfigurationError, LLMConnectionError
+from microsre.llm.exceptions import (
+    ContextWindowExceededError,
+    LLMConfigurationError,
+    LLMConnectionError,
+)
 
 
 def test_model_errors_only_display_known_configuration_keys() -> None:
@@ -15,6 +19,8 @@ def test_model_errors_only_display_known_configuration_keys() -> None:
     assert "LLM_MODEL" in config_error and "private-marker" not in config_error
     connection_error = format_model_error(LLMConnectionError(detail))
     assert "连接" in connection_error and "private-marker" not in connection_error
+    context_error = format_model_error(ContextWindowExceededError(detail))
+    assert "上下文" in context_error and "private-marker" not in context_error
 
 
 def test_trace_pairs_by_id_within_each_round(capsys: pytest.CaptureFixture[str]) -> None:
@@ -152,6 +158,38 @@ def test_trace_distinguishes_compression_estimates_from_usage(
     assert "压缩前 100" in trace and "压缩后 70" in trace
     assert "节省 30 Token（30.0%）" in trace
     assert "输入 Token 65" in trace and "总 Token 73" in trace
+    assert "历史压缩" not in trace and "摘要模型" not in trace
+
+
+def test_trace_separates_summary_overhead_from_main_model(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """逐轮摘要占用是估算值，生成摘要的实际消耗单列，并计入调查总用量。"""
+    stats = ExecutionStats(history_compaction_count=1)
+    stats.record_summary(attempts=2, usage=TokenUsage(prompt_tokens=32, completion_tokens=0))
+    stats.record_round(
+        ContextRound(
+            round_number=1, message_count=3, tool_count=0, user_tokens=5, summary_tokens=17
+        ),
+        attempts=1,
+        usage=TokenUsage(prompt_tokens=24, completion_tokens=8, total_tokens=32),
+    )
+    result = AgentResult(
+        final_answer="完成",
+        messages=[],
+        model_call_count=1,
+        tool_call_count=0,
+        stop_reason="final_answer",
+        stats=stats,
+    )
+    show_trace(result, set())
+    trace = " ".join(capsys.readouterr().err.split())
+    assert "摘要 工具定义" in trace and "17 0 0 22 24" in trace
+    assert "历史压缩 1 次" in trace and "主模型总请求次数 1" in trace
+    assert "摘要模型请求次数 2" in trace and "摘要重试次数 1" in trace
+    assert "摘要额外用量（服务端，缺报） 输入 Token 32 输出 Token 0 总 Token 未知" in trace
+    assert "调查总用量（含摘要） 输入 Token 56 输出 Token 8 总 Token 32" in trace
+    assert "Token 用量不完整" in trace
 
 
 def test_answer_excludes_reasoning_credentials_and_terminal_controls() -> None:

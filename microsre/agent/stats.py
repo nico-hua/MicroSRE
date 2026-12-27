@@ -14,6 +14,18 @@ class TokenUsage(BaseModel, extra="forbid", strict=True):
     completion_tokens: int | None = Field(default=None, ge=0)
     total_tokens: int | None = Field(default=None, ge=0)
 
+    def accumulate(self, usage: "TokenUsage | None") -> bool:
+        """累加本次已报告的字段，返回本次是否完整，不从其他字段推算总量。"""
+        if usage is None:
+            return False
+        complete = True
+        for field, count in usage:
+            if count is None:
+                complete = False
+            else:
+                setattr(self, field, (getattr(self, field) or 0) + count)
+        return complete
+
 
 class ContextRound(BaseModel, extra="forbid"):
     """一个逻辑轮次的输入估算、实际请求次数和服务端用量，不保存消息正文。"""
@@ -24,6 +36,7 @@ class ContextRound(BaseModel, extra="forbid"):
     system_tokens: int = 0
     user_tokens: int = 0
     assistant_tokens: int = 0
+    summary_tokens: int = 0
     tool_definition_tokens: int = 0
     tool_result_tokens_by_name: dict[str, int] = Field(default_factory=dict)
     compressed_result_count: int = Field(default=0, ge=0)
@@ -40,11 +53,12 @@ class ContextRound(BaseModel, extra="forbid"):
 
     @property
     def estimated_input_tokens(self) -> int:
-        """按互不重叠的五类输入求和，不包含本轮模型输出。"""
+        """按互不重叠的输入类别求和，历史摘要单独计量。"""
         return (
             self.system_tokens
             + self.user_tokens
             + self.assistant_tokens
+            + self.summary_tokens
             + self.tool_definition_tokens
             + self.tool_result_tokens
         )
@@ -80,6 +94,11 @@ class ExecutionStats(BaseModel, extra="forbid"):
     usage_complete: bool = True
     context_rounds: list[ContextRound] = Field(default_factory=list)
     compression_enabled: bool = False
+    history_compaction_count: int = 0
+    summary_request_count: int = 0
+    summary_retry_count: int = 0
+    summary_usage: TokenUsage = Field(default_factory=TokenUsage)
+    summary_usage_complete: bool = True
 
     @property
     def peak_context(self) -> ContextRound | None:
@@ -169,13 +188,14 @@ class ExecutionStats(BaseModel, extra="forbid"):
         self.record_usage(usage)
 
     def record_usage(self, usage: TokenUsage | None) -> None:
-        """只累加已报告的各项数值，不从其他字段推算缺失的总量。"""
-        if usage is None:
+        """合并调查中主模型及摘要请求的已知用量。"""
+        if not self.usage.accumulate(usage):
             self.usage_complete = False
-            return
-        for field, count in usage:
-            if count is None:
-                self.usage_complete = False
-            else:
-                previous = getattr(self.usage, field)
-                setattr(self.usage, field, (previous or 0) + count)
+
+    def record_summary(self, *, attempts: int, usage: TokenUsage | None) -> None:
+        """摘要请求另计，包含最终失败、重试以及本地校验未通过的回复。"""
+        self.summary_request_count += attempts
+        self.summary_retry_count += attempts - 1
+        self.record_usage(usage)
+        if not self.summary_usage.accumulate(usage) or attempts > 1:
+            self.summary_usage_complete = self.usage_complete = False

@@ -473,7 +473,9 @@ MicroSRE 提供 **8 个系统和数据源工具**，以及一个可选的调查�
 
 在 `tools.toml` 的 `[tools]` 下设置 `evidence_enabled = true`。每次调查从 `E001` 开始。Prometheus、Loki、Tempo、Docker 和白名单 MCP 工具查询成功后，回填的 `ToolResult` 在 `result` 同级附上 `evidence_id`。空结果、未找到 Trace 的成功响应和已截断结果同样编号。系统时间、失败请求和读取本身不编号。
 
-开启[工具结果压缩](CONTEXT.md#工具结果压缩)后，模型收到的 `result.compressed=true` 表示只展示部分记录或样本。`count` 是快照中的记录数，`shown_count` 和 `omitted_count` 表示展示和省略的记录数。展示条目的 `offset` 指向快照中的原始位置。矩阵按序列读取，`omitted_samples` 在每条序列内单独统计。需要核实时，可用对应的 `evidence_id`、`offset` 和 `limit=1` 取回该记录。回读页本身不参与压缩。`truncated` 仍描述原查询，`page_truncated` 只描述当前读取页。
+注册器先保存完整快照，随后 `ContextManager.build_tool_messages()` 按需[压缩单条工具结果](CONTEXT.md#工具结果压缩)。`result.compressed=true` 表示调查历史中的这条消息只展示部分记录或样本。`count` 是快照记录数，`shown_count` 和 `omitted_count` 表示展示和省略的记录数。`offset` 指向记录在快照中的原始位置。矩阵按序列读取，`omitted_samples` 在每条序列内单独统计。需要核实时，用 `evidence_id`、`offset` 和 `limit=1` 读取完整记录。`truncated` 描述原查询，`page_truncated` 只描述当前页。
+
+若开启[历史压缩](CONTEXT.md#历史压缩与增量摘要)，主模型可能只看到早期查询的摘要与证据编号。例如，摘要保留了日志查询 `E001`，但缺少某条日志的 `trace_id`。可按编号读取对应页，从日志取出标识，再调用 [get_trace](#get_trace)，无需重新查询 Loki。回读页不做单条压缩。该轮变成早期历史后，整批消息仍可能纳入摘要。摘要没有提及某条记录，不能证明它不存在。
 
 | 参数 | 约束 |
 | --- | --- |
@@ -516,7 +518,7 @@ MicroSRE 提供 **8 个系统和数据源工具**，以及一个可选的调查�
 
 ### 在 Python 中核对证据
 
-使用 [AgentLoop 返回的 result](../README.md#工具调用) 即可读取。返回值是独立副本，原工具连接关闭后仍然可用。下一次 `run()` 会建立新的证据库。
+使用 [AgentLoop 返回的 result](../README.md#工具调用) 即可读取。`result.messages` 保留交互顺序和写入时的工具消息。即使消息已经精简或在后续请求中由摘要代替，`get_evidence()` 仍返回工具实际交付的脱敏快照副本，原工具连接关闭后也可用。下一次 `run()` 会建立新的证据库。
 
 ```python
 for item in result.evidence_index:

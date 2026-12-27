@@ -2,8 +2,7 @@
 
 import json
 import logging
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Mapping, Sequence
 
 from microsre.agent.messages import Message, ToolResult
 from microsre.agent.stats import ContextRound
@@ -11,9 +10,6 @@ from microsre.context.tokens import HeuristicTokenEstimator, TokenEstimator
 from microsre.llm.exceptions import LLMError
 from microsre.llm.openai_protocol import message_parameters, tool_message_parameter, tool_parameters
 from microsre.tools.base import ToolDefinition
-
-if TYPE_CHECKING:
-    from microsre.context.compression import ToolResultCompressor
 
 
 def _compact_json(value: object) -> str:
@@ -39,6 +35,18 @@ def estimate_tool_tokens(result: ToolResult, estimator: TokenEstimator) -> int:
     return _estimate(_compact_json(tool_message_parameter(result)), estimator)
 
 
+def estimate_message_tokens(messages: Sequence[Message], estimator: TokenEstimator) -> list[int]:
+    """按实际协议逐条估算，可供主模型、历史批次和独立摘要请求共用。"""
+    if not messages:
+        return []
+    try:
+        texts = (_compact_json(payload) for payload in message_parameters(messages))
+    except LLMError:
+        # 单独检查尚未配对的消息时仍能提供估算，实际发送前由协议层校验。
+        texts = (m.model_dump_json(exclude={"usage"}, exclude_unset=True) for m in messages)
+    return [_estimate(text, estimator) for text in texts]
+
+
 def estimate_context(
     messages: Sequence[Message],
     tools: Sequence[ToolDefinition],
@@ -46,22 +54,10 @@ def estimate_context(
     previous: ContextRound | None,
     *,
     round_number: int | None = None,
+    summary_index: int | None = None,
+    compression_sizes: Mapping[str, tuple[int, int]] | None = None,
 ) -> ContextRound:
-    """仅估算给定消息，保留不启用压缩时的独立统计入口。"""
-    return prepare_context(messages, tools, estimator, previous, round_number=round_number)[1]
-
-
-def prepare_context(
-    messages: Sequence[Message],
-    tools: Sequence[ToolDefinition],
-    estimator: TokenEstimator,
-    previous: ContextRound | None,
-    *,
-    round_number: int | None = None,
-    compressor: "ToolResultCompressor | None" = None,
-) -> tuple[tuple[Message, ...], ContextRound]:
-    """一次遍历新增输入，返回本轮消息和实际发送版本的计数，原消息保持不变。"""
-    prepared = list(messages)
+    """仅计量实际输入，前缀和工具定义均未改变时复用上轮计数。"""
     if round_number is None:
         round_number = previous.round_number + 1 if previous else 1
     row = ContextRound(
@@ -69,56 +65,54 @@ def prepare_context(
         message_count=len(messages),
         tool_count=len(tools),
     )
+    start = 0
     if previous is None:
         if tools:
             row.tool_definition_tokens = _estimate(_compact_json(tool_parameters(tools)), estimator)
     else:
-        # 复用已有计数，分工具结果分布必须逐轮独立。
         row.system_tokens = previous.system_tokens
         row.user_tokens = previous.user_tokens
         row.assistant_tokens = previous.assistant_tokens
+        row.summary_tokens = previous.summary_tokens
         row.tool_definition_tokens = previous.tool_definition_tokens
         row.tool_result_tokens_by_name = previous.tool_result_tokens_by_name.copy()
         row.saved_tokens = previous.saved_tokens
         row.compressed_result_count = previous.compressed_result_count
-        messages = messages[previous.message_count :]
+        start = previous.message_count
 
-    if not messages:
-        return tuple(prepared), row
+    suffix = messages[start:]
     registered = {tool["name"] for tool in tools}
     names: dict[str, str] = {}
-    start = len(prepared) - len(messages)
-    try:
-        texts = (_compact_json(payload) for payload in message_parameters(messages))
-    except LLMError:
-        # 非标准输入按内部消息估算，无法在相同协议下比较节省量时不压缩。
-        compressor = None
-        texts = (m.model_dump_json(exclude={"usage"}, exclude_unset=True) for m in messages)
-    for index, (message, text) in enumerate(zip(messages, texts, strict=True), start):
-        tokens = _estimate(text, estimator)
-        if message.role == "system":
+    sizes = estimate_message_tokens(suffix, estimator)
+    for index, (message, tokens) in enumerate(zip(suffix, sizes, strict=True), start):
+        if index == summary_index:
+            row.summary_tokens += tokens
+        elif message.role == "system":
             row.system_tokens += tokens
         elif message.role == "user":
             row.user_tokens += tokens
         elif message.role == "assistant":
             row.assistant_tokens += tokens
-            # ID 只在该批工具调用中唯一，不能用全局映射回查旧结果。
-            # 未注册名称可能包含模型生成的自由文本，统计中也不保留原文。
+            # ID 只在该批工具调用中唯一，未注册名称也可能包含模型生成的自由文本。
             names = {
                 call.tool_call_id: call.name if call.name in registered else "未知工具"
                 for call in message.tool_calls
             }
         elif message.tool_result is not None:
-            name = names.get(message.tool_result.tool_call_id, "未知工具")
-            if compressor is not None and tokens > compressor.threshold_tokens:
-                replacement, after = compressor.compress(
-                    name, message.tool_result, original_tokens=tokens
-                )
-                if after < tokens:
-                    prepared[index] = message.model_copy(update={"tool_result": replacement})
-                    row.compressed_result_count += 1
-                    row.saved_tokens += tokens - after
-                    tokens = after
+            result = message.tool_result
+            name = names.get(result.tool_call_id, "未知工具")
             distribution = row.tool_result_tokens_by_name
             distribution[name] = distribution.get(name, 0) + tokens
-    return tuple(prepared), row
+            # 被摘要覆盖或被调用方替换的记录不再沿用原先的压缩收益。
+            if (
+                compression_sizes
+                and result.evidence_id is not None
+                and result.evidence_id in compression_sizes
+                and isinstance(result.result, dict)
+                and result.result.get("compressed") is True
+            ):
+                before, after = compression_sizes[result.evidence_id]
+                if tokens == after:
+                    row.saved_tokens += before - after
+                    row.compressed_result_count += 1
+    return row

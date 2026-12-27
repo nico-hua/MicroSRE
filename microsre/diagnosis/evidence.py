@@ -44,6 +44,10 @@ class EvidenceStore:
         )
         return evidence_id
 
+    def __contains__(self, evidence_id: str) -> bool:
+        """校验引用是否属于本次调查，无需读取或复制证据正文。"""
+        return evidence_id in self._entries
+
     def get(self, evidence_id: str) -> Evidence | None:
         """返回独立副本，调用者修改嵌套字段不会影响下一次读取。"""
         entry = self._entries.get(evidence_id)

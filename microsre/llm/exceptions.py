@@ -45,6 +45,10 @@ class LLMServiceError(LLMError):
     """模型服务返回其他请求或服务错误。"""
 
 
+class ContextWindowExceededError(LLMError):
+    """本地无法在预算内构建安全的模型输入，禁止发送该次主模型请求。"""
+
+
 class LLMInvalidResponseError(LLMError):
     """响应缺失、格式无效或没有可用的助手文本与工具请求。"""
 

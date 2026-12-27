@@ -6,15 +6,15 @@ from dataclasses import dataclass, field
 
 from pydantic import BaseModel
 
-from microsre.agent.messages import Message
+from microsre.agent.messages import Message, ToolCall, ToolResult
 from microsre.agent.stats import ContextRound
 from microsre.context.budget import ContextBudget
+from microsre.context.compactor import HistoryCompactor
 from microsre.context.compression import ToolResultCompressor
-from microsre.context.stats import prepare_context
+from microsre.context.stats import estimate_context, estimate_tool_tokens
 from microsre.context.tokens import HeuristicTokenEstimator, TokenEstimator
 from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.base import ToolDefinition
-from microsre.tools.evidence import ReadEvidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,8 +68,15 @@ class ContextManager:
         *,
         tool_result_compression_threshold_tokens: int | None = None,
         evidence_store: EvidenceStore | None = None,
+        history_compactor: HistoryCompactor | None = None,
     ) -> None:
         """使用调用方提供的估算器，未指定预算时只统计输入组成。"""
+        if history_compactor is not None:
+            if budget is not None and budget != history_compactor.budget:
+                raise ValueError("历史压缩与上下文必须使用相同预算")
+            budget = history_compactor.budget
+            if token_estimator is None:
+                token_estimator = history_compactor.token_estimator
         self._estimator = (
             token_estimator if token_estimator is not None else HeuristicTokenEstimator()
         )
@@ -79,7 +86,9 @@ class ContextManager:
             self._compressor = ToolResultCompressor(
                 tool_result_compression_threshold_tokens, evidence_store, self._estimator
             )
-        self._original: tuple[Message, ...] = ()
+        self._compactor = history_compactor
+        self._compression_sizes: dict[str, tuple[int, int]] = {}
+        self._history: tuple[Message, ...] = ()
         self._previous: ModelContext | None = None
         self._round_number = 0
 
@@ -92,47 +101,88 @@ class ContextManager:
         messages.append(Message(role="user", content=question))
         return messages
 
+    def build_tool_messages(
+        self, calls: Sequence[ToolCall], results: Sequence[ToolResult]
+    ) -> list[Message]:
+        """证据已经保存，按请求顺序一次性生成调查历史中的工具消息。"""
+        messages = []
+        for call, result in zip(calls, results, strict=True):
+            if call.tool_call_id != result.tool_call_id:
+                raise ValueError("工具结果与调用标识不匹配")
+            evidence_id = result.evidence_id
+            if self._compressor is not None and evidence_id and result.status == "success":
+                before = estimate_tool_tokens(result, self._estimator)
+                if before > self._compressor.threshold_tokens:
+                    result, after = self._compressor.compress(
+                        call.name, result, original_tokens=before
+                    )
+                    if after < before:
+                        self._compression_sizes[evidence_id] = (before, after)
+            messages.append(Message(role="tool", tool_result=result))
+        return messages
+
     def invalidate_cache(self) -> None:
-        """要求下轮全量重估，保留本次调查的逻辑轮次编号。"""
+        """要求下轮全量重估，保留逻辑轮次及用于校验摘要覆盖范围的历史快照。"""
         self._previous = None
-        self._original = ()
 
     def build(self, messages: Sequence[Message], tools: Sequence[ToolDefinition]) -> ModelContext:
-        """首次或输入改变时完整估算，历史仅追加时只处理新增消息。"""
+        """先估算已有摘要和近期历史，严格超预算且已启用时才更新摘要。"""
         history = tuple(messages)
         definitions = tuple(tools)
         previous = self._previous
-        offset = len(self._original)
-        # 只与未压缩前缀比较，补齐上一批未配对结果时也要从头估算。
+        offset = len(self._history)
+        compactor = self._compactor
+        summary_index = compactor.summary_index if compactor else None
         if (
             previous is not None
             and len(history) >= offset
             and (len(history) == offset or history[offset].role != "tool")
             and _same_input(definitions, previous._tools)
-            and _same_input(history[:offset], self._original)
+            and _same_input(history[:offset], self._history)
         ):
             suffix = deepcopy(history[offset:])
-            original = self._original + suffix
+            history = self._history + suffix
             inputs = previous._messages + suffix
             definitions = previous._tools
         else:
             previous = None
-            original = inputs = deepcopy(history)
+            history = deepcopy(history)
             definitions = deepcopy(definitions)
+            inputs = history
+            if compactor is not None and compactor.summary is not None:
+                until = compactor.summary_until
+                if not _same_input(history[:until], self._history[:until]):
+                    # 新历史校验或摘要失败时，旧摘要必须仍与上次成功的快照一致。
+                    summary_index = None
+                else:
+                    inputs = compactor.view(history)
 
-        can_read = any(tool["name"] == ReadEvidence.name for tool in definitions)
-        sent, row = prepare_context(
+        row = estimate_context(
             inputs,
             definitions,
             self._estimator,
             previous.stats if previous else None,
             round_number=self._round_number + 1,
-            compressor=self._compressor if can_read else None,
+            summary_index=summary_index,
+            compression_sizes=self._compression_sizes,
         )
+        if compactor is not None:
+            if row.estimated_input_tokens > compactor.budget.input_budget_tokens:
+                inputs, row = compactor.compact(
+                    history,
+                    definitions,
+                    row,
+                    reuse_summary=summary_index is not None,
+                    compression_sizes=self._compression_sizes,
+                )
+            elif summary_index is None and compactor.summary is not None:
+                compactor.reset()
+
         if self._budget is not None:
             row.budget = self._budget.evaluate(row.estimated_input_tokens)
+
         self._round_number = row.round_number
+        self._history = history
         # 对外的统计会继续写入请求次数和 usage，缓存仅保留构建时的独立计数。
-        self._original = original
-        self._previous = ModelContext(sent, definitions, row.model_copy(deep=True))
-        return ModelContext(sent, definitions, row)
+        self._previous = ModelContext(inputs, definitions, row.model_copy(deep=True))
+        return ModelContext(inputs, definitions, row)

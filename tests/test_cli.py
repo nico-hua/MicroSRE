@@ -504,6 +504,7 @@ def test_verbose_context_distinguishes_estimates_and_reported_zero(
     assert result.stdout.strip() == "结论"
     assert "私密" not in result.output and "不可信" not in result.output
     assert "预算" not in result.stderr
+    assert "历史压缩" not in result.stderr and "摘要模型" not in result.stderr
     context = result.stderr.partition("逐轮上下文")[2]
     header = "轮次 System User Assistant 工具定义 工具结果 估算输入 实际输入"
     assert header in " ".join(context.split())
@@ -581,6 +582,94 @@ def test_budget_is_silent_without_verbose(tmp_path: Path, monkeypatch: pytest.Mo
 
     assert result.exit_code == 0 and result.stdout.strip() == "结论"
     assert not result.stderr
+
+
+def test_history_settings_reach_agent_without_forcing_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """启用历史压缩后传递两个独立配置项，窗口充足时仍只有一次主模型调用。"""
+    write_model_config(
+        tmp_path,
+        "LLM_HISTORY_COMPACTION_ENABLED=true\nLLM_CONTEXT_WINDOW=65536\n"
+        "DEFAULT_SUMMARY_MAX_TOKENS=300\nDEFAULT_RECENT_HISTORY_RATIO=0.35\n",
+    )
+    factory = MagicMock(wraps=cli.AgentLoop)
+    monkeypatch.setattr(cli, "AgentLoop", factory)
+    model = FakeLLM(Message(role="assistant", content="结论"))
+    use_model(monkeypatch, model)
+    result = CliRunner().invoke(app, ["ask", "问题"])
+    assert result.exit_code == 0 and result.stdout.strip() == "结论" and not result.stderr
+    assert factory.call_args.kwargs["history_compaction_enabled"] is True
+    assert factory.call_args.kwargs["summary_max_tokens"] == 300
+    assert factory.call_args.kwargs["recent_history_ratio"] == 0.35
+    assert len(model.histories) == 1
+    prompt = model.histories[0][0].content
+    assert prompt and "摘要" in prompt and "read_evidence" not in prompt
+
+
+def test_history_requires_window_before_creating_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """缺失窗口时只提示两个关联的配置项，系统同名变量不可补缺。"""
+    monkeypatch.setenv("LLM_CONTEXT_WINDOW", "65536")
+    write_model_config(tmp_path, "LLM_HISTORY_COMPACTION_ENABLED=true\n")
+    factory = MagicMock()
+    monkeypatch.setattr(cli, "OpenAICompatibleClient", factory)
+    result = CliRunner().invoke(app, ["ask", "私密问题"])
+    assert result.exit_code == 2 and not result.stdout
+    assert (
+        "LLM_HISTORY_COMPACTION_ENABLED" in result.stderr and "LLM_CONTEXT_WINDOW" in result.stderr
+    )
+    assert "offline-only-marker" not in result.output and "私密" not in result.output
+    factory.assert_not_called()
+
+
+def test_history_fails_safely_when_fixed_input_exceeds_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """固定输入超预算时禁止模型请求，并释放已打开的客户端。"""
+    write_model_config(tmp_path, "LLM_CONTEXT_WINDOW=1\nLLM_HISTORY_COMPACTION_ENABLED=true\n")
+    model = FakeLLM()
+    client = use_model(monkeypatch, model)
+    result = CliRunner().invoke(app, ["ask", "私密问题", "-v"])
+    assert result.exit_code == 1 and not result.stdout and "上下文" in result.stderr
+    assert "offline-only-marker" not in result.output and "私密" not in result.output
+    assert not model.histories
+    client.__exit__.assert_called_once()
+
+
+def test_verbose_history_summary_hides_contents_and_counts_extra_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """实际触发一次历史摘要，终端分列实际用量，隐藏摘要和被覆盖的原始工具消息。"""
+    write_model_config(tmp_path, "LLM_CONTEXT_WINDOW=100\nLLM_HISTORY_COMPACTION_ENABLED=true\n")
+    # 固定输入 30，工具批次 110，摘要 10。第二轮必须使用摘要才能发送。
+    estimator = MagicMock()
+    estimator.estimate.side_effect = lambda text: 100 if text.startswith('{"role":"tool"') else 10
+    monkeypatch.setattr(cli, "AgentLoop", partial(cli.AgentLoop, token_estimator=estimator))
+    call = ToolCall(tool_call_id="私密标识", name="get_current_time")
+    usage = TokenUsage(prompt_tokens=20, completion_tokens=5, total_tokens=25)
+    model = FakeLLM(
+        Message(role="assistant", tool_calls=[call], usage=usage),
+        Message(
+            role="assistant",
+            content=(
+                '{"findings":[{"text":"私密摘要","evidence_ids":[]}],'
+                '"hypotheses":[],"counter_evidence":[],"pending_checks":[]}'
+            ),
+            usage=TokenUsage(prompt_tokens=48, completion_tokens=7, total_tokens=55),
+        ),
+        Message(role="assistant", content="结论", usage=usage),
+    )
+    use_model(monkeypatch, model)
+    result = CliRunner().invoke(app, ["ask", "私密问题", "-v", "--max-steps", "2"])
+    assert result.exit_code == 0 and result.stdout.strip() == "结论"
+    assert model.tools[1] == [] and "私密摘要" in (model.histories[2][-1].content or "")
+    trace = " ".join(result.stderr.split())
+    assert "主模型调用次数 2 轮" in trace and "历史压缩 1 次" in trace
+    assert "摘要额外用量（服务端） 输入 Token 48 输出 Token 7 总 Token 55" in trace
+    assert "调查总用量（含摘要） 输入 Token 88 输出 Token 17 总 Token 105" in trace
+    assert "私密" not in result.output and "不完整" not in result.output
 
 
 @pytest.mark.parametrize(

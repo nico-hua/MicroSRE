@@ -108,9 +108,13 @@ def ask(
                         steps,
                         evidence_enabled=registry.evidence_enabled,
                         compression_enabled=threshold is not None,
+                        history_compaction_enabled=settings.history_compaction_enabled,
                     ),
                     context_budget=settings.context_budget,
                     tool_result_compression_threshold_tokens=threshold,
+                    history_compaction_enabled=settings.history_compaction_enabled,
+                    summary_max_tokens=settings.summary_max_tokens,
+                    recent_history_ratio=settings.recent_history_ratio,
                 )
                 result = agent.run(question.strip())
 

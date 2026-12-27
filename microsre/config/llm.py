@@ -1,6 +1,6 @@
 """加载并校验模型客户端配置。"""
 
-from typing import Annotated
+from typing import Annotated, Self
 
 from pydantic import (
     AnyHttpUrl,
@@ -9,6 +9,7 @@ from pydantic import (
     StringConstraints,
     ValidationError,
     field_validator,
+    model_validator,
 )
 from pydantic_settings import (
     BaseSettings,
@@ -27,6 +28,18 @@ _BUDGET_KEYS = {
     "reserved_output_tokens": "LLM_RESERVED_OUTPUT_TOKENS",
     "safety_margin": "LLM_CONTEXT_SAFETY_MARGIN",
 }
+_MODEL_KEYS = {
+    "api_key": "LLM_API_KEY",
+    "base_url": "LLM_BASE_URL",
+    "model": "LLM_MODEL",
+    "timeout_seconds": "LLM_TIMEOUT_SECONDS",
+    "max_retries": "LLM_MAX_RETRIES",
+    "tool_result_compression_threshold_tokens": "LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS",
+    "history_compaction_enabled": "LLM_HISTORY_COMPACTION_ENABLED",
+    "summary_max_tokens": "DEFAULT_SUMMARY_MAX_TOKENS",
+    "recent_history_ratio": "DEFAULT_RECENT_HISTORY_RATIO",
+}
+LLM_CONFIG_KEYS = (*_MODEL_KEYS.values(), *_BUDGET_KEYS.values())
 
 
 def _read_budget(values: dict[str, str | None]) -> ContextBudget | None:
@@ -67,6 +80,9 @@ class LLMSettings(BaseSettings):
     max_retries: int = Field(default=2, ge=0, strict=True)
     context_budget: ContextBudget | None = None
     tool_result_compression_threshold_tokens: int | None = Field(default=None, ge=1, strict=True)
+    history_compaction_enabled: bool = Field(default=False, strict=True)
+    summary_max_tokens: int = Field(default=1024, gt=0, strict=True)
+    recent_history_ratio: float = Field(default=0.5, gt=0, lt=1, allow_inf_nan=False)
 
     @classmethod
     def settings_customise_sources(
@@ -77,7 +93,7 @@ class LLMSettings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        """仅向设置模型提供文件中声明的 LLM 字段，不允许环境变量补缺。"""
+        """仅加载文件中明确映射的字段，不允许环境变量补缺。"""
         values = read_dotenv()
         fields: dict[str, object] = {"context_budget": _read_budget(values)}
         for name, key in _MODEL_KEYS.items():
@@ -89,13 +105,35 @@ class LLMSettings(BaseSettings):
                 fields[name] = value
         return (InitSettingsSource(settings_cls, fields),)
 
-    @field_validator("max_retries", "tool_result_compression_threshold_tokens", mode="before")
+    @field_validator(
+        "max_retries",
+        "tool_result_compression_threshold_tokens",
+        "summary_max_tokens",
+        mode="before",
+    )
     @classmethod
     def parse_integer(cls, value: object) -> object:
-        """只转换纯数字文本，重试次数与压缩阈值分别校验各自的下限。"""
+        """只转换纯数字文本，各字段分别校验下限。"""
         if isinstance(value, str) and value.strip().isdecimal():
             return int(value)
         return value
+
+    @field_validator("history_compaction_enabled", mode="before")
+    @classmethod
+    def parse_history_switch(cls, value: object) -> object:
+        """只接受明确的 true 或 false，避免误开启额外的模型调用。"""
+        if isinstance(value, str):
+            return {"true": True, "false": False}.get(value.strip().lower(), value)
+        return value
+
+    @model_validator(mode="after")
+    def require_history_budget(self) -> Self:
+        """历史压缩必须有可用窗口，错误仅提示涉及的配置名。"""
+        if self.history_compaction_enabled and self.context_budget is None:
+            raise LLMConfigurationError(
+                "启用 LLM_HISTORY_COMPACTION_ENABLED 需要 LLM_CONTEXT_WINDOW"
+            )
+        return self
 
     @field_validator("api_key")
     @classmethod
@@ -113,12 +151,6 @@ class LLMSettings(BaseSettings):
         if url.username or url.password or url.query is not None or url.fragment is not None:
             raise ValueError("基础地址不能包含凭据、查询参数或片段")
         return url
-
-
-_MODEL_KEYS = {
-    name: f"LLM_{name.upper()}" for name in LLMSettings.model_fields if name != "context_budget"
-}
-LLM_CONFIG_KEYS = (*_MODEL_KEYS.values(), *_BUDGET_KEYS.values())
 
 
 def load_llm_settings() -> LLMSettings:

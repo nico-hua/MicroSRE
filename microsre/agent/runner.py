@@ -23,7 +23,7 @@ class AgentRunSpec:
 
 
 class AgentRunner:
-    """推进一次调查的逻辑轮次，保留原始消息及按序回填的工具结果。"""
+    """推进一次调查的逻辑轮次，保留完整交互顺序及按序回填的工具结果。"""
 
     def run(self, spec: AgentRunSpec) -> AgentResult:
         """每轮构建一次输入、获取一次决策，直至模型给出回答或轮数用尽。"""
@@ -50,7 +50,7 @@ class AgentRunner:
             results = spec.registry.execute_for_step(
                 assistant.tool_calls, round_number=round_number
             )
-            messages.extend(Message(role="tool", tool_result=result) for result in results)
+            messages.extend(spec.context_manager.build_tool_messages(assistant.tool_calls, results))
 
         result = AgentResult(
             final_answer=final_answer,

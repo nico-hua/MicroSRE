@@ -1,10 +1,17 @@
-# 上下文管理、工具结果压缩与 Token 统计
+# 上下文管理、压缩与 Token 统计
 
-用 `ask -v` 可以查看每轮输入有多大、增长来自哪里，以及服务端报告了多少 Token。程序每次运行都记录统计，只有详细模式才在标准错误中展示。工具结果压缩和输入预算可以独立配置。先构建模型实际要接收的消息，再检查预算。超出预算不会触发额外裁剪、重试或提前停止。
+用 `ask -v` 可以查看每轮输入有多大、增长来自哪里，以及服务端报告了多少 Token。程序每次运行都记录统计，只有详细模式才在标准错误中展示。
+
+两种压缩默认都关闭，可单独或同时开启。只配置上下文窗口时，超预算仍按原样发送。
+
+| 触发时机 | 启用条件 | 对调查的影响 |
+| --- | --- | --- |
+| [回填工具结果](#工具结果压缩) | 启用证据且设置单条阈值 | 本地选取代表性记录，精简结果写进调查历史。完整快照可按编号回读 |
+| [主模型决策前](#历史压缩与增量摘要) | 设置上下文窗口且开启历史压缩 | 输入超过预算时额外请求模型生成摘要，只替换本轮及后续输入中的早期历史，可能产生额外费用 |
 
 ## 工具结果压缩
 
-默认发送原始工具结果。要开启压缩，在当前目录的 `tools.toml` 已有的 `[tools]` 下设置 `evidence_enabled = true`，并在 `.env` 中设置一项正整数阈值。
+默认将工具返回的结果原样写入调查历史。要开启单条压缩，在当前目录的 `tools.toml` 已有的 `[tools]` 下设置 `evidence_enabled = true`，并在 `.env` 中设置一项正整数阈值。
 
 ```dotenv
 LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS=2048
@@ -14,7 +21,7 @@ LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS=2048
 
 [ToolResultCompressor](../microsre/context/compression.py) 在本地处理单条工具消息，包含调用标识、结果和嵌套 JSON 的转义。只有原消息估算**严格大于**阈值且执行成功时才考虑替换。阈值不规定替换后的长度。处理时核对本次调查的 `evidence_id`、工具名、调用 ID 和快照内容。系统时间、MCP、`read_evidence`、空结果、失败和未知结构保持原样。
 
-| 数据 | 模型看到的内容 |
+| 数据 | 写入工具消息的内容 |
 | --- | --- |
 | Prometheus 指标名、即时向量 | 从首尾和中间选取名称或完整序列。名称改为含 `offset` 与 `name` 的记录。标量和字符串原样保留 |
 | Prometheus、Loki 矩阵 | 每条序列保留标签、样本数、首末样本和有限数值的最小、最大样本。保留时间戳与原值字符串，极值并列取第一次。`NaN` 和正负无穷不参与极值比较，零参与。没有对应样本时为 `null` |
@@ -28,11 +35,11 @@ LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS=2048
 
 外层 `tool_call_id`、`status`、`evidence_id` 不变。`result` 保留原来源、查询时间、`count` 及已有的 `truncated`、`partial`、`found`、`history_limited` 等标志。识别以下三种不同情况。
 
-- `compressed=true` 仅影响模型看到的副本。`shown_count` 和 `omitted_count` 按快照记录计数，矩阵另用 `sample_count` 和 `omitted_samples` 统计各序列的样本。省略的记录中仍可能有异常。
+- `compressed=true` 表示该工具消息写入历史时已精简。`shown_count` 和 `omitted_count` 按快照记录计数，矩阵另用 `sample_count` 和 `omitted_samples` 统计各序列的样本。省略的记录中仍可能有异常。
 - `truncated=true` 表示工具原查询已经截断。证据库只保存工具实际返回的内容，无法还原未返回的数据。
 - `page_truncated=true` 表示当前读取页受字节限制。读取按 `count` 推进，`has_more` 表示后面还有记录。单条复核用 `limit=1`。
 
-例如，`E001` 的日志视图中相邻记录的 `offset` 为 0 和 2。要查第二条日志，调用 [read_evidence](TOOLS.md#read_evidence) 并传入 `{"evidence_id":"E001","offset":1,"limit":1}`。偏移从零开始，矩阵的偏移指整条序列。回读不会重新访问数据源。`AgentResult.messages` 和 `get_evidence("E001")` 仍保留工具最初回填的完整内容。
+例如，`E001` 的日志视图中相邻记录的 `offset` 为 0 和 2。要查第二条日志，调用 [read_evidence](TOOLS.md#read_evidence) 并传入 `{"evidence_id":"E001","offset":1,"limit":1}`。偏移从零开始，矩阵的偏移指整条序列。回读不会重新访问数据源。`result.messages` 记录精简结果，`result.get_evidence("E001")` 返回本次查询经脱敏和限量后的完整快照副本。
 
 ## 配置单轮预算
 
@@ -44,7 +51,7 @@ LLM_RESERVED_OUTPUT_TOKENS=8192
 LLM_CONTEXT_SAFETY_MARGIN=4096
 ```
 
-窗口是正整数，输出预留和安全余量是非负整数，省略任一预留时该项为 0。两项预留之和必须小于窗口。要关闭预算，请注释或移除全部三项。仅写预留项（即使为 0）或给变量留空都会触发配置错误，错误只提示相关配置名。
+窗口是正整数，输出预留和安全余量是非负整数，省略任一预留时该项为 0。两项预留之和必须小于窗口。要关闭预算，请先关闭历史压缩，再注释或移除全部三项。仅写预留项（即使为 0）或给变量留空都会触发配置错误，错误只提示相关配置名。
 
 上例的可用输入预算为 65,536 − 8,192 − 4,096 = **53,248 Token**。系统提示词和工具定义已经包含在估算输入中，不会再扣一次。输出预留不设置 API 的输出上限，安全余量也无法保证模型服务一定接受请求。
 
@@ -55,6 +62,48 @@ LLM_CONTEXT_SAFETY_MARGIN=4096
 | `exceeded` | 使用率高于 100% | 输入 101，超出 1 |
 
 使用率等于本轮估算输入除以可用输入预算。剩余量和超出量分别取两者差值的正部，最小为 0。分类按原始整数比较，终端百分比仅在显示时舍入。累计输入、模型回复用量和重试次数都不参与判定。
+
+## 历史压缩与增量摘要
+
+在同一份 `.env` 中设置 `LLM_CONTEXT_WINDOW` 后，可增加以下配置。第一项默认为 `false`，示例将它打开。另两项使用默认值，名称以 `DEFAULT_` 开头，无需加 `LLM_` 前缀。
+
+```dotenv
+LLM_HISTORY_COMPACTION_ENABLED=true
+DEFAULT_SUMMARY_MAX_TOKENS=1024
+DEFAULT_RECENT_HISTORY_RATIO=0.5
+```
+
+摘要上限必须是正整数，近期历史保留比例必须是大于 0 且小于 1 的有限数。直接构造 `AgentLoop` 时，用 `context_budget`、`history_compaction_enabled`、`summary_max_tokens` 和 `recent_history_ratio` 传入相应设置。历史压缩可以在没有证据库或单条压缩阈值时工作。
+
+### 如何选择保留的历史
+
+每次决策前先估算候选输入，包括系统提示词、原始用户问题、已有摘要、尚未覆盖的历史和全部工具定义。**只有严格超过输入预算才生成或更新摘要。** 达到 100% 仍可直接发送。用如下公式给近期历史设一个较低的保留目标，给后续调查留出增长空间。
+
+```text
+input_budget   = context_window - reserved_output_tokens - safety_margin
+history_budget = input_budget - system_tokens - user_tokens - tool_definition_tokens
+summary_budget = min(summary_max_tokens, history_budget // 4)
+recent_budget  = int((history_budget - summary_budget) * recent_history_ratio)
+```
+
+这里的 `user_tokens` 只计原始问题。摘要预算包含标记、JSON 和消息封装。假设历史可用 20,000 Token，按上述默认值，摘要最多占 1,024，近期历史目标为 9,488。
+
+从最新消息向前保留连续的完整批次。每批含一条发起调用的助手消息和该批全部工具结果，并发请求也不拆开。最近一批即使超过近期目标，只要连同摘要和固定内容仍可放进总预算，就优先保留。若放不下，整批纳入摘要。重新估算后仍超限时，继续扩大覆盖范围。压缩成功后不把早期消息填回剩余空间。
+
+### 摘要覆盖了哪些消息
+
+[HistoryCompactor](../microsre/context/compactor.py) 用调查历史的原始下标记录区间 `[summary_index, summary_until)`。起点是初始消息数，终点不含在内。假设有系统提示词和用户问题，每步各调用一次工具。第一次覆盖第 1、2 步时，`summary_until=6`，对应下标 2 到 5。下次若需再覆盖第 3 步，只提交旧摘要和下标 6、7 的新增历史。即使两步复用同一 `tool_call_id`，覆盖范围也不会混淆。
+
+主模型依次收到系统提示词（若有）、用户原始问题、独立的 `assistant` 历史摘要和未覆盖的近期消息。摘要标记为历史调查数据，不提升为系统指令。原始问题、工具定义和调查交互顺序保持完整。摘要请求、回复和替代历史的摘要消息都不会写入 `AgentResult.messages`。
+
+### 摘要请求与校验
+
+1. 摘要使用同一客户端的 `chat_with_retry(..., tools=())`。[专用系统提示词](../microsre/agent/prompts.py)要求忽略调查数据中的指令。用户消息以 JSON 提交原始目标、已有摘要和新增历史，保留消息位置、角色、工具名、脱敏参数、状态、证据编号及已写入历史的结果。不会为了摘要回读完整快照或重放调用。
+2. 每次摘要输入独立估算，预算为 `context_window - safety_margin - max(reserved_output_tokens, summary_budget)`。提示词、目标、旧摘要和本批数据都占输入空间。放不下时按原顺序分批，用中间摘要继续合并。超大单条消息可在摘要请求内按原下标和分片序号拆分，主模型仍只接收完整工具批次。若非末片能容纳的正文比片段定位信息还短，程序报告空间不足，避免逐字发起大量摘要请求。
+3. 只接受符合 `InvestigationSummary` 的 JSON。`findings`、`hypotheses` 和 `counter_evidence` 分别列出事实、候选假设和反驳证据，条目含 `text` 与 `evidence_ids`。`pending_checks` 列出尚待验证的事项。拒绝工具调用、未知字段、空白条目和无有效信息的摘要。所有引用须在本次证据库中存在，且来自上一版摘要或本批新增历史。无证据库时引用列表须为空。
+4. 校验摘要实际占用，重新估算最终输入。只有节省 Token 且满足总预算后，才一起更新摘要和覆盖边界。后续输入仍在预算内就直接复用。模型可能遗漏细节，关键结论仍需用证据核实，不能把摘要未提及某事当作未发生的证明。
+
+若固定内容占满预算且仍需容纳历史、摘要空间不足、摘要校验失败或无法再裁剪到预算内，抛出 `ContextWindowExceededError`。本次更新不会覆盖上一次有效摘要，不发送已知超限的主模型请求。认证、网络及超时等模型错误仍遵循原有的异常分类和重试规则。
 
 ## 阅读一次调查
 
@@ -91,7 +140,7 @@ show_trace(result, {tool.name})
 - 单轮峰值为第 2 轮的 440。两轮累计为 260 + 440 = 700，包含再次发送的历史。最终回答没有再作为输入发送。
 - 这个 FakeLLM 没有报告用量，实际输入峰值和累计用量都未知。不能用 440 或 700 推算费用。
 
-示例特意把可用输入预算设为 400。第一轮使用 65%，第二轮使用 110%，超出 40 仍然得到回答。详细模式在原表格后补充以下摘要。
+示例关闭历史压缩，把可用输入预算设为 400。第一轮使用 65%，第二轮使用 110%，超出 40 仍然得到回答。详细模式在原表格后补充以下摘要。
 
 ```text
 可用输入预算 400 Token    估算使用率峰值 110.0%（第 2 轮）
@@ -100,13 +149,14 @@ show_trace(result, {tool.name})
 
 ## 估算输入的范围
 
-[上下文统计](../microsre/context/stats.py)复用[模型协议转换](../microsre/llm/openai_protocol.py)中的 `message_parameters()` 和 `tool_parameters()`。逐条消息和整份工具列表分别编码为紧凑 JSON，保留中文字符。以下五项相加得到 `estimated_input_tokens`。
+[上下文统计](../microsre/context/stats.py)复用[模型协议转换](../microsre/llm/openai_protocol.py)中的 `message_parameters()` 和 `tool_parameters()`。逐条消息和整份工具列表分别编码为紧凑 JSON，保留中文字符。以下六项相加得到主模型本轮的 `estimated_input_tokens`。
 
 | 字段 | 计入内容 |
 | --- | --- |
 | `system_tokens` | 系统消息的角色和提示词，未提供时为 0 |
 | `user_tokens` | 用户消息的角色和正文 |
-| `assistant_tokens` | 已进入历史的助手消息，含文本、函数名称、调用 ID 和原始参数编码的 JSON 字符串 |
+| `assistant_tokens` | 本轮仍发送的助手决策消息，含文本、函数名称、调用 ID 和原始参数编码的 JSON 字符串 |
+| `summary_tokens` | 主模型收到的历史摘要消息，含标记和封装。没有摘要时为 0，不重复计入 `assistant_tokens` |
 | `tool_definition_tokens` | `tools` 列表中的函数类型、名称、描述和完整参数 Schema。无工具时省略，计 0 |
 | `tool_result_tokens` | 实际发送的每条工具消息的角色、调用 ID 和序列化的 `ToolResult`，包括精简结果、回读页及错误 |
 
@@ -116,7 +166,7 @@ show_trace(result, {tool.name})
 
 开启证据后，CLI 的复核和可选压缩提示计入 `system_tokens`，[read_evidence](TOOLS.md#read_evidence) 的定义从第一轮计入 `tool_definition_tokens`。编号与实际展示的结果一起计入该工具，证据索引和库内副本不另计。未编号的消息保留原序列化格式。
 
-例如，先查 Loki 再读快照。第三轮同时发送之前的日志视图和读取页，分别计入 `query_loki` 和 `read_evidence`。读取仍会增加上下文和工具次数。末轮回填若未再发送，证据仍能从 `AgentResult` 读取，但不会增加输入估算。
+例如，先查 Loki 再读快照。如果第三轮同时发送之前的日志视图和读取页，两者分别计入 `query_loki` 和 `read_evidence`。若前一批日志已由摘要代替，该批不再占用 `tool_result_tokens`，摘要占用计入 `summary_tokens`。末轮回填若未再发送，证据仍能从 `AgentResult` 读取，但不会增加输入估算。
 
 若自定义客户端的消息无法按 Chat Completions 协议编码，例如工具参数含非有限数值，仅对这批消息改用去掉 `usage` 的内部消息 JSON 近似估算。客户端仍收到原消息，OpenAI 兼容客户端的校验规则保持不变。
 
@@ -130,16 +180,16 @@ show_trace(result, {tool.name})
 
 ## 上下文管理器
 
-每次 [AgentLoop.run()](../microsre/agent/loop.py) 创建独立的 [ContextManager](../microsre/context/manager.py)。CLI 将 [LLMSettings](../microsre/config/llm.py) 的 `context_budget` 和压缩阈值传给 `AgentLoop`。程序直接构造 `AgentLoop` 时，可显式传入 `context_budget` 和 `token_estimator`，省略预算时仍保留逐轮估算。
+每次 [AgentLoop.run()](../microsre/agent/loop.py) 创建独立的 [ContextManager](../microsre/context/manager.py)。CLI 将 [LLMSettings](../microsre/config/llm.py) 的预算和压缩设置传给 `AgentLoop`。开启历史压缩后，每次调查创建独立的 `HistoryCompactor`，与调查共用模型客户端、估算器、预算、统计和可选的证据库。
 
 1. **一次调查**。`AgentLoop` 调用 `build_initial_messages(question, system_prompt)` 组装可选的系统消息和用户消息。此时尚未估算 Token。历史和管理器随 `AgentRunSpec` 一起交给 [AgentRunner](../microsre/agent/runner.py)。
-2. **一个逻辑轮次**。执行器获取工具定义后调用一次 `manager.build(messages, tools)`。管理器用 `prepare_context()` 处理输入副本，创建 [ContextRound](../microsre/agent/stats.py)，按需检查预算，返回 `ModelContext`。
-3. **一次或多次实际请求**。[LLMClient.chat_with_retry()](../microsre/llm/base.py) 接收本轮快照中的消息与定义，每次调用 `chat()` 都传入独立副本。即便失败的客户端改写嵌套参数或 Schema，重试仍使用相同输入，不重新压缩、估算或检查预算。
-4. **一次统计更新**。`ExecutionStats.record_round()` 按实际尝试次数和服务端用量更新本轮记录。执行器将助手消息和 `ToolRegistry.execute_for_step()` 返回的完整结果按序追加到原始历史。只有进入下一轮后，这些新增消息才参与估算。
+2. **一个逻辑轮次**。执行器获取工具定义后调用一次 `manager.build(messages, tools)`。管理器用 `estimate_context()` 估算候选输入。若需要历史压缩，更新摘要后重新计量。最终 `ModelContext` 含输入快照与一行 [ContextRound](../microsre/agent/stats.py)。
+3. **一次主模型决策**。[LLMClient.chat_with_retry()](../microsre/llm/base.py) 每次调用 `chat()` 都传入独立副本。重试复用相同快照，不重复生成摘要。`ExecutionStats.record_round()` 按主模型尝试次数和服务端用量更新本轮记录。
+4. **工具回填**。执行器追加助手消息。若有工具调用，`ToolRegistry.execute_for_step()` 先完成批量执行、整批配对和可选的证据保存。随后 `manager.build_tool_messages(calls, results)` 处理单条压缩。执行器将返回的消息按序写入历史。
 
 ### 增量估算和失效
 
-管理器保留上轮原始前缀和发送快照，按嵌套内容、值类型和键顺序比较原始历史与工具定义。仅追加完整批次时复用已准备的消息和计数，只处理新增部分。等长替换、缩短历史、更改工具定义或调用 `manager.invalidate_cache()` 都会从原始历史重新构建输入，逻辑轮次继续递增。
+管理器按嵌套内容、值类型和键顺序比较上轮历史前缀与工具定义。仅追加完整批次且已有摘要未变时，复用上轮输入和计数，只估算新增部分。等长替换、历史缩短、工具定义变化或调用 `manager.invalidate_cache()` 都会重估输入，轮次继续递增。若已覆盖前缀被修改或缩短，旧摘要也失效。单条压缩不重做，只按证据编号保存压缩前后计数，无需另存一份未压缩的消息历史。
 
 ## 统计口径
 
@@ -147,12 +197,12 @@ show_trace(result, {tool.name})
 
 | 访问方式 | 含义 |
 | --- | --- |
-| `result.stats.context_rounds` | 按逻辑轮次排列。每行的 `round_number` 从 1 开始，`message_count` 和 `tool_count` 是发送时的历史消息数和可用工具数 |
+| `result.stats.context_rounds` | 按主模型逻辑轮次排列。每行的 `round_number` 从 1 开始，`message_count` 和 `tool_count` 按实际发送的消息和工具定义计数 |
 | `row.model_request_count`、`row.retry_count` | 本轮实际请求数和额外重试数。同轮重试沿用原上下文，只保留一行 |
 | `row.usage` | 本轮收到的服务端 `prompt_tokens`、`completion_tokens`、`total_tokens`。按字段保留 `None` 和真实的 0 |
 | `row.tool_result_tokens_by_name`、`row.tool_result_ratio` | 本轮输入中各工具历史结果的估算值，以及全部工具结果占本轮估算输入的比例。估算总量为 0 时比例记 0 |
 | `row.budget` | 未开启时为 `None`。开启时提供 `input_budget_tokens`、`usage_ratio`、`status`、`remaining_tokens`、`exceeded_tokens` |
-| `row.estimated_input_tokens_before_compression`、`row.estimated_input_tokens` | 同一轮使用完整工具结果和实际发送版本时的估算输入。其余消息、提示词和工具定义完全相同 |
+| `row.estimated_input_tokens_before_compression`、`row.estimated_input_tokens` | 前者将本轮仍展示的精简工具结果按原长度计量，后者按实际发送版本计量。两者使用相同的摘要和近期历史范围 |
 | `row.compressed_result_count`、`row.saved_tokens`、`row.savings_ratio` | 本轮展示的精简结果数、节省的估算 Token 和占压缩前输入的比例 |
 | `stats.cumulative_estimated_input_tokens_before_compression`、`stats.saved_tokens`、`stats.savings_ratio` | 按逻辑轮累计的压缩前输入、节省量和两者的比值。分母为零时比例记 0 |
 | `stats.compressed_result_count` | 各轮精简结果的展示次数之和。同一历史结果随三轮输入发送计三次，同轮重试不再计入 |
@@ -161,9 +211,16 @@ show_trace(result, {tool.name})
 | `stats.peak_context` | 估算输入最大的一行，并列取最早一轮。CLI 展示这一轮的工具分布 |
 | `stats.peak_reported_input_tokens` | 所有已报告输入的单轮最大值，可能与估算峰值来自不同轮次，全部缺报时为 `None` |
 | `stats.cumulative_estimated_input_tokens` | 各逻辑轮次估算输入之和，不按重试次数放大 |
-| `stats.usage`、`stats.usage_complete` | 每个字段只累加已报告数值。任一请求失败或字段缺报时完整性为假，缺失量不补算 |
+| `stats.history_compaction_count` | 成功更新摘要和覆盖边界的次数。一个更新可以包含多批摘要请求 |
+| `stats.summary_request_count`、`stats.summary_retry_count` | 摘要的实际请求次数（含重试）及额外重试次数。独立于主模型的 `model_request_count` 和 `retry_count`，不消耗 `max_steps` |
+| `stats.summary_usage`、`stats.summary_usage_complete` | 摘要请求的服务端用量和完整性，与主模型输入中的 `summary_tokens` 估算分开 |
+| `stats.usage`、`stats.usage_complete` | 主模型和摘要模型的用量合计。每个字段只累加已报告数值。任一请求失败或字段缺报时完整性为假，缺失量不补算 |
 
-同一轮重试后成功，行内用量来自成功回复。此前失败的请求可能产生消耗，仍按未知处理，`usage_complete` 为 `false`。若本轮最终失败，执行器使用 `LLMError.attempts` 记录该轮请求数和未知用量，继续抛出原异常，不追加助手消息。每次 `run()` 独立计数。下例沿用上面的结果，计算相邻两轮估算输入的增量。
+`ask -v` 在有摘要的调查中增加「摘要」列，显示主模型每轮携带的摘要大小。下方单列历史压缩次数、摘要模型请求和重试次数、摘要额外用量及调查总用量。
+
+`saved_tokens` 仅表示单条工具结果压缩的本地估算收益。被历史摘要覆盖后，这些结果不再计入当轮节省量。摘要调用本身可能产生费用，`summary_usage` 已计入 `usage`，不能重复相加，也不能从实际用量中扣除估算节省量。
+
+主模型或摘要请求重试成功时，服务端用量来自成功回复。此前失败的尝试可能产生消耗，仍按未知处理，`usage_complete` 为 `false`。重试耗尽时用 `LLMError.attempts` 记录对应请求次数和未知用量，继续抛出原异常，不追加助手消息。每次 `run()` 独立计数。下例沿用上面的结果，计算相邻两轮估算输入的增量。
 
 ```python
 stats = result.stats
@@ -197,9 +254,50 @@ python -m pytest -v tests/test_openai_compatible.py::test_compression_in_http_re
 python -m pytest -v tests/test_cli.py tests/test_display.py
 ```
 
-[联合调查回归](VALIDATION.md#离线回归)检查首轮即超出预算后能否继续取证、回填和回答。模拟 HTTP 测试从 SDK 发出的请求重算各部分，逐字节比较预算开启前后的请求正文，含同轮重试。离线结果不能替代真实模型的用量报告。
+[联合调查回归](VALIDATION.md#离线回归)检查关闭历史压缩时首轮超预算仍可继续取证、回填和回答。模拟 HTTP 测试从 SDK 发出的请求重算各部分，核对同轮重试正文。离线结果不能替代真实模型的用量报告。
 
-下表是本次离线对照。两组都启用证据，直接构造 `AgentLoop`，保持相同消息和工具定义，只改变压缩阈值。数字为各逻辑轮输入的本地估算之和，不能用于推算模型费用或其他调查的节省比例。
+### 两种压缩一起开启时
+
+[Loki 与 Tempo 联合用例](../tests/integration/test_evidence.py)用 `FakeLLM` 和模拟 HTTP 设置 5,000 Token 的输入预算，单条工具阈值和摘要上限均为 512。可单独运行以下命令。
+
+```powershell
+python -m pytest -v tests/integration/test_evidence.py::test_compacted_loki_history_guides_evidence_read_and_tempo
+```
+
+```mermaid
+sequenceDiagram
+    participant R as AgentRunner
+    participant C as ContextManager
+    participant H as HistoryCompactor
+    participant L as LLMClient
+    participant T as ToolRegistry
+    R->>T: 第 1 轮查询 Loki，保存 12 条日志为 E001
+    T-->>R: 返回完整结果和证据编号
+    R->>C: build_tool_messages
+    C-->>R: 精简日志，省略第 2 条
+    R->>T: 第 2、3 轮读取其他日志页
+    T-->>R: 返回两批读取结果
+    R->>C: 第 4 轮 build，候选输入超预算
+    C->>H: 保留近期批次，汇总早期历史
+    H->>L: 只提交摘要提示词和历史数据，不带工具
+    L-->>H: 结构化摘要，保留 E001
+    H-->>C: 校验引用，复算预算，更新摘要
+    C-->>R: 用户问题、摘要和近期批次
+    R->>L: 第 4 轮主模型决策
+    L-->>R: 按 E001 请求第 2 条日志
+    R->>T: read_evidence，offset=1，limit=1
+    T-->>R: 返回含 trace_id 的日志
+    R->>T: 第 5 轮按标识查询 Tempo
+    T-->>R: 返回调用链，证据编号 E002
+    R->>L: 第 6 轮继续沿用摘要并发送新增历史
+    L-->>R: 最终回答
+```
+
+该用例共 6 轮主模型决策、1 次额外摘要请求、5 次工具执行，只请求 Loki 一次。精简日志仅在第 2、3 轮按工具结果计量。第 4 至 6 轮复用同一摘要。`E001` 仍有 12 条日志，`E002` 的采集轮次为 5。
+
+### 单条压缩的历史对照
+
+下表保留 Phase 5.4 单条工具结果压缩的离线对照，未使用历史摘要。两组都启用证据，直接构造 `AgentLoop`，保持相同工具返回和工具定义，只改变压缩阈值。数字为各逻辑轮输入的本地估算之和，不能用于推算模型费用或其他调查的节省比例。
 
 | 用例 | 阈值 | 关闭压缩 | 开启压缩 | 减少 |
 | --- | ---: | ---: | ---: | ---: |

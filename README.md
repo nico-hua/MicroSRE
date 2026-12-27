@@ -111,7 +111,7 @@ python -m microsre ask "检查最近 10 分钟的结账错误率。若有异常�
 
 工具结果用 `source` 标明来源。`system_clock` 表示本机系统时间，`prometheus`、`loki` 和 `tempo` 分别表示指标、日志和调用链服务，`mcp` 结果还包含具体服务名和工具名。
 
-启用证据后，`ask -v` 会标出成功查询的编号，如 `E001`。需要复核时模型可按页读取本次调查的内存快照，无需再次访问数据源。每次 `ask` 重新编号，不保存到磁盘。原始查询已经截断的部分无法通过翻页补回。模型会同时看到之前的查询结果或其精简版本以及读取页，两者都占用输入 Token。
+启用证据后，`ask -v` 会标出成功查询的编号，如 `E001`。需要复核时模型可按页读取本次调查的内存快照，无需再次访问数据源。每次 `ask` 重新编号，不保存到磁盘。原始查询已经截断的部分无法通过翻页补回。读取页进入调查历史，即使原查询已被摘要覆盖也能按编号复核。
 
 | 选项 | 作用 |
 | --- | --- |
@@ -137,13 +137,19 @@ python -m microsre ask "检查最近 10 分钟的结账错误率。若有异常�
 | `LLM_RESERVED_OUTPUT_TOKENS` | 输出预留，非负整数 Token，默认 0 |
 | `LLM_CONTEXT_SAFETY_MARGIN` | 安全余量，非负整数 Token，默认 0 |
 | `LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS` | 可选的单条工具消息压缩阈值，正整数 Token。默认关闭，需同时启用证据 |
+| `LLM_HISTORY_COMPACTION_ENABLED` | 历史压缩开关，默认 `false`。设为 `true` 时必须配置上下文窗口 |
+| `DEFAULT_SUMMARY_MAX_TOKENS` | 摘要消息的估算 Token 上限，正整数，默认 1024 |
+| `DEFAULT_RECENT_HISTORY_RATIO` | 扣除固定输入和摘要预算后保留近期历史的目标比例，默认 0.5，严格介于 0 和 1 之间 |
 | `AGENT_MAX_STEPS` | 最大模型轮数，默认 10。必须是正整数，命令行 `--max-steps` 可覆盖 |
 
-调查只限制模型轮数。工具请求数、累计 Token 和总耗时仅用于统计。旧版 `.env` 中的这三项上限和全局工具超时配置会被忽略。
+`AGENT_MAX_STEPS` 限制主模型决策轮数。工具请求数、累计 Token 和总耗时仅用于统计。旧版 `.env` 中的这三项上限和全局工具超时配置会被忽略。
 
-[单轮输入预算](docs/CONTEXT.md#配置单轮预算)等于窗口减去两项预留。使用预留项须同时指定窗口，预留之和必须小于窗口。`ask -v` 会显示预算使用率峰值、预警与超出轮数。超出预算仍发送本轮请求，模型服务自身的上下文限制依然有效。
+[单轮输入预算](docs/CONTEXT.md#配置单轮预算)等于窗口减去两项预留。使用预留项须同时指定窗口，预留之和必须小于窗口。`ask -v` 会显示预算使用率峰值、预警与超出轮数。默认只统计预算，超出时仍发送请求。
 
-要减少长查询结果反复占用的输入，在 `tools.toml` 的 `[tools]` 下设置 `evidence_enabled = true`，并在 `.env` 中设置 `LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS=2048`。超过阈值的结果仅在能完整回读且估算确有减少时才会[结构化压缩](docs/CONTEXT.md#工具结果压缩)。`ask -v` 展示本地估算节省量，原始调查记录和证据保持完整。该配置可独立于输入预算使用。
+可以独立启用两种压缩策略。
+
+- **[精简单条工具结果](docs/CONTEXT.md#工具结果压缩)**。在 `tools.toml` 的 `[tools]` 下设置 `evidence_enabled = true`，在 `.env` 中设置 `LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS=2048`。先保存完整的安全快照，再把超过阈值、可逐条回读且估算确有节省的结果精简后写入 `AgentResult.messages`。此步骤完全在本地执行。
+- **[历史增量摘要](docs/CONTEXT.md#历史压缩与增量摘要)**。按模型容量设置 `LLM_CONTEXT_WINDOW` 并启用 `LLM_HISTORY_COMPACTION_ENABLED=true`。决策前若输入严格超预算，程序会额外调用同一模型，可能产生费用。早期完整工具批次由结构化摘要替代，调查历史和证据不变。无法安全满足预算时报告错误，避免发送已知超限的主请求。此功能无需启用证据。
 
 以下 Python 示例只进行文本问答。`AgentLoop` 本身不会加载 `tools.toml`。运行示例会发出真实请求，可能产生费用。修改 `.env` 后，重新加载配置并创建客户端。
 
@@ -158,6 +164,9 @@ with OpenAICompatibleClient(settings=settings) as client:
         llm=client,
         max_steps=resolve_max_steps(),
         context_budget=settings.context_budget,
+        history_compaction_enabled=settings.history_compaction_enabled,
+        summary_max_tokens=settings.summary_max_tokens,
+        recent_history_ratio=settings.recent_history_ratio,
     )
     result = agent.run("请简单介绍微服务架构。")
     print(result.final_answer)
@@ -169,7 +178,7 @@ with OpenAICompatibleClient(settings=settings) as client:
 
 1. [AgentLoop](microsre/agent/loop.py) 接收问题，创建本次调查的统计、工具注册器和上下文管理器。组装初始消息后，调用一次 [AgentRunner.run(spec)](microsre/agent/runner.py)。
 2. 每个逻辑轮次，执行器用 `ContextManager.build()` 准备一次输入，交给客户端获取决策。客户端可在本轮内多次尝试，每次使用独立副本。`ExecutionStats.record_round()` 汇总尝试次数和用量。
-3. 若模型请求工具，`ToolRegistry.execute_for_step()` 执行整批、核对调用标识并按需保存证据。执行器按请求顺序追加全部结果。取得最终回答或用完轮数后，`AgentLoop` 记录总耗时。详见[执行流程图](docs/ARCHITECTURE.md#agent-loop-执行流程)。
+3. 若模型请求工具，`ToolRegistry.execute_for_step()` 执行整批、核对调用标识并按需保存证据。`ContextManager.build_tool_messages()` 按需精简结果，执行器按请求顺序追加全部工具消息。取得最终回答或用完轮数后，`AgentLoop` 记录总耗时。详见[执行流程图](docs/ARCHITECTURE.md#agent-loop-执行流程)。
 
 自定义模型客户端继承 `LLMClient` 并实现 `chat(messages, tools)`，每次只发一个请求。重试设置和可注入的 `sleep` 由客户端管理。已有代码显式传给 `AgentLoop` 的 `max_retries`、`sleep` 仍可覆盖该实例使用的重试设置。
 
@@ -178,7 +187,7 @@ with OpenAICompatibleClient(settings=settings) as client:
 - 重试增加实际模型请求数和总耗时，沿用本轮消息，不重复执行已完成的工具。模型轮数只统计每轮的首次请求。
 - 工具请求数包含未知工具、无效参数及重复请求。实际执行数只统计进入工具实现的次数，包含执行失败和超时。
 - [逐轮上下文表](docs/CONTEXT.md)并列显示本地估算输入和服务端实际输入。用峰值轮的分工具统计定位占用较大的结果。按轮累计估算包含重复发送的历史，同轮重试只计一次。
-- 输入、输出和总 Token 分别累计服务端已报告的数值。缺报时显示未知或不完整。总耗时包含模型请求、重试等待和工具处理。
+- 摘要请求、重试和用量单独展示，不占决策轮次。调查总用量包含服务端报告的摘要用量，缺报时显示未知或不完整。总耗时包含模型请求、重试等待和工具处理。
 - `final_answer` 表示获得最终回答。最后一轮如果仍有工具请求，循环会收齐整批结果，按请求顺序逐一回填，再以 `max_steps` 停止，不把中间说明作为答案。
 
 每个工具默认超时 30 秒，从实际执行开始计时，校验和排队时间只计入调查总耗时。开发者可在工具类或实例上设置 `timeout_seconds = 60.0` 等有限正数。模型无法通过查询参数修改时限。支持超时的工具可把秒数传给底层 I/O，普通同步调用需要等函数返回才能判定超时。迟到的结果会被丢弃并回填 `tool_timeout`。详见[执行控制与统计](docs/ARCHITECTURE.md#执行控制与统计)。
@@ -331,7 +340,7 @@ Agent 源码位于 [microsre/](microsre/)，测试位于 [tests/](tests/)。Agen
 | [cli](microsre/cli/) | Typer 命令、依赖组装、终端展示与脱敏 |
 | [config](microsre/config/) | 读取当前目录的 `.env` 和 `tools.toml`，校验轮数、模型和工具设置 |
 | [agent](microsre/agent/) | 调查生命周期、同步决策循环、消息、统计与系统提示词 |
-| [context](microsre/context/) | 构建每轮输入快照、按需压缩工具结果、离线估算 Token 和检查单轮预算 |
+| [context](microsre/context/) | 回填时精简工具结果，决策前估算 Token、按预算生成增量摘要并构建输入快照 |
 | [diagnosis](microsre/diagnosis/) | 在一次调查内保存已脱敏的查询结果，提供证据索引和按编号读取 |
 | [llm](microsre/llm/) | 模型客户端基类、请求重试、OpenAI 兼容客户端与协议转换 |
 | [tools](microsre/tools/) | 按配置加载系统、Prometheus、Loki、Tempo、Docker 和 MCP 工具，管理连接，统一注册、校验和执行 |

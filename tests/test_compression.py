@@ -189,8 +189,8 @@ def test_failed_and_unverified_results_are_unchanged() -> None:
     assert compressor.compress("query_loki", original)[0] is original
 
 
-def test_incremental_cache_and_budget_follow_sent_messages() -> None:
-    """仅追加时复用压缩快照，历史或工具发生变化时按原始内容重建。"""
+def test_incremental_cache_and_budget_follow_sent_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    """回填时只压缩一次，重建缓存或工具定义变化时保留历史里的精简结果。"""
     name = "query_prometheus"
     store, original = _save(name, _vector())
     definitions = [describe_tool(FakeTool({}, name)), describe_tool(ReadEvidence(store))]
@@ -218,6 +218,10 @@ def test_incremental_cache_and_budget_follow_sent_messages() -> None:
         tool_result_compression_threshold_tokens=1,
         evidence_store=store,
     )
+    history[1:] = manager.build_tool_messages([call], [original])
+    assert history[1].tool_result.result["compressed"] is True
+    assert original.result == store.get("E001").result == _vector()
+    monkeypatch.setattr(ToolResultCompressor, "compress", lambda *a, **kw: pytest.fail("重复压缩"))
     first = manager.build(history, definitions)
     sent = first.messages
     after = estimate_context(sent, definitions, Counter(), None).estimated_input_tokens
@@ -239,8 +243,14 @@ def test_incremental_cache_and_budget_follow_sent_messages() -> None:
     assert manager.build(history, definitions[:1]).messages == history
     assert manager.build(history, definitions).messages == second.messages
     original.result["data"][0]["value"][1] = "99"
+    assert history[1].tool_result.result["data"][0]["value"][1] == "0"
+    history[1].tool_result.result["data"][0]["metric"]["service"] = "a" * 12000
+    replaced = manager.build(history, definitions)
+    assert replaced.stats.saved_tokens == replaced.stats.compressed_result_count == 0
+    assert replaced.stats.budget.status == "exceeded"
+    history[1] = Message(role="tool", tool_result=original)
     rebuilt = manager.build(history, definitions)
-    assert rebuilt.messages == history and rebuilt.stats.round_number == 6
+    assert rebuilt.messages == history and rebuilt.stats.round_number == 7
     assert rebuilt.stats.compressed_result_count == rebuilt.stats.saved_tokens == 0
 
 
@@ -276,6 +286,9 @@ def test_parallel_results_and_repeated_call_ids_are_isolated_by_round() -> None:
     assert result.stats.tool_execution_count == result.stats.tool_call_count == 6
     assert [r.compressed_result_count for r in result.stats.context_rounds] == [0, 2, 4]
     assert result.stats.compressed_result_count == 6
+    written = [m.tool_result for m in result.messages if m.tool_result]
+    assert [r.evidence_id for r in written] == [f"E{i:03}" for i in range(1, 7)]
+    assert all(r.result["compressed"] for r in written)
     before = result.stats.cumulative_estimated_input_tokens_before_compression
     assert result.stats.saved_tokens == before - result.stats.cumulative_estimated_input_tokens > 0
     assert result.stats.savings_ratio == pytest.approx(result.stats.saved_tokens / before)

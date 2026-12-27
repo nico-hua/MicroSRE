@@ -56,6 +56,9 @@ def test_removed_budget_keys_are_ignored(tmp_path: Path) -> None:
         "LLM_RESERVED_OUTPUT_TOKENS",
         "LLM_CONTEXT_SAFETY_MARGIN",
         "LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS",
+        "LLM_HISTORY_COMPACTION_ENABLED",
+        "DEFAULT_SUMMARY_MAX_TOKENS",
+        "DEFAULT_RECENT_HISTORY_RATIO",
         "AGENT_MAX_STEPS",
     }
 
@@ -166,9 +169,75 @@ def test_dotenv_defaults_and_key_redaction(tmp_path: Path) -> None:
     assert settings.max_retries == 2
     assert settings.context_budget is None
     assert settings.tool_result_compression_threshold_tokens is None
+    assert settings.history_compaction_enabled is False
+    assert settings.summary_max_tokens == 1024
+    assert settings.recent_history_ratio == 0.5
     assert marker not in str(settings)
     assert marker not in repr(settings)
     assert marker not in settings.model_dump_json()
+
+
+def test_history_compaction_uses_exact_file_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """系统变量和带 LLM 前缀的别名均不能改变历史压缩配置。"""
+    monkeypatch.setenv("LLM_HISTORY_COMPACTION_ENABLED", "true")
+    monkeypatch.setenv("DEFAULT_SUMMARY_MAX_TOKENS", "7")
+    monkeypatch.setenv("DEFAULT_RECENT_HISTORY_RATIO", "0.8")
+    path = tmp_path / ".env"
+    base = (
+        "LLM_API_KEY=offline-marker\nLLM_BASE_URL=https://example.invalid\nLLM_MODEL=test\n"
+        "LLM_SUMMARY_MAX_TOKENS=1\nLLM_RECENT_HISTORY_RATIO=0.1\n"
+        "LLM_DEFAULT_SUMMARY_MAX_TOKENS=2\nLLM_DEFAULT_RECENT_HISTORY_RATIO=0.2\n"
+    )
+    path.write_text(base, encoding="utf-8")
+    defaults = load_llm_settings()
+    assert not defaults.history_compaction_enabled
+    assert defaults.summary_max_tokens == 1024 and defaults.recent_history_ratio == 0.5
+    path.write_text(
+        base + "LLM_CONTEXT_WINDOW=8192\nLLM_HISTORY_COMPACTION_ENABLED=true\n"
+        "DEFAULT_SUMMARY_MAX_TOKENS=512\nDEFAULT_RECENT_HISTORY_RATIO=0.75\n",
+        encoding="utf-8-sig",
+    )
+    settings = load_llm_settings()
+    assert settings.history_compaction_enabled
+    assert settings.summary_max_tokens == 512 and settings.recent_history_ratio == 0.75
+    assert settings.tool_result_compression_threshold_tokens is None
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("LLM_HISTORY_COMPACTION_ENABLED", ""),
+        ("LLM_HISTORY_COMPACTION_ENABLED", "private-marker"),
+        ("LLM_HISTORY_COMPACTION_ENABLED", "1"),
+        ("DEFAULT_SUMMARY_MAX_TOKENS", ""),
+        ("DEFAULT_SUMMARY_MAX_TOKENS", "0"),
+        ("DEFAULT_SUMMARY_MAX_TOKENS", "1.5"),
+        ("DEFAULT_SUMMARY_MAX_TOKENS", "-1"),
+        ("DEFAULT_SUMMARY_MAX_TOKENS", "true"),
+        ("DEFAULT_SUMMARY_MAX_TOKENS", "${LLM_API_KEY}"),
+        ("DEFAULT_RECENT_HISTORY_RATIO", ""),
+        ("DEFAULT_RECENT_HISTORY_RATIO", "-0.1"),
+        ("DEFAULT_RECENT_HISTORY_RATIO", "0"),
+        ("DEFAULT_RECENT_HISTORY_RATIO", "1"),
+        ("DEFAULT_RECENT_HISTORY_RATIO", "1.2"),
+        ("DEFAULT_RECENT_HISTORY_RATIO", "NaN"),
+        ("DEFAULT_RECENT_HISTORY_RATIO", "inf"),
+        ("DEFAULT_RECENT_HISTORY_RATIO", "-inf"),
+        ("DEFAULT_RECENT_HISTORY_RATIO", "private-marker"),
+    ],
+)
+def test_invalid_history_options_are_sanitized(tmp_path: Path, key: str, value: str) -> None:
+    """未启用时也检查显式填写的参数，错误仅提示准确的配置名称。"""
+    (tmp_path / ".env").write_text(
+        "LLM_API_KEY=offline-marker\nLLM_BASE_URL=https://example.invalid\nLLM_MODEL=test\n"
+        f"LLM_CONTEXT_WINDOW=8192\n{key}={value}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(LLMConfigurationError, match=key) as error:
+        load_llm_settings()
+    assert "marker" not in str(error.value) and "LLM_API_KEY" not in str(error.value)
 
 
 def test_compression_threshold_uses_only_file_without_requiring_budget(

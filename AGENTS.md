@@ -56,7 +56,7 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 | `agent` | `AgentLoop` 为一次调查创建独立状态、组装 `AgentRunSpec` 并计时。`AgentRunner` 推进模型决策与工具反馈循环，维护原始消息历史。`ExecutionStats.record_round()` 统一更新逐轮统计。 |
 | `llm` | 具体客户端继承 `LLMClient`，用 `chat()` 实现单次请求，复用 `chat_with_retry()`。隔离供应商 SDK，不依赖调查统计、证据库或上下文管理器。 |
 | `tools` | `builtin/` 只放无外部依赖的系统工具。按数据源分包，如 `prometheus/client.py` 负责 HTTP 请求与响应校验，`prometheus/tools.py` 定义参数并转换结果。`loader.py` 按命令装配工具和管理连接，`registry.py` 负责注册、校验、判重、批量调度及调查内的证据编号。MCP 异步通信留在 `tools/mcp/` 内。 |
-| `context` | `ContextManager.build_initial_messages()` 只组装初始历史。`build()` 按轮构建独立快照、按需压缩工具结果、估算 Token 和检查可选预算。 |
+| `context` | `ContextManager.build_initial_messages()` 组装初始历史，`build_tool_messages()` 按需精简工具结果。`build()` 估算候选输入、协调 `HistoryCompactor` 并返回独立快照。 |
 | `diagnosis` | 管理证据，分析调用链，生成带引用的报告。 |
 | `api` | 解析 HTTP 参数，调用核心服务，输出 SSE（服务端推送的事件流）。 |
 | `storage` | 持久化会话、调查记录和必要的执行状态。 |
@@ -64,11 +64,12 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 
 ## Agent 执行约束
 
-- 调查只按模型轮数设限。`--max-steps` 优先于 `.env` 的 `AGENT_MAX_STEPS`，默认 10，必须为正整数。每次 `run()` 独立记录工具次数、Token 和总耗时，这三项只用于统计。
+- 调查按主模型决策轮数设限。`--max-steps` 优先于 `.env` 的 `AGENT_MAX_STEPS`，默认 10，必须为正整数。每次 `run()` 独立记录工具次数、累计 Token 和总耗时，这三项只用于统计。
 - 每次 `AgentLoop.run(question)` 只调用一次 [AgentRunner.run(spec)](microsre/agent/runner.py)。按从 1 开始的循环变量传递调查轮次，禁止用统计计数驱动循环或标记证据。配置加载和外部连接的创建与释放留在调用方。
 - [上下文统计](docs/CONTEXT.md)按逻辑轮次在首次请求前取样。重试不重复累计估算，未再发送的末轮结果不计入。只按当批调用 ID 归属工具结果。估算值不能补齐服务端缺报，真实零值须保留。协议变化时用模拟 HTTP 请求核对统计范围。
-- [工具结果压缩](docs/CONTEXT.md#工具结果压缩)仅替换模型输入副本。保留原始历史、证据快照、调用配对、查询范围及完整性标志。新策略必须验证原记录能按零基偏移整条回读，压缩后估算未减少时回退。预算按实际发送版本计算，同轮重试复用快照。
-- 每次实际请求从 `ModelContext` 独立复制消息和工具定义。仅在原始历史前缀与工具定义都未改变时复用估算及已压缩的消息。超出[可用预算](docs/CONTEXT.md#配置单轮预算)只记录，不更改模型请求和调查流程。
+- [单条工具结果压缩](docs/CONTEXT.md#工具结果压缩)在完整证据入库后、工具消息回填前执行一次，末轮同样处理。保留配对、查询范围和完整性标志，省略记录必须能按零基偏移整条回读。不能安全回读或估算未减少时保留原结果。
+- [历史压缩](docs/CONTEXT.md#历史压缩与增量摘要)默认关闭，此时预算仅用于统计。显式启用后仅在本轮候选输入严格超预算时处理。固定系统提示词、原始问题和工具定义，只按完整调用批次裁剪模型视图，禁止改写调查历史或证据。按原始下标校验摘要前缀，历史或工具定义变化时失效相关缓存。
+- 摘要复用同一客户端，独立检查输入与输出空间，禁止携带或执行工具。校验结构、证据来源及最终预算后再同时提交摘要与边界，无法安全压缩时抛出 `ContextWindowExceededError`。摘要请求和重试单独计数，用量计入调查总量。主模型重试复用最终 `ModelContext`，每次请求独立复制输入。
 - 模型每次请求使用 `LLM_TIMEOUT_SECONDS`。SDK 自动重试保持关闭，由 `LLMClient` 按 `LLM_MAX_RETRIES` 对可恢复的模型错误进行指数退避。重试计入实际请求数，不增加轮数，不重放工具。失败请求的用量保持未知。
 - 每轮将全部工具请求一次性交给 `ToolRegistry.execute_for_step(calls, round_number=...)`。内部复用 `execute_batch()` 按请求顺序校验、标准化和跨轮判重，按原始索引收齐结果并汇总统计。整批 `tool_call_id` 核对通过后，按请求顺序为可取证的成功结果编号。执行器必须完整回填所有结果，含最后一轮。正常停止原因只有 `final_answer` 和 `max_steps`。
 - `tools.toml` 中 `[tools]` 的 `max_concurrency` 为正整数，默认 4，设为 1 时严格按请求顺序串行。并发上限不限制请求总数。新工具默认独占执行，确认线程安全后才声明 `supports_concurrency = True`。共享同一 MCP 客户端的工具用 `concurrency_group` 标识该实例，每组只提交队首，排队不占用线程。

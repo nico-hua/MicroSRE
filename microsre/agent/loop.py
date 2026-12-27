@@ -7,8 +7,9 @@ from microsre.agent.messages import AgentResult
 from microsre.agent.runner import AgentRunner, AgentRunSpec
 from microsre.agent.stats import ExecutionStats
 from microsre.context.budget import ContextBudget
+from microsre.context.compactor import HistoryCompactor, validate_history_options
 from microsre.context.manager import ContextManager
-from microsre.context.tokens import TokenEstimator
+from microsre.context.tokens import HeuristicTokenEstimator, TokenEstimator
 from microsre.llm.base import LLMClient
 from microsre.tools.base import Tool
 from microsre.tools.registry import ToolRegistry
@@ -30,6 +31,9 @@ class AgentLoop:
         token_estimator: TokenEstimator | None = None,
         context_budget: ContextBudget | None = None,
         tool_result_compression_threshold_tokens: int | None = None,
+        history_compaction_enabled: bool = False,
+        summary_max_tokens: int = 1024,
+        recent_history_ratio: float = 0.5,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] | None = None,
     ) -> None:
@@ -51,6 +55,14 @@ class AgentLoop:
         if threshold is not None and (type(threshold) is not int or threshold <= 0):
             raise ValueError("tool_result_compression_threshold_tokens 必须为正整数")
         self._compression_threshold = threshold
+        if type(history_compaction_enabled) is not bool:
+            raise ValueError("history_compaction_enabled 必须是布尔值")
+        if history_compaction_enabled and context_budget is None:
+            raise ValueError("启用历史压缩需要配置 context_budget")
+        validate_history_options(summary_max_tokens, recent_history_ratio)
+        self._history_enabled = history_compaction_enabled
+        self._summary_max_tokens = summary_max_tokens
+        self._recent_ratio = recent_history_ratio
         self._registry = registry if registry is not None else ToolRegistry(tools or ())
 
     def run(self, question: str) -> AgentResult:
@@ -61,9 +73,24 @@ class AgentLoop:
         stats.compression_enabled = (
             self._compression_threshold is not None and registry.evidence_store is not None
         )
+        estimator = self._token_estimator
+        if estimator is None:
+            estimator = HeuristicTokenEstimator()
+        compactor = None
+        if self._history_enabled and self._context_budget is not None:
+            compactor = HistoryCompactor(
+                llm=self._llm,
+                token_estimator=estimator,
+                budget=self._context_budget,
+                stats=stats,
+                evidence_store=registry.evidence_store,
+                summary_max_tokens=self._summary_max_tokens,
+                recent_history_ratio=self._recent_ratio,
+            )
         manager = ContextManager(
-            self._token_estimator,
+            estimator,
             self._context_budget,
+            history_compactor=compactor,
             tool_result_compression_threshold_tokens=self._compression_threshold,
             evidence_store=registry.evidence_store,
         )

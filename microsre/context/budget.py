@@ -1,4 +1,4 @@
-"""单轮上下文的本地输入预算，不控制模型请求或调查流程。"""
+"""单轮上下文的本地输入预算与预警状态。"""
 
 from dataclasses import dataclass
 from typing import Literal, Self
