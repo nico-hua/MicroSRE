@@ -17,15 +17,15 @@
 
 各工具的用途和实现见 [Agent 工具设计](TOOLS.md)，其中包含[指标查询](TOOLS.md#query_prometheus)、[日志查询](TOOLS.md#query_loki)、[调用链查询](TOOLS.md#search_traces)和[容器诊断](TOOLS.md#get_containers)示例。
 
-[加载器](../microsre/tools/loader.py) 通过 [load_tool_settings()](../microsre/config/tools.py) 读取当前工作目录的 `tools.toml`。工具和数据源不从 `.env` 或系统环境变量补齐。缺少配置文件时只启用系统工具。填写配置后，加载器依次装配系统工具、Prometheus 工具、Loki 工具、Tempo 工具、Docker 工具和 MCP 工具，按此顺序注册到同一 `ToolRegistry`。示例见 [tools.example.toml](../tools.example.toml)。
+[加载器](../microsre/tools/loader.py) 通过 [load_tool_settings()](../microsre/config/tools.py) 读取当前工作目录的 `tools.toml`。工具和数据源不从 `.env` 或系统环境变量补齐。缺少配置文件时只注册四个内置工具。填写配置后，加载器依次装配内置工具、Prometheus 工具、Loki 工具、Tempo 工具、Docker 工具和 MCP 工具，按此顺序注册到同一 `ToolRegistry`。示例见 [tools.example.toml](../tools.example.toml)。
 
 配置无效时抛出 `ToolConfigurationError`，CLI 退出码为 `2`。若 Prometheus、Loki、Tempo 或 Docker 工具初始化失败，或者 MCP 连接、发现或注册失败，加载器会抛出 `ToolLoadError`，退出码为 `1`。加载器通过 `ExitStack` 管理连接，装配中途失败、调用出错、用户中断和正常结束时都按创建的逆序清理资源。
 
-### 系统工具
+### 内置工具
 
-[builtin_factories()](../microsre/tools/builtin/__init__.py) 提供不依赖外部服务的工具工厂。`tools.builtin` 缺省时按工厂表顺序全部启用，`builtin = []` 只关闭系统工具。列表中出现未知名称时报错，不能用它选择数据源工具。
+[builtin_factories()](../microsre/tools/builtin/__init__.py) 按顺序提供 `get_current_time`、`submit_report`、`ask_user`、`reply_to_user`。省略 `tools.builtin` 时全部注册，显式列表只按给定顺序注册所列工具，`builtin = []` 关闭全部内置工具。未知名称会报错，数据源工具由各自的顶层表控制。
 
-当前只有 [get_current_time](../microsre/tools/builtin/current_time.py)。它读取系统时钟，返回 `source="system_clock"`、ISO 8601 时间 `iso8601` 和以秒计的 `unix_timestamp`。系统工具继承 [`Tool`](../microsre/tools/base.py) 并实现 `execute(arguments)`。该协议也允许直接注入实现同样接口的 `FakeTool`。
+[get_current_time](../microsre/tools/builtin/current_time.py) 读取系统时钟，返回 `source="system_clock"`、ISO 8601 时间 `iso8601` 和以秒计的 `unix_timestamp`。其余三个是[终止工具](TOOLS.md#终止工具)，分别用于提交报告、请求澄清和直接回复。内置工具继承 [`Tool`](../microsre/tools/base.py) 并实现 `execute(arguments)`。该协议也允许直接注入实现同样接口的 `FakeTool`。
 
 Prometheus、Loki 和 Tempo 分别持有自己的连接池，共用[只读 HTTP 传输](../microsre/tools/common/http.py)、[UTC 时间处理](../microsre/tools/common/time.py)与[样本校验和结果大小限制](../microsre/tools/common/results.py)。请求路径和响应结构由各自的客户端控制。
 
@@ -90,15 +90,18 @@ MCP（模型上下文协议）默认禁用，没有启用的服务时加载器�
 
 ## 工具注册与调查状态
 
-CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](../microsre/tools/registry.py)。也可用 `AgentLoop(llm, tools=[...])` 直接传入工具，由 `AgentLoop` 构造注册器。`tools` 和 `registry` 不能同时提供。
+直接创建 [ToolRegistry()](../microsre/tools/registry.py) 或 `AgentLoop(llm)` 默认注册全部内置工具。显式传给 `ToolRegistry([tool])` 或 `AgentLoop(llm, tools=[tool])` 的列表就是完整工具清单，空列表表示无工具。也可传入加载好的 `registry`，不能同时传入 `tools`。
+
+`AgentLoop` 和 `for_run()` 默认沿用注册器的选择。兼容参数 `terminal_tools_enabled` 设为 `False` 时移除本次调查的终止工具，设为 `True` 时补齐三个终止工具。CLI 的 `ask` 显式传入 `False`，保留文本回答流程。`tools list` 仍列出命令级注册的全部工具。
 
 | 操作 | 行为 |
 | --- | --- |
 | `ToolRegistry(tools, max_concurrency=4)`、`register(tool)` | 批量初始化和单个注册共用同一路径。名称须唯一且匹配 `[A-Za-z0-9_-]{1,64}`。超时与参数 Schema 校验全部通过后才写入字典。 |
 | `list_names()` | 按注册顺序返回新的名称列表。 |
 | `get(name)` | 返回原工具的注册记录，名称未知时返回 `None`。 |
-| `for_run(stats, clock=clock)` | 保留并发上限和证据开关，复用命令级工具实例、定义缓存和超时配置。隔离统计、判重和可选的证据库，不继承已绑定其他调查的读取工具。 |
+| `for_run(stats, clock=clock)` | 保留并发上限和证据开关，复用普通工具和定义缓存，隔离统计和判重。若选中 `submit_report`，在原注册位置重新绑定本次调查的证据库。 |
 | `get_definitions()` | 按注册顺序返回仅含名称、描述及参数 Schema 的定义副本。 |
+| `terminal_action(calls)` | 按本地注册标记检查整批是否含终止工具。只有三个受信实现能获得标记，其他工具的名称、描述和返回内容都不能触发终止。 |
 | `execute_for_step(calls, *, round_number)` | 调查入口。调用 `execute_batch()`，核对整批结果，按需为符合条件的成功查询保存证据。 |
 | `execute_batch(calls) -> list[ToolResult]` | 处理一轮的全部请求。结果与输入等长、同序，成功和失败都保留原 `tool_call_id`。 |
 | `execute(call)` | 复用批处理逻辑，返回一条 `ToolResult`。 |
@@ -107,7 +110,7 @@ CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](..
 
 ### 调查级证据库
 
-`tools.toml` 中 `[tools]` 的 `evidence_enabled` 默认关闭。启用时，`for_run()` 创建 [EvidenceStore](../microsre/diagnosis/evidence.py)，将绑定该实例的 [read_evidence](TOOLS.md#read_evidence) 注册在本次调查的工具清单末尾。重名会在请求模型前报错。命令级注册器不持有调查数据，`tools list` 不创建证据库。
+`tools.toml` 中 `[tools]` 的 `evidence_enabled` 默认关闭。启用时，`for_run()` 创建 [EvidenceStore](../microsre/diagnosis/evidence.py)，在调查工具清单末尾注册绑定该实例的 [read_evidence](TOOLS.md#read_evidence)。重名会在请求模型前报错。命令级注册器不持有调查数据，`tools list` 不创建证据库。
 
 1. 数据源工具通过本地属性 `provides_evidence` 声明可取证，注册器缓存该属性。模型参数、外部 Schema 或结果中的 `source` 都不能开启取证。
 2. `execute_for_step()` 检查本轮调用 ID 唯一。批处理完成后先核对结果条数和整批 `tool_call_id` 的顺序，全部匹配后才按请求顺序编号。空结果和已截断的成功查询也可取证。最后一批即使没有下一轮仍保存。
@@ -116,7 +119,7 @@ CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](..
 
 ## 结构化故障诊断报告
 
-[report.py](../microsre/diagnosis/report.py) 定义独立的 Pydantic v2 报告模型。当前只提供数据结构和引用校验。`AgentResult.final_answer` 仍为文本，CLI 和调查循环不会生成或解析报告。[历史摘要](CONTEXT.md#历史压缩与增量摘要)只服务于后续模型决策，和诊断报告分别建模。
+[report.py](../microsre/diagnosis/report.py) 定义 Pydantic v2 报告模型。启用[终止工具](TOOLS.md#终止工具)后，模型可调用 `submit_report` 提交报告，校验通过后由 `AgentResult.report` 返回。[历史摘要](CONTEXT.md#历史压缩与增量摘要)只服务于后续模型决策，和诊断报告分别建模。
 
 | 模型 | 内容与约束 |
 | --- | --- |
@@ -137,7 +140,7 @@ CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](..
 
 ### 引用校验
 
-`DiagnosisReport.model_json_schema()` 提供字段与嵌套结构。`model_validate_json()` 还会执行本地跨字段校验。调用方取得报告 `report` 后，使用同一次调查的 `result.evidence_index` 单独校验编号归属。
+`submit_report` 直接使用 `DiagnosisReport.model_json_schema()` 定义参数，在本地校验字段关系，并在执行时按本次调查已有的编号核对引用。调用方独立解析报告时，可用同一次调查的 `result.evidence_index` 做相同检查。
 
 ```python
 available = {entry["evidence_id"] for entry in result.evidence_index}
@@ -150,7 +153,7 @@ report.validate_references(available)
 
 **一个问题对应一次调查。** [AgentLoop.run(question)](../microsre/agent/loop.py) 启动计时，新建 [ExecutionStats](../microsre/agent/stats.py)、调查级注册器和 [ContextManager](../microsre/context/manager.py)。`build_initial_messages()` 将可选的系统提示词和用户问题依次放进历史，此时不估算 Token。
 
-`AgentLoop` 用数据类 [AgentRunSpec](../microsre/agent/runner.py) 把 `messages`、`llm`、`registry`、`context_manager`、`max_steps` 和 `stats` 传给 `AgentRunner.run(spec)`，每次调查只调用一次。`AgentRunner` 执行 ReAct 循环，即模型根据已有信息决定直接回答或调用工具，看到结果后再决策。它用从 1 开始的循环轮次标记本批证据，统计计数不参与流程控制。
+`AgentLoop` 用数据类 [AgentRunSpec](../microsre/agent/runner.py) 把 `messages`、`llm`、`registry`、`context_manager`、`max_steps` 和 `stats` 传给 `AgentRunner.run(spec)`，每次调查只调用一次。`AgentRunner` 执行 ReAct 循环，模型可直接回答、调用普通工具继续取证或调用已启用的终止工具结束调查。执行器用从 1 开始的循环轮次标记本批证据，统计计数不参与流程控制。
 
 | 每轮调用 | 负责的工作 |
 | --- | --- |
@@ -187,22 +190,45 @@ flowchart TD
     Snapshot --> Copy
     Retry -->|否| Error["AgentRunner 记录失败轮次后抛出原异常"]
     Success -->|是| Record["ExecutionStats.record_round 登记一次决策"]
-    Record --> Save["AgentRunner 追加 assistant 消息"]
-    Save --> Calls{"请求工具？"}
-    Calls -->|否| Answer["final_answer"]
+    Record --> Calls{"请求工具？"}
+    Calls -->|否| Answer["追加 assistant 消息，返回 final_answer"]
     subgraph Registry["ToolRegistry.execute_for_step"]
-        Batch["execute_batch 校验、判重并调度"] --> Verify["按原顺序核对整批调用 ID"]
+        Batch{"终止工具与其他调用同批？"} -->|是| Reject["整批拒绝，逐项返回错误"]
+        Batch -->|否| Execute["校验、判重并调度"]
+        Execute --> Verify["按原顺序核对整批调用 ID"]
+        Reject --> Verify
         Verify --> Evidence["按需保存完整证据，返回已配对的结果"]
     end
     Calls -->|是| Batch
-    Evidence --> Prepare["ContextManager.build_tool_messages 按需精简单条结果"]
+    Evidence --> Save["追加 assistant 消息，终止调用只记通过校验的参数"]
+    Save --> Prepare["ContextManager.build_tool_messages 按需精简单条结果"]
     Prepare --> Append["AgentRunner 按请求顺序追加 tool 消息"]
-    Append --> Next{"还有可用轮次？"}
+    Append --> Terminal{"本批含终止工具？"}
+    Terminal -->|是| Outcome["成功按工具名停止，失败返回 terminal_error"]
+    Terminal -->|否| Next{"还有可用轮次？"}
     Next -->|是| Build
     Next -->|否| Limit["max_steps"]
     Answer --> Finish["AgentLoop 记录总耗时，返回 AgentResult"]
+    Outcome --> Finish
     Limit --> Finish
 ```
+
+### 停止原因与调查结果
+
+有可用的[终止工具](TOOLS.md#终止工具)且未指定 `system_prompt` 时，`AgentLoop` 根据实际选择的工具生成[系统提示词](../microsre/agent/prompts.py)。调用方传入的提示词按原文使用。
+
+执行器先按序回填全部 `ToolResult`，再根据终止调用的实际结果停止。即使已到最后一轮，终止结果也优先于 `max_steps`。失败时不请求模型修复。[AgentResult](../microsre/agent/messages.py) 的四个输出字段至多一个有值。
+
+为避免从消息历史泄露未经校验的输入，终止批次只保留调用名称、标识、模型用量及通过校验和脱敏的参数。失败时对应参数记为 `{}`，不保留助手附言。普通工具批次仍保留原始调用参数。
+
+| `stop_reason` | 触发条件与输出 |
+| --- | --- |
+| `final_answer` | 助手没有调用工具，`final_answer` 保存文本。 |
+| `submit_report` | 报告提交成功，`report` 为 `DiagnosisReport`。 |
+| `ask_user` | 需要用户补充信息，`clarification` 为 `Clarification`，含问题和选项。 |
+| `reply_to_user` | 普通回复成功，`final_answer` 保存工具返回的文本。 |
+| `terminal_error` | 终止批次冲突、校验或执行失败，`terminal_error` 保存脱敏后的失败原因。 |
+| `max_steps` | 末轮只调用了普通工具，四个输出字段均为 `None`。 |
 
 ## 执行控制与统计
 
@@ -210,7 +236,7 @@ flowchart TD
 
 CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`。提示词提醒模型预留回答轮次、跨数据源使用相同的绝对时间。启用证据后，提示词引导模型优先使用已有信息，按需复核。实际表现仍需通过[联合诊断验收](VALIDATION.md)核实。
 
-只有 `max_steps` 限制调查轮数，默认 10。每轮模型可以请求多个工具，即使最后一轮也要为每个请求回填一条结果。没有工具请求时返回 `final_answer`。若最后一轮仍有工具请求，全部处理完后返回 `max_steps`，`final_answer` 字段为 `None`。模型异常和用户中断沿异常路径处理。
+只有 `max_steps` 限制调查轮数，默认 10。每轮模型可以请求多个普通工具，即使最后一轮也要为每个请求回填一条结果。模型异常和用户中断沿异常路径处理。
 
 `LLM_TIMEOUT_SECONDS` 只控制模型请求的网络超时，默认 30 秒，每次请求独立使用。每次主模型决策和每批摘要各自使用 `LLM_MAX_RETRIES`，默认允许额外重试 2 次，0 表示关闭。SDK 自动重试保持关闭。`LLMClient.chat_with_retry()` 按 `LLMError.retryable` 决定是否重试，等待函数可注入，便于离线测试。
 
@@ -222,7 +248,7 @@ CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`�
 
 `tools.toml` 的 `[tools]` 表用 `max_concurrency` 限制同时执行的调用数，默认 4，必须是正整数。设为 1 时严格按请求顺序串行执行。每轮请求总数不限。[`ToolRegistry.execute_batch()`](../microsre/tools/registry.py) 分三个阶段处理。
 
-1. **按序准备**　调用线程先计入整批请求数，再按请求顺序查找工具、深拷贝参数、校验、标准化并判重。未通过的请求在原位置记录错误。整批准备完成后才开始执行。
+1. **按序准备**　调用线程先计入整批请求数，检查终止工具是否单独调用。批次合法时，按请求顺序查找工具、深拷贝参数、校验、标准化并判重。未通过的请求在原位置记录错误。整批准备完成后才开始执行。
 2. **有界并发**　注册器按工具的并发声明分段。对连续且可并发的请求，`ThreadPoolExecutor` 只接收可以开始执行的任务。任一任务完成后即可调度下一项。并发设置不进入模型参数。
 3. **按序汇总**　工作线程只标记自己的任务是否开始执行，返回结果或结构化错误。调用线程按原始索引收齐结果，汇总实际执行次数。调查中，`execute_for_step()` 随后核对配对并按需保存证据。`AgentRunner` 将上下文管理器构建的工具消息写入历史。
 
@@ -232,6 +258,7 @@ CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`�
 | 自定义工具 | 默认独占执行，前面的任务全部结束后才执行，后续任务等它返回。确认线程安全后可显式启用并发。 |
 | `get_containers`、`get_container_events` | 支持并发。每次调用独立管理端点、超时和子进程，不共享可变执行状态。 |
 | `read_evidence` | 可并发读取快照副本。整批收齐后才写入新编号，同批请求无法预读。 |
+| [终止工具](TOOLS.md#终止工具) | 同批还有其他请求时，判重和调度前拒绝整批，按请求顺序逐条回填 `invalid_arguments`。所有请求都计数，执行次数为 0。 |
 | MCP 工具 | `MCPTool` 允许并发，`concurrency_group` 指向共享的 `MCPClient` 实例。同一会话只提交队首请求，排队不占用工作线程。不同会话可与系统、Prometheus、Loki、Tempo 和 Docker 工具并发，复用命令内的 AnyIO 事件循环。 |
 
 例如并发上限为 2，模型依次请求 `kubernetes__list_pods`、`kubernetes__get_pod_logs` 和 `get_current_time`。前两项共用会话，第二项等待第一项结束。第三项可以和第一项同时执行，即使最先完成，也排在第三条消息中。
@@ -240,7 +267,7 @@ CLI 把同一个解析后的上限传给 `build_system_prompt` 和 `AgentLoop`�
 
 注册器调用 [`resolve_tool_timeout()`](../microsre/tools/base.py) 解析类或实例的 `timeout_seconds` 属性。缺省时取 `DEFAULT_TOOL_TIMEOUT_SECONDS`（30 秒），显式值必须是有限正数，布尔值也会被拒绝。工具参数 Schema 的顶层必须描述 JSON 对象，不能把 `timeout_seconds` 声明为字段或别名。模型传入未声明的超时字段会收到 `invalid_arguments`。
 
-系统、Prometheus、Loki、Tempo 和 Docker 工具通过 Pydantic 严格校验参数副本的类型、拒绝额外字段并补齐默认值。MCP 工具注册时，[schema.py](../microsre/tools/schema.py) 用 `jsonschema` 检查远端输入 Schema、拒绝外部引用并生成可复用的校验器。`default` 仅作注解，额外字段按 Schema 规则处理。本地校验失败的请求不会发往远端。
+内置工具、Prometheus、Loki、Tempo 和 Docker 工具通过 Pydantic 严格校验参数副本的类型、拒绝额外字段并补齐默认值。MCP 工具注册时，[schema.py](../microsre/tools/schema.py) 用 `jsonschema` 检查远端输入 Schema、拒绝外部引用并生成可复用的校验器。`default` 仅作注解，额外字段按 Schema 规则处理。本地校验失败的请求不会发往远端。
 
 注册器按工具名和键排序后的参数 JSON 跨轮判重，忽略调用 ID。判重依据是通过校验的请求顺序，与执行完成顺序无关。换用其他工具或另一组有效参数会重新计数。
 
@@ -296,6 +323,7 @@ python -m pytest -v tests/test_prometheus_query.py tests/test_prometheus_results
 python -m pytest -v tests/test_concurrency.py tests/test_mcp_concurrency.py
 python -m pytest -v tests/test_mcp_config.py tests/test_mcp_client.py tests/test_mcp.py tests/test_schema.py
 python -m pytest -v tests/test_registry.py tests/test_executor.py tests/test_execution.py tests/test_runner.py
+python -m pytest -v tests/test_terminal.py tests/integration/test_terminal_flow.py
 python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http_history_and_configured_timeout
 ```
 
@@ -315,7 +343,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_agent_retry_keeps_http
 
 [模型异常](../microsre/llm/exceptions.py)统一继承 `LLMError`，涵盖配置、认证、连接、超时、限流、服务和协议错误。旧版 `function_call` 触发 `LLMUnsupportedToolError`。响应结构无效、参数无法解析为 JSON 对象、同轮调用 ID 重复，或服务标明工具调用被截断或过滤时，适配层抛出 `LLMInvalidResponseError`，整批工具都不会执行。
 
-上述协议错误直接交给调用方，不转发原始请求头、响应正文或 SDK 异常文本。若参数已是对象但不符合具体工具的约束，注册器返回 `invalid_arguments`，模型可以在下一轮调整参数。
+上述协议错误直接交给调用方，不转发原始请求头、响应正文或 SDK 异常文本。若参数已是对象但不符合具体工具的约束，注册器返回 `invalid_arguments`。普通工具允许模型在后续轮次调整参数，终止工具失败则结束调查。
 
 ## 模型与工具交互时序
 
@@ -377,7 +405,7 @@ sequenceDiagram
 | `m4` | `get_trace` | 结合有序 Span 和完整性标志核对依赖调用与错误传播。 |
 | `m5`、`m6` | `get_containers`、`get_container_events` | 同轮核实相关容器的当前状态和覆盖异常前后的历史事件。即使 `m6` 先完成，也按 `m5`、`m6` 的顺序回填。 |
 
-每个 `ToolCall` 对应一条 `tool` 消息。`ToolResult` 保留原 `tool_call_id`，成功时提供 `result`，失败时提供 `error_code` 和 `error`。单个工具失败不会阻止本轮其他请求执行。
+每个 `ToolCall` 对应一条 `tool` 消息。`ToolResult` 保留原 `tool_call_id`，成功时提供 `result`，失败时提供 `error_code` 和 `error`。普通工具批次中，单个工具失败不会阻止其他请求执行。
 
 [Prometheus 离线测试](../tests/test_prometheus.py)覆盖只读请求与响应处理。[加载测试](../tests/test_prometheus_loader.py)覆盖配置及资源管理。[Loki 工具测试](../tests/test_loki.py)验证日志与聚合处理，[联合查询测试](../tests/test_loki_loader.py)验证从指标到日志的跨轮回填。[Tempo 联合查询测试](../tests/test_tempo_loader.py)核对从日志或搜索摘要进入调用链详情的两条路径。[Docker 联合查询测试](../tests/test_docker_loader.py)验证跨轮核对容器证据。下列测试另用 [FakeLLM 和 FakeTool](../tests/fakes.py) 或 `httpx.MockTransport` 从循环、SDK 和 CLI 三个入口核对消息配对，无需真实模型或监控服务。
 

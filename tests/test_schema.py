@@ -40,7 +40,7 @@ def request(call_id: str, **arguments: JsonValue) -> ToolCall:
 @pytest.mark.parametrize("name", ["工具", "a.b", "a b", "a/b", "a\n", "a" * 65])
 def test_invalid_tool_name_cannot_be_registered(name: str) -> None:
     """所有工具名称都必须符合模型端允许的 ASCII 字符和长度。"""
-    registry = ToolRegistry()
+    registry = ToolRegistry([])
     with pytest.raises(ValueError, match="名称"):
         registry.register(FakeTool({}, name=name))
     valid = "A0_-" * 16

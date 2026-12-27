@@ -52,14 +52,16 @@ def test_invalid_registry_concurrency(bad: Any) -> None:
 
 
 def test_builtin_metadata_is_local() -> None:
-    """内置系统工具允许并发，模型只看到原有定义。"""
+    """时钟可并发，终止工具须独占批次，两类执行元数据都不提供给模型。"""
     registry = ToolRegistry(factory() for factory in builtin_factories().values())
     assert registry.max_concurrency == 4
     assert registry.execute_batch([]) == []
     for name in registry.list_names():
         registered = registry.get(name)
-        assert registered and getattr(registered.tool, "supports_concurrency", False) is True
+        assert registered and registered.terminal == (name != "get_current_time")
+        assert registered.supports_concurrency == (name == "get_current_time")
         assert "concurrency" not in str(registered.definition)
+        assert "terminal" not in registered.definition
 
 
 @pytest.mark.parametrize("limit", [2, 4])

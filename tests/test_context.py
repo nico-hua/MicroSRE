@@ -63,7 +63,7 @@ def test_plain_question_and_independent_runs() -> None:
 
     zero = TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
     model = FakeLLM(answer, Message(role="assistant", content="第二次", usage=zero))
-    agent = AgentLoop(model, token_estimator=estimator)
+    agent = AgentLoop(model, tools=[], token_estimator=estimator)
     first = agent.run("你好").stats
     second = agent.run("新的问题").stats
 
@@ -171,7 +171,7 @@ def test_estimator_failure_never_retries_model(
             return invalid
 
     model = FakeLLM(Message(role="assistant", content="已完成"))
-    result = AgentLoop(model, token_estimator=BrokenEstimator()).run("private-question")
+    result = AgentLoop(model, tools=[], token_estimator=BrokenEstimator()).run("private-question")
     assert result.final_answer == "已完成" and result.stats.model_request_count == 1
     assert result.stats.retry_count == 0 and len(model.histories) == 1
     text = '{"role":"user","content":"private-question"}'

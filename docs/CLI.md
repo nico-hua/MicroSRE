@@ -2,7 +2,7 @@
 
 MicroSRE 用 `ask` 发起一次问答或故障调查。每次执行都从新问题开始，不会记住上一次的对话。本文示例使用 Windows PowerShell，默认已按 [README](../README.md#安装) 安装项目。
 
-**`ask` 会调用真实模型，可能产生费用。** 默认只启用系统时间工具。Prometheus、Loki、Tempo、Docker 和 MCP 都需显式启用，配置只从当前工作目录的 `tools.toml` 读取。
+**`ask` 会调用真实模型，可能产生费用。** 默认情况下，`ask` 只向模型提供系统时间工具。Prometheus、Loki、Tempo、Docker 和 MCP 都需显式启用，配置只从当前工作目录的 `tools.toml` 读取。
 
 ## 先确认安装
 
@@ -30,6 +30,7 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 | 来源 | 工具 | 何时注册 |
 | --- | --- | --- |
 | 本机系统时钟 | `get_current_time` | 默认启用。返回 `source=system_clock`、`iso8601` 和秒级 Unix 时间戳 `unix_timestamp` |
+| [内置终止工具](TOOLS.md#终止工具) | `submit_report`、`ask_user`、`reply_to_user` | 默认注册，用于提交诊断报告、请求澄清和直接回复。当前 `ask` 关闭这三个工具，保留文本回答流程 |
 | Prometheus | `list_metrics` | `[prometheus]` 显式启用后自动注册，仅发现指标名 |
 | Prometheus | `query_prometheus` | 与 `list_metrics` 一起注册，按 PromQL 查询即时值或一段时间的样本 |
 | Loki | `query_loki` | `[loki]` 显式启用后自动注册，按 LogQL 查询日志或聚合序列 |
@@ -39,7 +40,9 @@ python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payme
 | Docker | `get_container_events` | 与 `get_containers` 一起注册，回查容器历史事件 |
 | MCP | `服务名__工具原名` | 启用对应服务后，按服务声明顺序和 `allowed_tools` 顺序注册 |
 
-缺少 `tools.toml` 时只会列出 `get_current_time`。可将 [tools.example.toml](../tools.example.toml) 复制为当前目录下的 `tools.toml`。若已有配置，请编辑相应表，避免重复声明。修改后重新运行命令生效。
+缺少 `tools.toml` 时，`tools list` 依次列出 `get_current_time`、`submit_report`、`ask_user`、`reply_to_user`。省略 `[tools]` 下的 `builtin` 也会注册这四个工具。显式列表只按给定顺序注册所列内置工具，`builtin = []` 关闭全部内置工具，不影响数据源。
+
+可将 [tools.example.toml](../tools.example.toml) 复制为当前目录下的 `tools.toml`。若已有配置，请编辑相应表，避免重复声明。修改后重新运行命令生效。
 
 ### 在一次调查中复核证据
 
@@ -70,7 +73,7 @@ url = "http://127.0.0.1:9090"
 ```
 
 - `[prometheus]` 与 `[tools]` 同级。启用时必须填写 HTTP(S) 基础地址，可保留反向代理的路径前缀，省略 `/api/v1`。地址不能包含凭据、查询串或片段。默认实验端口为 `9090`，[独立演练示例](LAB.md#启动独立演练项目)使用 `http://127.0.0.1:19090`。宿主机端口改变时手动更新 `url`，Agent 不读取 Compose 环境变量。
-- `tools.builtin` 只控制系统工具。省略时全部启用，`builtin = []` 时全部关闭。若要纯文本问答，还需关闭证据功能、Prometheus、Loki、Tempo、Docker 和所有 MCP 服务。
+- 示例中的 `builtin = ["get_current_time"]` 只保留系统时间。若要完全关闭工具调用，设置 `builtin = []`，同时关闭证据功能、Prometheus、Loki、Tempo、Docker 和所有 MCP 服务。
 - 运行 `python -m microsre tools list`。按上面的配置且未启用 Loki、Tempo、Docker 或 MCP 时，应依次看到 `get_current_time`、`list_metrics`、`query_prometheus`。只想用 Prometheus 时，设置 `builtin = []`。不要将数据源工具名填入 `builtin`。
 - 旧配置若含失效工具名，命令会提示未知工具并返回退出码 `2`。从 `builtin` 移除相应名称后重试。
 
@@ -301,7 +304,7 @@ with load_tool_registry() as registry:
 
 在 `tools.toml` 的 `[tools]` 表中设置 `max_concurrency`，无需修改 `.env` 或传入命令行选项。默认值为 4，必须填写正整数。设为 1 时严格按模型请求顺序串行执行。`0`、`true`、`2.5` 和 `"4"` 都会触发配置错误。
 
-例如设为 2，同轮查系统时间并分别请求两个不同前缀的指标名时，最多同时执行两项。不同 MCP 会话可与系统工具、Prometheus、Loki、Tempo 和 Docker 工具并发，同一 MCP 会话按请求顺序逐个执行。工具默认超时 30 秒，从开始执行时计时，排队不占用这个时限。
+例如设为 2，同轮查系统时间并分别请求两个不同前缀的指标名时，最多同时执行两项。不同 MCP 会话可与系统时间工具、Prometheus、Loki、Tempo 和 Docker 工具并发，同一 MCP 会话按请求顺序逐个执行。工具默认超时 30 秒，从开始执行时计时，排队不占用这个时限。
 
 ### 接入只读 MCP 工具
 
@@ -317,7 +320,7 @@ allowed_tools = ["list_pods", "get_pod_logs"]
 ```
 
 1. `allowed_tools` 必须是非空数组，按服务端原名精确匹配，区分大小写，不接受重复名称或通配符。只填写已确认只读的工具。若服务明确将某个白名单工具标记为可写，加载会失败。
-2. 运行 `python -m microsre tools list` 复核。MCP 工具排在系统、Prometheus、Loki、Tempo 和 Docker 工具之后。上例对应 `kubernetes__list_pods`、`kubernetes__get_pod_logs`。结果标为 `source=mcp`，可按 `server` 和 `tool` 追溯来源。
+2. 运行 `python -m microsre tools list` 复核。MCP 工具排在内置工具、Prometheus、Loki、Tempo 和 Docker 工具之后。上例对应 `kubernetes__list_pods`、`kubernetes__get_pod_logs`。结果标为 `source=mcp`，可按 `server` 和 `tool` 追溯来源。
 3. 配好[模型](#配置模型)后即可提问。示例中的命名空间须替换为你有权查看的范围。
 
 ```powershell

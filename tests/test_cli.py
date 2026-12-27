@@ -21,11 +21,10 @@ from microsre.config import LLMSettings
 from microsre.llm.exceptions import LLMAuthenticationError, LLMError, LLMTimeoutError
 from microsre.tools.builtin.current_time import GetCurrentTime
 from microsre.tools.registry import ToolRegistry
-from tests.fakes import FakeClock, FakeLLM, FakeTool
+from tests.fakes import BUILTIN_NAMES, FakeClock, FakeLLM, FakeTool
 
 # 包级 app 是 Typer 应用，替换依赖时必须定位到定义命令的模块。
 cli = import_module("microsre.cli.app")
-BUILTIN_NAMES = ["get_current_time"]
 PROMETHEUS = '[prometheus]\nenabled = true\nurl = "https://offline.invalid"'
 
 
@@ -161,7 +160,8 @@ def test_help_and_version_never_create_client(
         ("[tools]", BUILTIN_NAMES),
         ("[tools]\nevidence_enabled = true", BUILTIN_NAMES),
         ('[tools]\nbuiltin = ["get_current_time"]', ["get_current_time"]),
-        (PROMETHEUS, ["get_current_time", "list_metrics", "query_prometheus"]),
+        ('[tools]\nbuiltin = ["reply_to_user", "ask_user"]', ["reply_to_user", "ask_user"]),
+        (PROMETHEUS, [*BUILTIN_NAMES, "list_metrics", "query_prometheus"]),
         ("[tools]\nbuiltin=[]\n" + PROMETHEUS, ["list_metrics", "query_prometheus"]),
         ("[tools]\nbuiltin = []", []),
     ],
@@ -191,9 +191,16 @@ def test_tools_list_respects_config_without_model(
     assert [line.split()[0] for line in lines] == names
     # PromQL 工具也可能说明 UTC 时间，按工具分别核对描述。
     descriptions = dict(line.split(maxsplit=1) for line in lines)
-    assert ("UTC" in descriptions.get("get_current_time", "")) == ("get_current_time" in names)
-    assert ("Prometheus" in descriptions.get("list_metrics", "")) == ("list_metrics" in names)
-    assert ("PromQL" in descriptions.get("query_prometheus", "")) == ("query_prometheus" in names)
+    keywords = {
+        "get_current_time": "UTC",
+        "submit_report": "报告",
+        "ask_user": "选项",
+        "reply_to_user": "回答",
+        "list_metrics": "Prometheus",
+        "query_prometheus": "PromQL",
+    }
+    for name in names:
+        assert keywords[name] in descriptions[name]
 
 
 @pytest.mark.parametrize("args", [["ask", "支付异常"], ["tools", "list"]])
@@ -273,7 +280,8 @@ def test_ask_reloads_tools_without_leaking_history(
     runner = CliRunner()
     investigation = runner.invoke(app, ["ask", "查询时间"])
     assert investigation.exit_code == 0 and investigation.stdout.strip() == "已查询系统时间。"
-    assert [item["name"] for item in model.tools[0]] == BUILTIN_NAMES
+    # 命令级清单包含终止工具，ask 暂时仍只对模型开放普通工具。
+    assert [item["name"] for item in model.tools[0]] == ["get_current_time"]
     assert model.tools[1] == model.tools[0]
     result = model.histories[1][-1].tool_result
     assert result and result.tool_call_id == "probe" and result.status == "success"

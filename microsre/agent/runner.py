@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 
-from microsre.agent.messages import AgentResult, Message
+from pydantic import JsonValue
+
+from microsre.agent.messages import AgentResult, Message, StopReason
 from microsre.agent.stats import ExecutionStats
 from microsre.context.manager import ContextManager
 from microsre.llm.base import LLMClient
@@ -26,9 +28,10 @@ class AgentRunner:
     """推进一次调查的逻辑轮次，保留完整交互顺序及按序回填的工具结果。"""
 
     def run(self, spec: AgentRunSpec) -> AgentResult:
-        """每轮构建一次输入、获取一次决策，直至模型给出回答或轮数用尽。"""
+        """每轮决策后完整回填工具结果，直到直接回答、终止调用或轮数用尽。"""
         messages, stats = spec.messages, spec.stats
-        final_answer = None
+        reason: StopReason = "max_steps"
+        output: JsonValue = None
         for round_number in range(1, spec.max_steps + 1):
             context = spec.context_manager.build(messages, spec.registry.get_definitions())
             try:
@@ -41,24 +44,27 @@ class AgentRunner:
             if assistant.role != "assistant":
                 raise ValueError("模型必须返回 assistant 消息")
             stats.record_round(context.stats, attempts=decision.attempts, usage=assistant.usage)
-            messages.append(assistant)
             if not assistant.tool_calls:
-                final_answer = assistant.content
+                messages.append(assistant)
+                reason, output = "final_answer", assistant.content
                 break
 
             # 末轮仍完整执行和回填。没有下一次 build 时，这批结果不会进入输入统计。
             results = spec.registry.execute_for_step(
                 assistant.tool_calls, round_number=round_number
             )
+            action = spec.registry.terminal_action(assistant.tool_calls)
+            messages.append(assistant.terminal_record(results) if action else assistant)
             messages.extend(spec.context_manager.build_tool_messages(assistant.tool_calls, results))
+            if action is not None:
+                # 终止调用仅能单独成功。混合批次已被整批拒绝，每项都有相同的安全错误。
+                outcome = results[0]
+                if outcome.status == "error":
+                    reason, output = "terminal_error", outcome.error
+                else:
+                    reason, output = action, outcome.result
+                break
 
-        result = AgentResult(
-            final_answer=final_answer,
-            messages=messages,
-            model_call_count=stats.model_call_count,
-            tool_call_count=stats.tool_call_count,
-            stop_reason="final_answer" if final_answer is not None else "max_steps",
-            stats=stats,
-        )
+        result = AgentResult.from_run(messages, stats, reason, output)
         result._evidence_store = spec.registry.evidence_store
         return result

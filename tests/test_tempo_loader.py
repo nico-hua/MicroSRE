@@ -17,7 +17,7 @@ from microsre.agent.messages import Message, ToolCall
 from microsre.cli import app
 from microsre.config import TempoSettings, load_tool_settings
 from microsre.tools.loader import ToolLoadError, load_tool_registry
-from tests.fakes import FakeLLM
+from tests.fakes import BUILTIN_NAMES, FakeLLM
 
 TEMPO = '[tempo]\nenabled=true\nurl="https://traces.invalid/proxy"\n'
 LOKI = '[loki]\nenabled=true\nurl="https://logs.invalid"\n'
@@ -73,7 +73,7 @@ def test_disabled_by_default(
         patch("microsre.tools.loader.TempoClient", side_effect=AssertionError),
         load_tool_registry() as registry,
     ):
-        assert registry.list_names() == ["get_current_time"]
+        assert registry.list_names() == BUILTIN_NAMES
 
 
 @pytest.mark.parametrize(
@@ -107,12 +107,12 @@ def test_invalid_settings(config_file: Path, table: str) -> None:
     ("config", "names", "count"),
     [
         ("[tools]\nbuiltin=[]\n" + TEMPO, ["search_traces", "get_trace"], 1),
-        (TEMPO, ["get_current_time", "search_traces", "get_trace"], 1),
-        (LOKI + "[tempo]\nenabled=false", ["get_current_time", "query_loki"], 1),
+        (TEMPO, [*BUILTIN_NAMES, "search_traces", "get_trace"], 1),
+        (LOKI + "[tempo]\nenabled=false", [*BUILTIN_NAMES, "query_loki"], 1),
         (
             TEMPO + LOKI + PROMETHEUS,
             [
-                "get_current_time",
+                *BUILTIN_NAMES,
                 "list_metrics",
                 "query_prometheus",
                 "query_loki",

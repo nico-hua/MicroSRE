@@ -1,4 +1,4 @@
-"""仅在测试中使用的离线模型和日志查询工具。"""
+"""测试共用的内置工具清单、离线模型、时钟和日志查询工具。"""
 
 import time
 from collections.abc import Callable, Sequence
@@ -10,6 +10,9 @@ from pydantic import BaseModel, Field
 from microsre.agent.messages import Message
 from microsre.llm.base import LLMClient
 from microsre.tools.base import ToolDefinition
+
+# 独立记录命令级注册顺序，避免被测工厂漏注册工具时同步改变预期。
+BUILTIN_NAMES = ["get_current_time", "submit_report", "ask_user", "reply_to_user"]
 
 
 class FakeLLM(LLMClient):

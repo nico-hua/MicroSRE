@@ -14,7 +14,7 @@ from pydantic import (
 )
 
 from microsre.diagnosis.evidence import EVIDENCE_ID_PATTERN
-from microsre.tools.common.sanitize import clean_text
+from microsre.tools.common.sanitize import CleanText, clean_string_input
 
 _REPORT_CONFIG = ConfigDict(
     strict=True,
@@ -28,11 +28,6 @@ _REPORT_CONFIG = ConfigDict(
 _TEXT_REFERENCE = re.compile(r"(?<![A-Za-z0-9])E[0-9]{3,}(?![A-Za-z0-9])")
 
 
-def _clean_string(value: object) -> object:
-    """先清理控制字符和凭据，保留非字符串原类型供严格校验拒绝。"""
-    return clean_text(value).strip() if isinstance(value, str) else value
-
-
 def _unique_ids(ids: list[str]) -> list[str]:
     """在编号规范化后检查同一条引用列表，跨事实或传播步骤允许复用。"""
     if len(ids) != len(set(ids)):
@@ -40,7 +35,6 @@ def _unique_ids(ids: list[str]) -> list[str]:
     return ids
 
 
-_Text = Annotated[str, Field(min_length=1), BeforeValidator(_clean_string)]
 _EvidenceID = Annotated[str, Field(pattern=EVIDENCE_ID_PATTERN)]
 _EvidenceIDs = Annotated[
     list[_EvidenceID],
@@ -54,7 +48,7 @@ class EvidenceClaim(BaseModel):
 
     model_config = _REPORT_CONFIG
 
-    description: _Text
+    description: CleanText
     evidence_ids: _EvidenceIDs
 
 
@@ -63,7 +57,7 @@ class RootCauseHypothesis(BaseModel):
 
     model_config = _REPORT_CONFIG
 
-    description: _Text
+    description: CleanText
     supporting_evidence: list[EvidenceClaim] = Field(min_length=1)
     counter_evidence: list[EvidenceClaim]
 
@@ -73,9 +67,9 @@ class PropagationStep(BaseModel):
 
     model_config = _REPORT_CONFIG
 
-    source: _Text = Field(description="异常来源")
-    target: _Text = Field(description="受到影响的服务或组件")
-    description: _Text
+    source: CleanText = Field(description="异常来源")
+    target: CleanText = Field(description="受到影响的服务或组件")
+    description: CleanText
     evidence_ids: _EvidenceIDs
 
 
@@ -98,16 +92,16 @@ class DiagnosisReport(BaseModel):
 
     assessment: Annotated[
         Literal["anomaly_detected", "no_anomaly_observed", "insufficient_evidence"],
-        BeforeValidator(_clean_string),
+        BeforeValidator(clean_string_input),
         Field(description="发现异常、已调查范围内未观察到异常，或证据不足以判断"),
     ]
-    summary: _Text
-    affected_services: list[_Text]
+    summary: CleanText
+    affected_services: list[CleanText]
     findings: list[EvidenceClaim] = Field(description="除证据不足外，至少提供一项检查事实")
     hypotheses: list[RootCauseHypothesis] = Field(description="按调查优先级从高到低排列")
     propagation: list[PropagationStep]
-    pending_checks: list[_Text] = Field(description="待确认事项或具体核实方法")
-    recommendations: list[_Text]
+    pending_checks: list[CleanText] = Field(description="待确认事项或具体核实方法")
+    recommendations: list[CleanText]
 
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:

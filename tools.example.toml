@@ -4,8 +4,8 @@
 max_concurrency = 4
 # 启用后在每次调查内保存成功查询的快照，并提供 read_evidence 按编号复核。
 evidence_enabled = false
-# 缺省启用全部系统工具。空数组只关闭系统工具，不影响其他数据源。
-builtin = ["get_current_time"]
+# 省略 builtin 即默认注册以下全部内置工具。显式列表按名称筛选，空数组不影响数据源。
+builtin = ["get_current_time", "submit_report", "ask_user", "reply_to_user"]
 
 # 启用后注册 list_metrics 和 query_prometheus。实验默认端口为 9090，独立演练示例为 19090。
 [prometheus]

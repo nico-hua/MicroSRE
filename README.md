@@ -2,7 +2,7 @@
 
 MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目目标是让大模型按需调用只读工具，关联监控指标、分布式调用链和日志，生成附有证据的故障诊断报告。
 
-默认只启用系统时间工具 `get_current_time`。[按需启用数据源](#配置工具与数据源) 后，Agent 可以用指标定位异常时段，检索相关日志，再按日志中的 `trace_id` 核对跨服务调用、耗时和错误传播路径。还可以查询本机 Compose 项目的容器状态和历史事件。通过 MCP（Model Context Protocol，模型上下文协议）还可接入外部只读工具。运行[离线测试](#工具调用)无需密钥或外部服务。
+默认注册系统时间工具和三个[终止工具](docs/TOOLS.md#终止工具)。Python 调用方可以获得结构化诊断报告、澄清问题或文本回复，CLI 的 `ask` 仍只返回文本。[按需启用数据源](#配置工具与数据源)后，Agent 可以用指标定位异常时段，检索相关日志，再按日志中的 `trace_id` 核对跨服务调用、耗时和错误传播路径。还可以查询本机 Compose 项目的容器状态和历史事件。通过 MCP（Model Context Protocol，模型上下文协议）还可接入外部只读工具。运行[离线测试](#工具调用)无需密钥或外部服务。
 
 **`ask` 会请求真实模型，可能产生费用。** `tools list` 无需模型，不查询 Prometheus、Loki 或 Tempo，不启动 Docker 子进程，但会连接已启用的 MCP 服务获取工具清单。
 
@@ -41,7 +41,7 @@ python -m microsre ask --help   # 查看问答选项
 
 ### 配置工具与数据源
 
-`tools list` 和 `ask` 都只从当前工作目录的 `tools.toml` 加载工具配置，无需在 `.env` 中填写数据源地址。没有 `tools.toml` 时只注册 `get_current_time`。[配置示例](tools.example.toml)中的 Prometheus、Loki、Tempo 和 Docker 默认关闭，可独立启用。查询[微服务实验环境](#微服务实验环境)时可使用下列配置。
+`tools list` 和 `ask` 都只从当前工作目录的 `tools.toml` 加载工具配置，无需在 `.env` 中填写数据源地址。没有 `tools.toml` 时，`tools list` 依次列出 `get_current_time`、`submit_report`、`ask_user` 和 `reply_to_user`。[配置示例](tools.example.toml)中的 Prometheus、Loki、Tempo 和 Docker 默认关闭，可独立启用。以下示例为 CLI 查询[微服务实验环境](#微服务实验环境)显式选择了一个内置工具。
 
 ```toml
 [tools]
@@ -70,7 +70,7 @@ project = "microsre-lab"
 
 按上例运行 `python -m microsre tools list` 可依次看到 `get_current_time`、`list_metrics`、`query_prometheus`、`query_loki`、`search_traces`、`get_trace`、`get_containers`、`get_container_events`。可直接运行 [PromQL](docs/CLI.md#直接执行-promql)、[LogQL](docs/CLI.md#直接执行-logql)、[Tempo](docs/CLI.md#直接查询调用链) 和 [Docker 查询](docs/CLI.md#直接查询容器状态和事件)验证数据源，无需模型。
 
-- `builtin` 只选择系统工具，省略时全部启用。旧配置若报未知工具，请移除失效名称。纯文本问答使用 `builtin = []`，并关闭证据功能和所有数据源（含 MCP）。
+- `builtin` 仅筛选内置工具。省略该行即可注册全部四个工具。纯文本问答使用 `builtin = []`，并关闭证据功能和所有数据源（含 MCP）。
 - 将 `evidence_enabled` 改为 `true`，可在一次调查内[按编号复核查询结果](docs/TOOLS.md#read_evidence)。`read_evidence` 仅在调查期间注册，`tools list` 显示的命令级清单不变。
 - `max_concurrency` 限制同一轮同时执行的工具调用数，须为正整数，默认 4。设为 1 时严格按请求顺序串行。整批结果始终按原始请求顺序回填。
 - `list_metrics` 按字面前缀筛选，默认最多返回 50 个名字。名称可能来自历史序列。
@@ -188,7 +188,7 @@ with OpenAICompatibleClient(settings=settings) as client:
 - 工具请求数包含未知工具、无效参数及重复请求。实际执行数只统计进入工具实现的次数，包含执行失败和超时。
 - [逐轮上下文表](docs/CONTEXT.md)并列显示本地估算输入和服务端实际输入。用峰值轮的分工具统计定位占用较大的结果。按轮累计估算包含重复发送的历史，同轮重试只计一次。
 - 摘要请求、重试和用量单独展示，不占决策轮次。调查总用量包含服务端报告的摘要用量，缺报时显示未知或不完整。总耗时包含模型请求、重试等待和工具处理。
-- `final_answer` 表示获得最终回答。最后一轮如果仍有工具请求，循环会收齐整批结果，按请求顺序逐一回填，再以 `max_steps` 停止，不把中间说明作为答案。
+- 模型直接回答时以 `final_answer` 停止。最后一轮只请求普通工具时，循环收齐结果并按顺序回填，再以 `max_steps` 停止。调用终止工具时，优先按[终止结果](docs/ARCHITECTURE.md#停止原因与调查结果)停止。
 
 每个工具默认超时 30 秒，从实际执行开始计时，校验和排队时间只计入调查总耗时。开发者可在工具类或实例上设置 `timeout_seconds = 60.0` 等有限正数。模型无法通过查询参数修改时限。支持超时的工具可把秒数传给底层 I/O，普通同步调用需要等函数返回才能判定超时。迟到的结果会被丢弃并回填 `tool_timeout`。详见[执行控制与统计](docs/ARCHITECTURE.md#执行控制与统计)。
 
@@ -205,6 +205,7 @@ python -m pytest -v tests/test_loki.py tests/test_loki_loader.py
 python -m pytest -v tests/test_tempo.py tests/test_tempo_loader.py
 python -m pytest -v tests/test_docker.py tests/test_docker_loader.py
 python -m pytest -v tests/test_evidence.py tests/integration/test_evidence.py
+python -m pytest -v tests/test_terminal.py tests/integration/test_terminal_flow.py
 python -m pytest -v tests/test_openai_compatible.py::test_cli_investigates_payment_via_sdk
 ```
 
@@ -229,20 +230,28 @@ with load_tool_registry() as registry:
                 steps,
                 evidence_enabled=registry.evidence_enabled,
                 compression_enabled=threshold is not None,
+                terminal_actions=registry.terminal_actions,
             ),
             max_steps=steps,
             context_budget=settings.context_budget,
             tool_result_compression_threshold_tokens=threshold,
         )
         result = agent.run("先查找 microsre_http_ 开头的指标名，再用 PromQL 查询各接口 QPS。")
-        print(result.final_answer or result.stop_reason)
+        if result.report:
+            print(result.report.model_dump_json(indent=2))
+        elif result.clarification:
+            print(result.clarification.question, result.clarification.options)
+        else:
+            print(result.final_answer or result.terminal_error or result.stop_reason)
 ```
 
-也可用 `AgentLoop(llm=client, tools=[tool])` 直接注入符合 [Tool 接口](microsre/tools/base.py) 的本地工具。有工具时客户端设置 `tool_choice="auto"`，模型可以直接回答，也可以一次请求多个工具。工具返回内容会发送给配置的模型服务，请先脱敏。
+直接使用 `AgentLoop(llm=client)` 时默认注册四个内置工具。传入 `tools=[tool]` 时只注册指定的[本地工具](microsre/tools/base.py)。使用数据源调查并生成可追溯报告时，请省略 `builtin` 行并设置 `evidence_enabled = true`。没有可引用的证据时，报告只能说明证据不足并给出核实方法。澄清请求会结束本次调查，不等待输入或恢复会话。
+
+有工具时客户端设置 `tool_choice="auto"`。模型可以直接回答或同时请求多个普通工具，终止工具必须单独调用。普通工具的结果会发送给配置的模型服务，请先脱敏。
 
 系统时间、Prometheus、Loki、Tempo、Docker 工具与不同 MCP 会话之间可以并发。同一 MCP 会话内的调用按原顺序串行。自定义工具默认独占执行，只有确认线程安全后才应声明 `supports_concurrency = True`。
 
-客户端支持 `tool_calls`，旧版 `function_call` 会触发 `LLMUnsupportedToolError`。调用标识重复、参数无法解析为 JSON 对象等协议错误会触发 `LLMInvalidResponseError`。如果参数是合法对象但不符合工具要求，循环会回填 `invalid_arguments` 供模型修正。
+客户端支持 `tool_calls`，旧版 `function_call` 会触发 `LLMUnsupportedToolError`。调用标识重复、参数无法解析为 JSON 对象等协议错误会触发 `LLMInvalidResponseError`。普通工具的参数校验失败会回填 `invalid_arguments` 供模型修正。终止工具失败则以 `terminal_error` 停止，不额外请求模型。
 
 判重按请求顺序跨轮进行。同名同参的连续请求从第 4 次起收到 `duplicate_call`。遇到截断时，可缩小查询范围，例如将前缀从 `microsre_` 细化为 `microsre_http_`。以下命令可离线检查并发上限、同一会话排队及最后一轮的回填顺序。
 
@@ -341,7 +350,7 @@ Agent 源码位于 [microsre/](microsre/)，测试位于 [tests/](tests/)。Agen
 | [config](microsre/config/) | 读取当前目录的 `.env` 和 `tools.toml`，校验轮数、模型和工具设置 |
 | [agent](microsre/agent/) | 调查生命周期、同步决策循环、消息、统计与系统提示词 |
 | [context](microsre/context/) | 回填时精简工具结果，决策前估算 Token、按预算生成增量摘要并构建输入快照 |
-| [diagnosis](microsre/diagnosis/) | 在一次调查内保存已脱敏的查询结果，提供证据索引和按编号读取 |
+| [diagnosis](microsre/diagnosis/) | 管理调查内的证据快照、按编号读取、诊断报告模型和引用校验 |
 | [llm](microsre/llm/) | 模型客户端基类、请求重试、OpenAI 兼容客户端与协议转换 |
 | [tools](microsre/tools/) | 按配置加载系统、Prometheus、Loki、Tempo、Docker 和 MCP 工具，管理连接，统一注册、校验和执行 |
 

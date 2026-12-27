@@ -17,7 +17,7 @@ from microsre.agent.stats import ExecutionStats
 from microsre.cli import app
 from microsre.config.tools import ToolConfigurationError, load_tool_settings
 from microsre.tools.loader import ToolLoadError, load_tool_registry
-from tests.fakes import FakeLLM
+from tests.fakes import BUILTIN_NAMES, FakeLLM
 
 PROMETHEUS = """
 [prometheus]
@@ -57,7 +57,7 @@ def test_disabled_by_default(config_file: Path, content: str | None) -> None:
         patch("microsre.tools.loader.PrometheusClient", side_effect=AssertionError),
         load_tool_registry() as registry,
     ):
-        assert registry.list_names() == ["get_current_time"]
+        assert registry.list_names() == BUILTIN_NAMES
 
 
 def test_environment_is_ignored(config_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -90,7 +90,7 @@ def test_environment_is_ignored(config_file: Path, monkeypatch: pytest.MonkeyPat
     ],
 )
 def test_invalid_group_rejected_before_loading(config_file: Path, content: str) -> None:
-    """只支持独立顶层配置，系统工具清单不能直接启用数据源工具。"""
+    """只支持独立顶层配置，内置工具清单不能直接启用数据源工具。"""
     config_file.write_text(content, encoding="utf-8")
     with (
         patch("microsre.tools.loader.PrometheusClient", side_effect=AssertionError),
@@ -287,7 +287,7 @@ def test_mixed_tools_release_on_abort(
         ]
         with pytest.raises(error), load_tool_registry() as registry:
             assert registry.list_names() == [
-                "get_current_time",
+                *BUILTIN_NAMES,
                 "list_metrics",
                 "query_prometheus",
                 "cluster__pods",

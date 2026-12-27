@@ -19,7 +19,7 @@ LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS=2048
 
 注释或移除该项可关闭压缩，保留证据读取。程序调用时将 `tool_result_compression_threshold_tokens=2048` 传给 `AgentLoop`，并传入启用证据的注册器。无需配置上下文窗口。
 
-[ToolResultCompressor](../microsre/context/compression.py) 在本地处理单条工具消息，包含调用标识、结果和嵌套 JSON 的转义。只有原消息估算**严格大于**阈值且执行成功时才考虑替换。阈值不规定替换后的长度。处理时核对本次调查的 `evidence_id`、工具名、调用 ID 和快照内容。系统时间、MCP、`read_evidence`、空结果、失败和未知结构保持原样。
+[ToolResultCompressor](../microsre/context/compression.py) 在本地处理单条工具消息，包含调用标识、结果和嵌套 JSON 的转义。只有原消息估算**严格大于**阈值且执行成功时才考虑替换。阈值不规定替换后的长度。处理时核对本次调查的 `evidence_id`、工具名、调用 ID 和快照内容。系统时间、MCP、`read_evidence`、终止工具、空结果、失败和未知结构保持原样。
 
 | 数据 | 写入工具消息的内容 |
 | --- | --- |
@@ -193,7 +193,9 @@ show_trace(result, {tool.name})
 
 ## 统计口径
 
-工具结果按发出该批请求的助手消息中的 `tool_call_id` 找到工具名。下一批同名 ID 重新配对，同一工具的多条结果相加。未注册工具统一归入“未知工具”。达到 `max_steps` 时，最后一批调用仍执行并回填历史。没有下一轮模型请求时，这批调用及结果不进入输入统计。
+工具结果按发出该批请求的助手消息中的 `tool_call_id` 找到工具名。下一批同名 ID 重新配对，同一工具的多条结果相加。未注册工具统一归入“未知工具”。达到 `max_steps` 时，最后一批普通调用仍执行并回填历史。没有下一轮模型请求时，这批调用及结果不进入输入统计。
+
+从首轮起，实际可用的[终止工具](TOOLS.md#终止工具)定义计入 `tool_definition_tokens`，发送的系统提示词计入 `system_tokens`。`AgentLoop(llm)` 默认提供三个终止工具，CLI 的 `ask` 关闭它们。摘要请求不携带工具。终止批次的助手消息和配对结果保留在 `AgentResult.messages`，回填后立即停止，不再进入后续输入或摘要。
 
 | 访问方式 | 含义 |
 | --- | --- |

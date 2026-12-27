@@ -15,7 +15,7 @@ def test_live_text_answer(pytestconfig: pytest.Config) -> None:
 
     settings = load_llm_settings()
     with OpenAICompatibleClient(settings=settings) as client:
-        agent = AgentLoop(llm=client)
+        agent = AgentLoop(llm=client, tools=[])
         result = agent.run("请用一句话介绍微服务架构。")
 
     assert result.stop_reason == "final_answer"

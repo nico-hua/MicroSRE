@@ -3,7 +3,41 @@
 import pytest
 from pydantic import ValidationError
 
-from microsre.agent.messages import Message, ToolCall, ToolResult
+from microsre.agent.messages import AgentResult, Message, ToolCall, ToolResult
+
+
+@pytest.mark.parametrize(
+    ("reason", "fields"),
+    [
+        ("final_answer", {}),
+        ("reply_to_user", {"final_answer": " "}),
+        ("ask_user", {"final_answer": "问题"}),
+        ("submit_report", {"terminal_error": "拒绝"}),
+        ("max_steps", {"final_answer": "中间说明"}),
+        ("terminal_error", {"terminal_error": "拒绝", "final_answer": "回答"}),
+        (
+            "reply_to_user",
+            {
+                "final_answer": "回答",
+                "clarification": {"question": "选择地区", "options": ["东", "西"]},
+            },
+        ),
+    ],
+)
+def test_agent_result_requires_one_matching_response(
+    reason: str, fields: dict[str, object]
+) -> None:
+    """调查结果不能缺少目标字段、回传空白内容或同时提供多个输出。"""
+    with pytest.raises(ValidationError, match="调查输出"):
+        AgentResult.model_validate(
+            {
+                "stop_reason": reason,
+                "messages": [],
+                "model_call_count": 1,
+                "tool_call_count": 0,
+                **fields,
+            }
+        )
 
 
 def test_tool_call_requires_an_id() -> None:

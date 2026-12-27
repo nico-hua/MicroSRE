@@ -48,6 +48,10 @@ class EvidenceStore:
         """校验引用是否属于本次调查，无需读取或复制证据正文。"""
         return evidence_id in self._entries
 
+    def ids(self) -> set[str]:
+        """提供当前证据编号的独立集合，供报告校验引用范围。"""
+        return set(self._entries)
+
     def get(self, evidence_id: str) -> Evidence | None:
         """返回独立副本，调用者修改嵌套字段不会影响下一次读取。"""
         entry = self._entries.get(evidence_id)

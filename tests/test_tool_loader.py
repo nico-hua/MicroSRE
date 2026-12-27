@@ -11,9 +11,7 @@ from microsre.agent.stats import ExecutionStats
 from microsre.config.tools import ToolConfigurationError, load_tool_settings
 from microsre.tools.builtin.current_time import GetCurrentTime
 from microsre.tools.loader import load_tool_registry
-from tests.fakes import FakeTool
-
-ALL_NAMES = ["get_current_time"]
+from tests.fakes import BUILTIN_NAMES, FakeTool
 
 
 @pytest.fixture
@@ -35,19 +33,19 @@ def test_missing_selection_registers_all_tools(config_file: Path, content: str |
     with load_tool_registry() as registry:
         assert registry.evidence_enabled is False
         assert registry.max_concurrency == 4
-        assert registry.list_names() == ALL_NAMES
-        assert [item["name"] for item in registry.get_definitions()] == ALL_NAMES
+        assert registry.list_names() == BUILTIN_NAMES
+        assert [item["name"] for item in registry.get_definitions()] == BUILTIN_NAMES
 
 
 def test_example_matches_default_registration(config_file: Path) -> None:
     """仓库示例可直接使用，覆盖当前默认清单。"""
     example = Path(__file__).resolve().parents[1] / "tools.example.toml"
     config_file.write_bytes(example.read_bytes())
-    assert load_tool_settings().builtin == ALL_NAMES
+    assert load_tool_settings().builtin == BUILTIN_NAMES
     with load_tool_registry() as registry:
         assert registry.evidence_enabled is False
         assert registry.max_concurrency == 4
-        assert registry.list_names() == ALL_NAMES
+        assert registry.list_names() == BUILTIN_NAMES
 
 
 @pytest.mark.parametrize("value", ["1", '"true"', "[]", '"private-marker"'])
@@ -73,7 +71,7 @@ def test_reader_is_bound_only_to_one_investigation(config_file: Path) -> None:
         assert first.evidence_store is not second.evidence_store
 
 
-@pytest.mark.parametrize(("selection", "names"), [("", ALL_NAMES), ("builtin = []", [])])
+@pytest.mark.parametrize(("selection", "names"), [("", BUILTIN_NAMES), ("builtin = []", [])])
 def test_serial_limit_does_not_change_selection(
     config_file: Path, selection: str, names: list[str]
 ) -> None:
@@ -132,7 +130,7 @@ def test_invalid_concurrency_is_redacted_before_loading(config_file: Path, value
 
 
 def test_disabled_builtin_is_not_constructed(config_file: Path) -> None:
-    """关闭全部系统工具后不初始化时钟工具，错误结果仍与原始调用正确配对。"""
+    """关闭全部内置工具后不初始化时钟工具，错误结果仍与原始调用正确配对。"""
     config_file.write_text("[tools]\nbuiltin = []", encoding="utf-8")
     with (
         patch.object(GetCurrentTime, "__init__", side_effect=AssertionError),

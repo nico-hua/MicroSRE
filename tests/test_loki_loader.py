@@ -16,7 +16,7 @@ from microsre.agent.messages import Message, ToolCall
 from microsre.cli import app
 from microsre.config import LokiSettings, load_tool_settings
 from microsre.tools.loader import ToolLoadError, load_tool_registry
-from tests.fakes import FakeLLM
+from tests.fakes import BUILTIN_NAMES, FakeLLM
 
 LOKI = """
 [loki]
@@ -74,7 +74,7 @@ def test_disabled_by_default(
         patch("microsre.tools.loader.LokiClient", side_effect=AssertionError),
         load_tool_registry() as registry,
     ):
-        assert registry.list_names() == ["get_current_time"]
+        assert registry.list_names() == BUILTIN_NAMES
 
 
 @pytest.mark.parametrize(
@@ -107,15 +107,15 @@ def test_invalid_configuration(config_file: Path, content: str) -> None:
     ("content", "expected", "pool_count"),
     [
         ("[tools]\nbuiltin = []\n" + LOKI, ["query_loki"], 1),
-        (LOKI, ["get_current_time", "query_loki"], 1),
+        (LOKI, [*BUILTIN_NAMES, "query_loki"], 1),
         (
             PROMETHEUS + "[loki]\nenabled = false",
-            ["get_current_time", "list_metrics", "query_prometheus"],
+            [*BUILTIN_NAMES, "list_metrics", "query_prometheus"],
             1,
         ),
         (
             LOKI + PROMETHEUS,
-            ["get_current_time", "list_metrics", "query_prometheus", "query_loki"],
+            [*BUILTIN_NAMES, "list_metrics", "query_prometheus", "query_loki"],
             2,
         ),
     ],

@@ -103,6 +103,8 @@ def ask(
                 agent = AgentLoop(
                     llm=client,
                     registry=registry,
+                    # 当前 ask 只向终端输出文本，暂不让模型提交报告或请求用户交互。
+                    terminal_tools_enabled=False,
                     max_steps=steps,
                     system_prompt=build_system_prompt(
                         steps,

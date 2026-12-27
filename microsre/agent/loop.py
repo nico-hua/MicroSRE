@@ -4,6 +4,7 @@ import time
 from collections.abc import Callable, Sequence
 
 from microsre.agent.messages import AgentResult
+from microsre.agent.prompts import build_system_prompt
 from microsre.agent.runner import AgentRunner, AgentRunSpec
 from microsre.agent.stats import ExecutionStats
 from microsre.context.budget import ContextBudget
@@ -28,6 +29,7 @@ class AgentLoop:
         max_steps: int = 10,
         max_retries: int | None = None,
         system_prompt: str | None = None,
+        terminal_tools_enabled: bool | None = None,
         token_estimator: TokenEstimator | None = None,
         context_budget: ContextBudget | None = None,
         tool_result_compression_threshold_tokens: int | None = None,
@@ -49,6 +51,7 @@ class AgentLoop:
         self._llm = llm
         self._clock = clock
         self._system_prompt = system_prompt
+        self._terminal_tools_enabled = terminal_tools_enabled
         self._token_estimator = token_estimator
         self._context_budget = context_budget
         threshold = tool_result_compression_threshold_tokens
@@ -63,13 +66,15 @@ class AgentLoop:
         self._history_enabled = history_compaction_enabled
         self._summary_max_tokens = summary_max_tokens
         self._recent_ratio = recent_history_ratio
-        self._registry = registry if registry is not None else ToolRegistry(tools or ())
+        self._registry = registry if registry is not None else ToolRegistry(tools)
 
     def run(self, question: str) -> AgentResult:
         """创建调查状态并交给执行器，耗时覆盖初始化、模型请求和所有工具调用。"""
         started = self._clock()
         stats = ExecutionStats()
-        registry = self._registry.for_run(stats, clock=self._clock)
+        registry = self._registry.for_run(
+            stats, clock=self._clock, terminal_tools_enabled=self._terminal_tools_enabled
+        )
         stats.compression_enabled = (
             self._compression_threshold is not None and registry.evidence_store is not None
         )
@@ -94,8 +99,18 @@ class AgentLoop:
             tool_result_compression_threshold_tokens=self._compression_threshold,
             evidence_store=registry.evidence_store,
         )
+        prompt = self._system_prompt
+        actions = registry.terminal_actions
+        if actions and prompt is None:
+            prompt = build_system_prompt(
+                self._max_steps,
+                evidence_enabled=registry.evidence_store is not None,
+                compression_enabled=stats.compression_enabled,
+                history_compaction_enabled=self._history_enabled,
+                terminal_actions=actions,
+            )
         spec = AgentRunSpec(
-            messages=manager.build_initial_messages(question, self._system_prompt),
+            messages=manager.build_initial_messages(question, prompt),
             llm=self._llm,
             registry=registry,
             context_manager=manager,

@@ -20,6 +20,7 @@ from microsre.agent.messages import AgentResult, Message, ToolCall, ToolResult
 from microsre.config import LLMSettings, load_llm_settings
 from microsre.context.budget import ContextBudget
 from microsre.context.tokens import HeuristicTokenEstimator
+from microsre.diagnosis.report import DiagnosisReport
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
     LLMConfigurationError,
@@ -192,7 +193,7 @@ def test_agent_loop_reuses_client_without_leaking_history() -> None:
     """同一适配器可服务多次调查，Agent 只看到项目消息。"""
     api = MockAPI(completion({"role": "assistant", "content": "按业务边界拆分服务。"}))
     with OpenAICompatibleClient(transport=api.transport) as client:
-        agent = AgentLoop(llm=client, system_prompt="回答架构问题")
+        agent = AgentLoop(llm=client, tools=[], system_prompt="回答架构问题")
         result = agent.run("请简单介绍微服务架构。")
         agent.run("什么是服务边界？")
 
@@ -505,10 +506,14 @@ def test_compression_in_http_request_and_retry(evidence_enabled: bool) -> None:
     assert row.savings_ratio == pytest.approx(row.saved_tokens / before)
 
 
-def test_summary_and_decision_retries_keep_separate_http_snapshots() -> None:
+@pytest.mark.parametrize("terminals", [False, True])
+def test_summary_and_decision_retries_keep_separate_http_snapshots(terminals: bool) -> None:
     """摘要和主模型各重试一次，在 SDK 发送边界复核预算、工具定义和回填次数。"""
     clock = FakeClock()
-    budget = ContextBudget(context_window=4600, reserved_output_tokens=512, safety_margin=88)
+    # 为三份终止工具定义留出额外空间，让两组都在第一次取证后触发摘要。
+    budget = ContextBudget(
+        context_window=6600 if terminals else 4600, reserved_output_tokens=512, safety_margin=88
+    )
     # 主请求携带大工具定义，加入结果后超限。无工具的摘要请求能够一次容纳整批。
     tool = FakeTool({"order": "无错误记录。" * 300})
     tool.description += "x" * 9000
@@ -521,13 +526,20 @@ def test_summary_and_decision_retries_keep_separate_http_snapshots() -> None:
     }
     usage = {"prompt_tokens": 30, "completion_tokens": 4, "total_tokens": 34}
     summary_usage = {"prompt_tokens": 17, "completion_tokens": 5, "total_tokens": 22}
+    answer = "还需核实时间窗口。"
+    final_call = function_call("end", json.dumps({"message": answer}), "reply_to_user")
+    last_reply = (
+        completion({"role": "assistant", "tool_calls": [final_call]}, "tool_calls", usage=usage)
+        if terminals
+        else completion({"role": "assistant", "content": answer}, usage=usage)
+    )
     replies = iter(
         [
             completion({"role": "assistant", "tool_calls": [call]}, "tool_calls", usage=usage),
             httpx.Response(503, text=MARKER),
             completion({"role": "assistant", "content": json.dumps(summary)}, usage=summary_usage),
             httpx.Response(503, text=MARKER),
-            completion({"role": "assistant", "content": "还需核实时间窗口。"}, usage=usage),
+            last_reply,
         ]
     )
     api = MockAPI(lambda _: next(replies))
@@ -536,6 +548,7 @@ def test_summary_and_decision_retries_keep_separate_http_snapshots() -> None:
             client,
             [tool],
             system_prompt="据实回答。",
+            terminal_tools_enabled=terminals,
             max_steps=2,
             context_budget=budget,
             history_compaction_enabled=True,
@@ -580,7 +593,21 @@ def test_summary_and_decision_retries_keep_separate_http_snapshots() -> None:
     initial_row, final_row = stats.context_rounds
     history_budget = budget.input_budget_tokens - initial_row.estimated_input_tokens
     assert final_row.summary_tokens == _estimate_sent(sent_summary) <= min(512, history_budget // 4)
-    assert result.stop_reason == "final_answer" and len(result.messages) == 5
+    assert result.final_answer == answer
+    if terminals:
+        functions = [item["function"] for item in last["tools"]]
+        assert [item["name"] for item in functions] == [
+            "fake_logs",
+            "submit_report",
+            "ask_user",
+            "reply_to_user",
+        ]
+        assert functions[1]["parameters"] == DiagnosisReport.model_json_schema()
+        assert result.stop_reason == "reply_to_user" and len(result.messages) == 6
+        assert result.messages[-1].tool_result.tool_call_id == "end"
+        assert stats.tool_execution_count == stats.tool_call_count == 2
+    else:
+        assert result.stop_reason == "final_answer" and len(result.messages) == 5
     assert result.messages[2].tool_calls[0].arguments == {"service": "order"}
     assert result.messages[3].tool_result.result == tool.logs["order"]
     assert result.model_call_count == 2

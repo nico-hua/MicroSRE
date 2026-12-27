@@ -6,16 +6,16 @@ from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import groupby
 from threading import Event
-from typing import Any
+from typing import Any, cast
 
 from jsonschema.protocols import Validator
 from pydantic import BaseModel, JsonValue, ValidationError
 
-from microsre.agent.messages import ToolCall, ToolErrorCode, ToolResult
+from microsre.agent.messages import TerminalAction, ToolCall, ToolErrorCode, ToolResult
 from microsre.agent.stats import ExecutionStats
 from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.base import (
@@ -28,6 +28,8 @@ from microsre.tools.base import (
     resolve_tool_timeout,
     validate_tool_name,
 )
+from microsre.tools.builtin import TERMINAL_TOOL_TYPES, builtin_factories
+from microsre.tools.builtin.submit_report import SubmitReport
 from microsre.tools.evidence import ReadEvidence
 from microsre.tools.schema import compile_schema
 
@@ -40,6 +42,7 @@ class RegisteredTool:
     timeout_seconds: float
     supports_concurrency: bool
     provides_evidence: bool
+    terminal: bool
     concurrency_group: object | None = field(repr=False)
     _definition: ToolDefinition = field(repr=False)
     _validator: type[BaseModel] | Validator = field(repr=False)
@@ -66,14 +69,14 @@ class ToolRegistry:
 
     def __init__(
         self,
-        tools: Iterable[Tool] = (),
+        tools: Iterable[Tool] | None = None,
         *,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         evidence_enabled: bool = False,
         stats: ExecutionStats | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        """按输入顺序注册，直接调用 execute 时使用本实例的统计和单调时钟。"""
+        """默认注册全部内置工具。显式传入的工具序列作为完整清单，空序列保持为空。"""
         if type(max_concurrency) is not int or max_concurrency < 1:
             raise ValueError("max_concurrency 必须是正整数")
         if not isinstance(evidence_enabled, bool):
@@ -86,6 +89,8 @@ class ToolRegistry:
         self._clock = clock
         self._last_signature: tuple[str, str] | None = None
         self._consecutive_count = 0
+        if tools is None:
+            tools = (factory() for factory in builtin_factories().values())
         for tool in tools:
             self.register(tool)
 
@@ -95,24 +100,43 @@ class ToolRegistry:
         return self._max_concurrency
 
     def for_run(
-        self, stats: ExecutionStats, *, clock: Callable[[], float] = time.monotonic
+        self,
+        stats: ExecutionStats,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        terminal_tools_enabled: bool | None = None,
     ) -> "ToolRegistry":
-        """为本次调查隔离判重、统计和时钟，同时保留工具实例与已缓存的定义。"""
+        """复用普通工具定义，按本次调查的证据范围重新装配读取和终止工具。"""
+        if terminal_tools_enabled is not None and type(terminal_tools_enabled) is not bool:
+            raise ValueError("terminal_tools_enabled 必须是布尔值")
         registry = ToolRegistry(
+            (),
             max_concurrency=self.max_concurrency,
             evidence_enabled=self.evidence_enabled,
             stats=stats,
             clock=clock,
         )
-        # 不继承任何已绑定旧库的读取入口，包括调用方手动注入的实例。
-        registry._entries = {
-            name: entry
-            for name, entry in self._entries.items()
-            if not isinstance(entry.tool, ReadEvidence)
-        }
+        for name, entry in self._entries.items():
+            if isinstance(entry.tool, ReadEvidence):
+                continue
+            if entry.terminal and terminal_tools_enabled is False:
+                continue
+            registry._entries[name] = entry
+        if terminal_tools_enabled:
+            # 显式注入的自定义工具清单可按需补齐终止工具，普通同名工具仍会触发冲突。
+            for factory in TERMINAL_TOOL_TYPES:
+                existing = registry.get(factory.name)
+                if existing is None or not existing.terminal:
+                    registry.register(factory())
         if self.evidence_enabled:
             registry.evidence_store = EvidenceStore()
             registry.register(ReadEvidence(registry.evidence_store))
+        # 原位置替换实例，复用定义缓存。没有启用取证时也不能继承外部传入的证据库。
+        submit = registry.get(SubmitReport.name)
+        if submit is not None and submit.terminal:
+            registry._entries[SubmitReport.name] = replace(
+                submit, tool=SubmitReport(registry.evidence_store)
+            )
         return registry
 
     def register(self, tool: Tool) -> None:
@@ -125,11 +149,16 @@ class ToolRegistry:
         timeout = resolve_tool_timeout(tool)
         definition = describe_tool(tool)
         parameters = tool.parameters
+        # 只信任这三个本地实现，外部工具的名称、属性及 Schema 均不能授予终止能力。
+        terminal = type(tool) in TERMINAL_TOOL_TYPES
+        if terminal and name != type(tool).name:
+            raise ValueError("终止工具不能更改注册名称")
         self._entries[name] = RegisteredTool(
             tool=tool,
             timeout_seconds=timeout,
             supports_concurrency=getattr(tool, "supports_concurrency", False) is True,
-            provides_evidence=getattr(tool, "provides_evidence", False) is True,
+            provides_evidence=not terminal and getattr(tool, "provides_evidence", False) is True,
+            terminal=terminal,
             concurrency_group=getattr(tool, "concurrency_group", None),
             _definition=definition,
             _validator=(
@@ -150,6 +179,21 @@ class ToolRegistry:
     def list_names(self) -> list[str]:
         """按注册顺序返回工具名称列表。"""
         return list(self._entries)
+
+    @property
+    def terminal_actions(self) -> tuple[TerminalAction, ...]:
+        """按当前实际启用的终止工具生成提示，避免把同名普通工具误作终止动作。"""
+        return tuple(
+            cast(TerminalAction, name) for name, entry in self._entries.items() if entry.terminal
+        )
+
+    def terminal_action(self, calls: Sequence[ToolCall]) -> TerminalAction | None:
+        """检测批次中任一受信终止请求，包括需要整批拒绝的混合调用。"""
+        for call in calls:
+            entry = self.get(call.name)
+            if entry is not None and entry.terminal:
+                return cast(TerminalAction, call.name)
+        return None
 
     def execute(self, call: ToolCall) -> ToolResult:
         """单个请求和批量请求使用相同的校验、判重和执行路径。"""
@@ -186,6 +230,12 @@ class ToolRegistry:
         results: dict[int, ToolResult] = {}
         pending: list[_PreparedCall] = []
         self._stats.tool_call_count += len(calls)
+        # 先检查整批，避免拒绝终止动作前已经执行了查询或改变了连续判重状态。
+        if len(calls) > 1 and self.terminal_action(calls) is not None:
+            return [
+                _failure(call, "invalid_arguments", "终止工具必须单独调用，本批次未执行")
+                for call in calls
+            ]
         for index, call in enumerate(calls):
             try:
                 item = self._prepare(index, call)
@@ -224,6 +274,9 @@ class ToolRegistry:
             try:
                 params = validator.model_validate(arguments, strict=True, extra="forbid")
             except ValidationError as exc:
+                if entry.terminal:
+                    # 额外字段名也可能含敏感输入，终止时不向调用方转发校验路径。
+                    return _failure(call, "invalid_arguments", "终止工具参数无效")
                 issues = []
                 for issue in exc.errors(include_input=False):
                     # 只接受工具显式提供的安全提示，不转发校验器消息或错误上下文。

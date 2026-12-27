@@ -29,7 +29,7 @@ def test_direct_answer_on_last_allowed_step() -> None:
     """最后一轮没有工具请求时正常返回，并按顺序传递系统和用户消息。"""
     reply = Message(role="assistant", content="请提供异常时间。")
     llm = FakeLLM(reply)
-    result = AgentLoop(llm, max_steps=1, system_prompt="只读调查").run("排查支付")
+    result = AgentLoop(llm, tools=[], max_steps=1, system_prompt="只读调查").run("排查支付")
 
     initial = [Message(role="system", content="只读调查"), Message(role="user", content="排查支付")]
     assert llm.histories == [initial]

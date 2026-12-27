@@ -1,6 +1,6 @@
 # Agent 工具设计
 
-MicroSRE 提供 **8 个系统和数据源工具**，以及一个可选的调查内证据读取工具。默认只启用系统时间。Prometheus、Loki、Tempo 和 Docker 可独立启用，分别用于查指标、查日志、还原调用路径和核对容器状态与事件。
+MicroSRE 默认按顺序注册四个内置工具，即 `get_current_time` 和[三个终止工具](#终止工具) `submit_report`、`ask_user`、`reply_to_user`。Prometheus、Loki、Tempo 和 Docker 可独立启用。下表列出查询和证据读取工具。
 
 | 工具 | 适合回答的问题 | 数据来源 | 何时可用 |
 | --- | --- | --- | --- |
@@ -14,9 +14,9 @@ MicroSRE 提供 **8 个系统和数据源工具**，以及一个可选的调查�
 | [`get_container_events`](#get_container_events) | 异常窗口内哪些容器停止、启动或改变了健康状态？ | 本机 Docker 事件历史 | 启用 Docker |
 | [`read_evidence`](#read_evidence) | 能否核对刚才查询里的一条记录，不重复访问数据源？ | 当前调查的内存快照 | `tools.evidence_enabled = true`，仅在调查内可用 |
 
-还可以通过 [MCP 接入外部工具](#mcp-外部工具)。在当前工作目录运行 `python -m microsre tools list` 可查看命令级工具，不含 `read_evidence`。该命令无需模型配置，不请求 Prometheus、Loki 或 Tempo，不启动 Docker 子进程，但会连接已启用的 MCP 服务发现工具。
+还可以通过 [MCP 接入外部工具](#mcp-外部工具)。在当前工作目录运行 `python -m microsre tools list` 可查看命令级工具，包含选中的终止工具，不含调查内的 `read_evidence`。该命令无需模型配置，不请求 Prometheus、Loki 或 Tempo，不启动 Docker 子进程，但会连接已启用的 MCP 服务发现工具。
 
-下文的输入是模型提交的 `arguments`，输出是工具成功时的 `result`。各工具均用示例值说明格式。
+下文的查询示例中，输入是模型提交的 `arguments`，输出是工具成功时的 `result`。
 
 ## get_current_time
 
@@ -530,6 +530,18 @@ if entry is not None:
 ```
 
 [离线联合用例](../tests/integration/test_evidence.py)从 Loki 快照第二条日志读取 `trace_id`，用 Tempo 核对同一 Span，检查整个调查只向 Loki 发起一次 HTTP 请求。
+
+## 终止工具
+
+`AgentLoop(llm)` 和 `ToolRegistry()` 默认包含下表三个工具。传入工具列表时只使用所列工具。通过 `load_tool_registry()` 加载时，可用 [`tools.builtin` 选择内置工具](CLI.md#查看和选择工具)。CLI 的 `ask` 暂时关闭终止工具，仍返回文本。
+
+| 工具 | 模型提交的参数 | 成功时的 `AgentResult` |
+| --- | --- | --- |
+| [`submit_report`](../microsre/tools/builtin/submit_report.py) | 直接传入[诊断报告](ARCHITECTURE.md#结构化故障诊断报告)的全部字段，无需外层 `report`。引用列表和正文中的证据编号都必须来自本次调查。 | `result.report` 为校验后的报告。没有可引用的证据时，可提交不含引用的 `insufficient_evidence` 报告，在 `pending_checks` 中写明待核实项。 |
+| [`ask_user`](../microsre/tools/builtin/ask_user.py) | `question` 只问一个关键问题，`options` 提供 2 至 5 个清理后互不重复的非空文本选项。问题和选项均不得索取凭据。 | `result.clarification` 包含问题和选项。用户也可自由作答。工具不等待输入，当前不支持恢复会话。 |
+| [`reply_to_user`](../microsre/tools/builtin/reply_to_user.py) | `message` 为回复正文，清理后不能为空。 | `result.final_answer` 为清理后的文本。 |
+
+终止工具必须单独调用。若与普通工具混用或同时请求多个终止工具，整批都不执行，按每个 `tool_call_id` 回填错误。单独调用沿用参数校验和执行流程，不生成证据。成功或失败都在回填后立即[结束调查](ARCHITECTURE.md#停止原因与调查结果)。
 
 ## MCP 外部工具
 

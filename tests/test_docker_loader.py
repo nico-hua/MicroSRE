@@ -18,7 +18,7 @@ from microsre.config import DockerSettings, load_tool_settings
 from microsre.tools.docker.client import DockerClient
 from microsre.tools.loader import ToolLoadError, load_tool_registry
 from microsre.tools.loki.client import LokiClient
-from tests.fakes import FakeLLM
+from tests.fakes import BUILTIN_NAMES, FakeLLM
 
 PROJECT = "4-lab_demo"
 DOCKER = f'[docker]\nenabled=true\nproject="{PROJECT}"\n'
@@ -46,7 +46,7 @@ def test_disabled_by_default(config_file: Path, config: str | None) -> None:
     settings = load_tool_settings()
     assert isinstance(settings.docker, DockerSettings) and not settings.docker.enabled
     with patch("microsre.tools.loader.DockerClient") as create, load_tool_registry() as registry:
-        assert registry.list_names() == ["get_current_time"]
+        assert registry.list_names() == BUILTIN_NAMES
         create.assert_not_called()
 
 
@@ -85,10 +85,10 @@ def test_invalid_docker_configuration(config_file: Path, config: str) -> None:
     ("config", "expected"),
     [
         ("[tools]\nbuiltin=[]\n" + DOCKER, TOOLS),
-        (DOCKER, ["get_current_time", *TOOLS]),
+        (DOCKER, [*BUILTIN_NAMES, *TOOLS]),
         (
             DOCKER + '[tempo]\nenabled=true\nurl="https://traces.invalid"\n',
-            ["get_current_time", "search_traces", "get_trace", *TOOLS],
+            [*BUILTIN_NAMES, "search_traces", "get_trace", *TOOLS],
         ),
     ],
 )
@@ -119,8 +119,10 @@ def test_register_before_mcp(config_file: Path) -> None:
             types.Tool(name="pods", inputSchema={"type": "object"})
         ]
         with load_tool_registry() as registry:
-            assert registry.list_names() == ["get_current_time", *TOOLS, "cluster__pods"]
-            for definition in registry.get_definitions()[1:3]:
+            assert registry.list_names() == [*BUILTIN_NAMES, *TOOLS, "cluster__pods"]
+            definitions = {item["name"]: item for item in registry.get_definitions()}
+            for name in TOOLS:
+                definition = definitions[name]
                 assert "project" not in definition["parameters"]["properties"]
                 assert PROJECT not in str(definition)
 

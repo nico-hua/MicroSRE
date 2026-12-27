@@ -1,9 +1,9 @@
 """清理来自工具数据源的控制字符、凭据字段和文本中的常见密钥。"""
 
 import re
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import JsonValue
+from pydantic import BeforeValidator, Field, JsonValue
 
 _HIDDEN = "[已隐藏]"
 SENSITIVE_FIELD = re.compile(
@@ -27,6 +27,14 @@ def clean_text(text: str) -> str:
     text = _CREDENTIAL.sub(r"\1" + _HIDDEN, text)
     text = re.sub(r"(://)[^/\s@]+@", r"\1" + _HIDDEN + "@", text)
     return re.sub(r"\bsk-[a-zA-Z0-9_-]{8,}", _HIDDEN, text)
+
+
+def clean_string_input(value: object) -> object:
+    """清理面向用户的文本，保留非字符串原类型供 Pydantic 严格校验。"""
+    return clean_text(value).strip() if isinstance(value, str) else value
+
+
+CleanText = Annotated[str, Field(min_length=1), BeforeValidator(clean_string_input)]
 
 
 def redact(value: Any) -> JsonValue:

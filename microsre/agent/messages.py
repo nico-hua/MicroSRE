@@ -6,8 +6,19 @@ from pydantic import BaseModel, Field, JsonValue, PrivateAttr, model_validator
 
 from microsre.agent.stats import ExecutionStats, TokenUsage
 from microsre.diagnosis.evidence import EVIDENCE_ID_PATTERN, Evidence, EvidenceStore
+from microsre.diagnosis.report import DiagnosisReport
+from microsre.tools.builtin.ask_user import Clarification
 
-StopReason = Literal["final_answer", "max_steps"]
+TerminalAction = Literal["submit_report", "ask_user", "reply_to_user"]
+StopReason = Literal["final_answer", "max_steps", "terminal_error", TerminalAction]
+_OUTPUT_FIELDS: dict[StopReason, str | None] = {
+    "final_answer": "final_answer",
+    "reply_to_user": "final_answer",
+    "submit_report": "report",
+    "ask_user": "clarification",
+    "terminal_error": "terminal_error",
+    "max_steps": None,
+}
 ToolErrorCode = Literal[
     "unknown_tool",
     "invalid_arguments",
@@ -84,17 +95,67 @@ class Message(BaseModel, extra="forbid"):
             raise ValueError("没有工具请求时必须提供文本内容")
         return self
 
+    def terminal_record(self, results: list[ToolResult]) -> Self:
+        """终止批次保留调用配对和用量，只记录已校验的参数，不保存附言或被拒绝的输入。"""
+        calls = []
+        for call, result in zip(self.tool_calls, results, strict=True):
+            arguments: dict[str, JsonValue] = {}
+            if isinstance(result.result, dict):
+                arguments = result.result
+            elif isinstance(result.result, str):
+                arguments = {"message": result.result}
+            calls.append(
+                ToolCall(tool_call_id=call.tool_call_id, name=call.name, arguments=arguments)
+            )
+        return self.model_copy(update={"content": None, "tool_calls": calls})
 
-class AgentResult(BaseModel, extra="forbid"):
-    """一次调查的完整记录，保留原有的模型轮数和工具请求数字段。"""
 
-    final_answer: str | None
+class AgentResult(BaseModel, extra="forbid", hide_input_in_errors=True):
+    """按停止原因返回单一结果，同时保留调查记录、统计和证据查询能力。"""
+
+    final_answer: str | None = None
+    report: DiagnosisReport | None = None
+    clarification: Clarification | None = None
+    terminal_error: str | None = None
     messages: list[Message]
     model_call_count: int
     tool_call_count: int
     stop_reason: StopReason
     stats: ExecutionStats = Field(default_factory=ExecutionStats)
     _evidence_store: EvidenceStore | None = PrivateAttr(default=None)
+
+    @classmethod
+    def from_run(
+        cls,
+        messages: list[Message],
+        stats: ExecutionStats,
+        stop_reason: StopReason,
+        output: JsonValue,
+    ) -> Self:
+        """只从本轮回答或工具的执行结果构造输出，不解析历史中的调用参数。"""
+        field = _OUTPUT_FIELDS[stop_reason]
+        return cls.model_validate(
+            {
+                "messages": messages,
+                "model_call_count": stats.model_call_count,
+                "tool_call_count": stats.tool_call_count,
+                "stop_reason": stop_reason,
+                "stats": stats,
+                **({field: output} if field else {}),
+            }
+        )
+
+    @model_validator(mode="after")
+    def validate_output(self) -> Self:
+        """停止原因决定唯一允许的非空输出，轮数用尽时没有最终结果。"""
+        expected = _OUTPUT_FIELDS[self.stop_reason]
+        for field in ("final_answer", "report", "clarification", "terminal_error"):
+            value = getattr(self, field)
+            if (value is not None) != (field == expected):
+                raise ValueError("调查输出与停止原因不一致")
+            if isinstance(value, str) and not value.strip():
+                raise ValueError("调查输出不能为空白")
+        return self
 
     def get_evidence(self, evidence_id: str) -> Evidence | None:
         """按编号读取本次调查的快照副本，未知编号返回 None。"""

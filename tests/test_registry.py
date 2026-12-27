@@ -9,16 +9,95 @@ from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
 from microsre.agent.stats import ExecutionStats
 from microsre.tools.base import DEFAULT_TOOL_TIMEOUT_SECONDS, describe_tool
+from microsre.tools.builtin.reply_to_user import ReplyToUser
 from microsre.tools.registry import RegisteredTool, ToolRegistry
-from tests.fakes import FakeClock, FakeLLM, FakeTool, LogQuery
+from tests.fakes import BUILTIN_NAMES, FakeClock, FakeLLM, FakeTool, LogQuery
 
 
 def test_empty_registry_and_unknown_lookup() -> None:
     """空注册中心没有工具，查找不存在的名称不会创建记录。"""
-    registry = ToolRegistry()
+    registry = ToolRegistry([])
     assert registry.get("missing") is None
     assert registry.list_names() == []
     assert registry.get_definitions() == []
+
+
+def test_terminal_registration_is_local_to_one_investigation() -> None:
+    """默认清单在派生调查时保留原顺序，报告必须绑定新库，兼容入口可禁用终止工具。"""
+    base = ToolRegistry(evidence_enabled=True)
+    first = base.for_run(ExecutionStats())
+    second = first.for_run(ExecutionStats())
+    disabled = first.for_run(ExecutionStats(), terminal_tools_enabled=False)
+    assert base.list_names() == BUILTIN_NAMES
+    assert first.list_names() == second.list_names() == [*BUILTIN_NAMES, "read_evidence"]
+    assert disabled.list_names() == ["get_current_time", "read_evidence"]
+    assert first.evidence_store is not None and second.evidence_store is not None
+    assert first.evidence_store is not second.evidence_store
+    for name in ("submit_report", "ask_user", "reply_to_user"):
+        old, new = first.get(name), second.get(name)
+        assert old and new
+        if name == "submit_report":
+            assert old.tool is not new.tool
+        assert old.terminal and new.terminal and not new.provides_evidence
+        assert new.definition == old.definition and "terminal" not in new.definition
+    with pytest.raises(ValueError, match="terminal_tools_enabled"):
+        base.for_run(ExecutionStats(), terminal_tools_enabled=1)
+
+
+@pytest.mark.parametrize("name", ["submit_report", "ask_user", "reply_to_user"])
+def test_ordinary_tool_cannot_claim_a_terminal_action(name: str) -> None:
+    """即便名称和属性都与终止工具相同，普通工具仍须继续决策，启用时则拒绝重名。"""
+
+    class Impostor(FakeTool):
+        """模拟带有未经授权的本地属性的普通工具。"""
+
+        terminal = True
+
+    tool = Impostor({"order": "OK"}, name=name)
+    base = ToolRegistry([tool])
+    call = ToolCall(tool_call_id="fake", name=name, arguments={"service": "order"})
+    assert base.terminal_action([call]) is None
+    model = FakeLLM(
+        Message(role="assistant", tool_calls=[call]),
+        Message(role="assistant", content="已确认"),
+    )
+    result = AgentLoop(model, registry=base).run("核对订单")
+    assert result.stop_reason == "final_answer" and result.model_call_count == 2
+    with pytest.raises(ValueError, match=f"工具名称重复：{name}"):
+        base.for_run(ExecutionStats(), terminal_tools_enabled=True)
+    assert base.list_names() == [name]
+
+
+def test_rejected_batch_cannot_consume_a_duplicate_slot_or_save_evidence() -> None:
+    """非法批次不触碰普通工具的参数校验、执行和连续判重状态。"""
+    tool = FakeTool({"order": "OK"})
+    stats = ExecutionStats()
+    registry = ToolRegistry([tool], evidence_enabled=True).for_run(
+        stats, terminal_tools_enabled=True
+    )
+    query = ToolCall(tool_call_id="q", name=tool.name, arguments={"service": "order"})
+    end = ToolCall(tool_call_id="end", name="reply_to_user", arguments={"message": "完成"})
+    with patch.object(registry, "_prepare", side_effect=AssertionError) as prepare:
+        batch = registry.execute_for_step([query, end], round_number=1)
+        prepare.assert_not_called()
+    assert [result.error_code for result in batch] == ["invalid_arguments"] * 2
+    assert registry.evidence_store is not None and registry.evidence_store.ids() == set()
+    assert not tool.calls
+    assert [registry.execute(query).error_code for _ in range(4)] == [
+        None,
+        None,
+        None,
+        "duplicate_call",
+    ]
+    assert stats.tool_call_count == 6 and stats.tool_execution_count == 3
+
+
+def test_terminal_registration_rejects_renamed_implementation() -> None:
+    """防止按错误的停止原因解释终止工具的结果。"""
+    tool = ReplyToUser()
+    tool.name = "ask_user"
+    with pytest.raises(ValueError, match="不能更改注册名称"):
+        ToolRegistry([tool])
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -80,7 +159,7 @@ def test_invalid_step_metadata_is_rejected_before_execution() -> None:
 
 def test_register_keeps_instance_and_separates_execution_metadata() -> None:
     """注册保留原工具实例，默认超时只供本地执行使用。"""
-    registry = ToolRegistry()
+    registry = ToolRegistry([])
     tool = FakeTool({})
     registry.register(tool)
 
@@ -115,7 +194,7 @@ def test_batch_and_later_registration_preserve_order() -> None:
 @pytest.mark.parametrize("name", ["", " ", "\t\n"])
 def test_blank_name_is_rejected(name: str) -> None:
     """名称为空或全为空白时拒绝注册。"""
-    registry = ToolRegistry()
+    registry = ToolRegistry([])
     with pytest.raises(ValueError, match="名称"):
         registry.register(FakeTool({}, name=name))
     assert registry.list_names() == []
@@ -163,7 +242,7 @@ def test_invalid_schema_never_publishes_partial_entry() -> None:
 
         duration: float = Field(alias="timeout_seconds")
 
-    registry = ToolRegistry()
+    registry = ToolRegistry([])
     tool = FakeTool({})
     tool.parameters = AliasedTimeout
     with pytest.raises(ValueError, match="timeout_seconds"):
