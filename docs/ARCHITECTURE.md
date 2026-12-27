@@ -114,6 +114,38 @@ CLI 用 `AgentLoop(llm, registry=registry)` 注入加载好的 [ToolRegistry](..
 3. `Evidence` 保存编号、工具名、调用 ID、逻辑轮次、UTC 采集时间和经工具限量的结果快照。保存时复核脱敏，不复制调用参数或原始 HTTP 响应。`ToolResult.evidence_id` 与 `result` 同级，无编号时序列化省略该字段。
 4. 工作线程只能读取先前批次。`read_evidence` 沿用同一注册器的校验、判重、执行统计和错误通道。读取不访问外部客户端，也不产生新编号。`AgentResult.evidence_index` 只列元数据，`get_evidence(id)` 返回快照副本，未找到时返回 `None`。证据库留在本次结果对象中，不写入磁盘。
 
+## 结构化故障诊断报告
+
+[report.py](../microsre/diagnosis/report.py) 定义独立的 Pydantic v2 报告模型。当前只提供数据结构和引用校验。`AgentResult.final_answer` 仍为文本，CLI 和调查循环不会生成或解析报告。[历史摘要](CONTEXT.md#历史压缩与增量摘要)只服务于后续模型决策，和诊断报告分别建模。
+
+| 模型 | 内容与约束 |
+| --- | --- |
+| `EvidenceClaim` | 描述一个事实或判断依据，`evidence_ids` 至少有一个编号。同一列表内不能重复，多个条目可以复用同一编号。 |
+| `RootCauseHypothesis` | 每个候选根因须有至少一条支持依据，反证单列。候选项按调查优先级排列，无依据的推测放入待确认事项。 |
+| `PropagationStep` | 以 `source → target` 表示异常影响方向，每跳独立引用证据。例如 Payment 请求 Redis，Redis 异常影响 Payment 时记录为 Redis → Payment。 |
+| `DiagnosisReport` | 汇总判断、摘要、受影响服务、检查事实、候选根因、传播路径、待确认事项及建议。建议只用于说明。执行统计、消息和证据正文留在调查侧。 |
+
+### 判断依据
+
+所有字段都必须提供。无适用条目时传 `[]`，不能省略字段或用 `null` 代替。文本会清理首尾空白、控制字符和常见凭据，拒绝空白内容、非法类型和额外字段。
+
+| `assessment` | 最低要求 |
+| --- | --- |
+| `anomaly_detected` | `findings` 中有带证据的异常事实。尚未定位根因时 `hypotheses` 可以为空。 |
+| `no_anomaly_observed` | `findings` 中有带证据的检查事实，结论仅限已调查范围。缺少有效样本时不能据此判断系统正常。 |
+| `insufficient_evidence` | `pending_checks` 中写明至少一项待确认信息或核实方法。此时检查事实、候选根因和传播路径都可以为空。 |
+
+### 引用校验
+
+`DiagnosisReport.model_json_schema()` 提供字段与嵌套结构。`model_validate_json()` 还会执行本地跨字段校验。调用方取得报告 `report` 后，使用同一次调查的 `result.evidence_index` 单独校验编号归属。
+
+```python
+available = {entry["evidence_id"] for entry in result.evidence_index}
+report.validate_references(available)
+```
+
+`references()` 合并事实、支持依据、反证、传播步骤和自由文本中的显式编号。`validate_references()` 发现未知编号时抛出 `ValueError`。报告只接收编号集合，不读取证据库。每次调查均从 `E001` 开始，编号本身无法区分不同调查。校验通过仅说明引用可追溯，结论是否得到证据支持仍需按[联合诊断验收](VALIDATION.md#真实数据源证据与人工验收)核对。
+
 ## Agent Loop 执行流程
 
 **一个问题对应一次调查。** [AgentLoop.run(question)](../microsre/agent/loop.py) 启动计时，新建 [ExecutionStats](../microsre/agent/stats.py)、调查级注册器和 [ContextManager](../microsre/context/manager.py)。`build_initial_messages()` 将可选的系统提示词和用户问题依次放进历史，此时不估算 Token。
