@@ -1,7 +1,8 @@
-"""按调查维护历史摘要。仅在主请求超预算时，用无工具的模型请求覆盖更早的完整批次。"""
+"""按需计算历史摘要。仅在主请求超预算时，用无工具的模型请求覆盖更早的完整批次。"""
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Annotated, Any, Self
 
 from pydantic import (
@@ -17,7 +18,7 @@ from microsre.agent.messages import TERMINAL_RECEIPTS, Message
 from microsre.agent.prompts import HISTORY_SUMMARY_PROMPT
 from microsre.config.agent import AgentConfig
 from microsre.context.tokens import TokenEstimator, estimate_message_tokens
-from microsre.diagnosis.evidence import EVIDENCE_ID_PATTERN, EvidenceStore
+from microsre.diagnosis.evidence import EVIDENCE_ID_PATTERN
 from microsre.llm.base import LLMClient
 from microsre.llm.exceptions import (
     ContextWindowExceededError,
@@ -151,6 +152,16 @@ def _records(history: tuple[Message, ...], start: int, end: int) -> list[dict[st
     return records
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class CompactionResult:
+    """一次压缩通过预算与引用校验后的模型视图和会话绝对边界。"""
+
+    messages: tuple[Message, ...]
+    summary: InvestigationSummary
+    summary_until: int
+    message_tokens: int
+
+
 class HistoryCompactor:
     """增量更新会话摘要，summary_until 始终排除运行时的系统提示词。"""
 
@@ -160,29 +171,24 @@ class HistoryCompactor:
         llm: LLMClient,
         token_estimator: TokenEstimator,
         config: AgentConfig,
-        evidence_store: EvidenceStore | None = None,
     ) -> None:
         """复用调查客户端和估算器，摘要请求不占用主模型决策轮次。"""
         self.budget = config.context_budget
         self._llm = llm
         self.token_estimator = token_estimator
-        self._store = evidence_store
         self._summary_max_tokens = config.summary_max_tokens
         self._recent_ratio = config.recent_history_ratio
-        self.summary: InvestigationSummary | None = None
-        self.summary_until = 0
-
-    def restore(self, summary: InvestigationSummary, until: int) -> None:
-        """恢复已校验的摘要和会话中的绝对边界，插入位置由本次输入决定。"""
-        self.summary = summary
-        self.summary_until = until
 
     def compact(
         self,
+        *,
         history: tuple[Message, ...],
         definition_tokens: int,
-    ) -> tuple[tuple[Message, ...], int]:
-        """按低水位选择完整后缀，只有实际输入满足硬上限才提交全部临时摘要。"""
+        summary: InvestigationSummary | None,
+        summary_until: int,
+        evidence_ids: set[str],
+    ) -> CompactionResult:
+        """只在本次调用内累积临时摘要，最终输入满足硬上限后才返回。"""
         offset = int(bool(history) and history[0].role == "system")
         pin, user = _current_question(history)
         fixed = history[:offset] + history[pin : user + 1]
@@ -192,8 +198,7 @@ class HistoryCompactor:
         if summary_budget <= 0:
             raise ContextWindowExceededError("固定输入占用过多，无法为历史摘要预留空间")
         recent_budget = int((available - summary_budget) * self._recent_ratio)
-        summary = self.summary
-        start = offset + (self.summary_until if summary else 0)
+        start = offset + summary_until
         starts = _batches(history, start)
         # 只为可裁剪的完整批次分配低水位预算，固定问题不重复扣减。
         batches = [
@@ -218,13 +223,14 @@ class HistoryCompactor:
             if start == pin == user:
                 start += 1
             records = _records(history, start, end)
-            summary = self._summarize(question or "", summary, records, summary_budget)
+            summary = self._summarize(
+                question or "", summary, records, summary_budget, evidence_ids
+            )
             inputs = summary_view(history, summary, offset, end - offset)
             size = sum(estimate_message_tokens(inputs, self.token_estimator))
             # 仅在原输入严格超限时进入这里，回到预算内即保证实际减少。
             if size + definition_tokens <= self.budget.input_budget_tokens:
-                self.restore(summary, end - offset)
-                return inputs, size
+                return CompactionResult(inputs, summary, end - offset, size)
             # 仅在最新一批超出软目标时才可能走到这里，不重复发送刚总结的历史。
             start, end = end, batches[-1][1]
         raise ContextWindowExceededError("压缩后的模型输入仍然超过预算")
@@ -235,6 +241,7 @@ class HistoryCompactor:
         previous: InvestigationSummary | None,
         records: list[dict[str, Any]],
         summary_budget: int,
+        evidence_ids: set[str],
     ) -> InvestigationSummary:
         """增量处理能装入独立请求的历史，所有中间结果仅在本次压缩内有效。"""
         request_budget = (
@@ -260,7 +267,7 @@ class HistoryCompactor:
                 fragment,
                 fragment_index,
             )
-            previous = self._request_summary(request, previous, batch, summary_budget)
+            previous = self._request_summary(request, previous, batch, summary_budget, evidence_ids)
             if fragment:
                 fragment_index += 1
             else:
@@ -346,6 +353,7 @@ class HistoryCompactor:
         previous: InvestigationSummary | None,
         batch: list[dict[str, Any]],
         summary_budget: int,
+        evidence_ids: set[str],
     ) -> InvestigationSummary:
         """摘要不携带工具，独立校验结构、引用范围及封装后的大小。"""
         try:
@@ -361,7 +369,7 @@ class HistoryCompactor:
         allowed = previous.references() if previous else set()
         allowed.update(item["evidence_id"] for item in batch if item.get("evidence_id"))
         for ref in summary.references():
-            if ref not in allowed or self._store is None or ref not in self._store:
+            if ref not in allowed or ref not in evidence_ids:
                 raise ContextWindowExceededError("历史摘要引用了无效证据")
         if (
             sum(estimate_message_tokens([summary.as_message()], self.token_estimator))

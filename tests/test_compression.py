@@ -7,11 +7,11 @@ import pytest
 
 from microsre.agent.messages import Message, ToolCall, ToolResult
 from microsre.config import AgentConfig
-from microsre.context.compression import ToolResultCompressor
 from microsre.context.tokens import HeuristicTokenEstimator, estimate_tool_tokens
 from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.common.results import MAX_RESULT_BYTES, json_size
+from microsre.tools.compression import ToolResultCompressor
 from microsre.tools.registry import ToolRegistry
 from tests.fakes import FakeLLM, FakeTool, make_agent, saved_evidence, saved_messages
 
@@ -62,7 +62,7 @@ def test_matrix_preserves_series_extremes_and_non_finite_values(source: str) -> 
     }
     name = f"query_{source}"
     store, original = _save(name, payload)
-    compressed = ToolResultCompressor(1, store).compress(name, original)
+    compressed = ToolResultCompressor(1).compress(name, original, store)
     view = compressed.result
     assert view["compressed"] and view["truncated"]
     assert (view["shown_count"], view["omitted_count"]) == (3, 0)
@@ -83,7 +83,9 @@ def test_matrix_preserves_series_extremes_and_non_finite_values(source: str) -> 
     assert special["first"] == [0, "-Inf"] and special["last"] == [1, "NaN"]
     for i, item in enumerate(view["data"]):
         assert item["offset"] == i
-        page = ReadEvidence(store).execute({"evidence_id": "E001", "offset": i, "limit": 1})
+        page = ReadEvidence().execute(
+            {"evidence_id": "E001", "offset": i, "limit": 1}, evidence_store=store
+        )
         assert page["data"] == [series[i]] and page["truncated"] and not page["page_truncated"]
     assert original.result == store.get("E001").result == payload
 
@@ -99,9 +101,11 @@ def test_rejects_series_that_only_fits_without_pagination_metadata() -> None:
     points[1][1] += "1" * (MAX_RESULT_BYTES - json_size(payload))
     assert json_size(payload) == MAX_RESULT_BYTES
     store, original = _save("query_prometheus", payload)
-    page = ReadEvidence(store).execute({"evidence_id": "E001", "offset": 0, "limit": 1})
+    page = ReadEvidence().execute(
+        {"evidence_id": "E001", "offset": 0, "limit": 1}, evidence_store=store
+    )
     assert page["page_truncated"] and page["count"] == 0
-    result = ToolResultCompressor(1, store).compress("query_prometheus", original)
+    result = ToolResultCompressor(1).compress("query_prometheus", original, store)
     assert result is original
 
 
@@ -111,7 +115,7 @@ def test_invalid_threshold(invalid: Any) -> None:
     with pytest.raises(ValueError, match="tool_result_compression_threshold_tokens"):
         AgentConfig(tool_result_compression_threshold_tokens=invalid)
     with pytest.raises(ValueError, match="正整数"):
-        ToolResultCompressor(invalid, EvidenceStore())
+        ToolResultCompressor(invalid)
 
 
 def test_threshold_uses_complete_message_and_requires_savings() -> None:
@@ -120,8 +124,8 @@ def test_threshold_uses_complete_message_and_requires_savings() -> None:
     store, original = _save(name, _vector())
     estimator = HeuristicTokenEstimator()
     tokens = estimate_tool_tokens(original, estimator)
-    assert ToolResultCompressor(tokens, store).compress(name, original) is original
-    compressed = ToolResultCompressor(tokens - 1, store).compress(name, original)
+    assert ToolResultCompressor(tokens).compress(name, original, store) is original
+    compressed = ToolResultCompressor(tokens - 1).compress(name, original, store)
     assert estimate_tool_tokens(compressed, estimator) < tokens
     view = compressed.result
     assert view["time"] == original.result["time"]
@@ -137,7 +141,7 @@ def test_threshold_uses_complete_message_and_requires_savings() -> None:
             """每个片段都计为 100 Token。"""
             return 100
 
-    assert ToolResultCompressor(1, store, Constant()).compress(name, original) is original
+    assert ToolResultCompressor(1, Constant()).compress(name, original, store) is original
 
 
 @pytest.mark.parametrize(
@@ -165,14 +169,14 @@ def test_threshold_uses_complete_message_and_requires_savings() -> None:
 def test_no_summary_for_unsupported_results(name: str, changes: dict[str, Any]) -> None:
     """即使错误地分配了证据编号，未支持的来源和结构仍然原样发送。"""
     store, original = _save(name, _vector() | changes)
-    assert ToolResultCompressor(1, store).compress(name, original) is original
+    assert ToolResultCompressor(1).compress(name, original, store) is original
 
 
 def test_failed_and_unverified_results_are_unchanged() -> None:
     """成功状态、证据编号、工具名、调用标识与快照必须全部匹配。"""
     name = "query_prometheus"
     store, original = _save(name, _vector())
-    compressor = ToolResultCompressor(1, store)
+    compressor = ToolResultCompressor(1)
     failed = ToolResult(tool_call_id="c", status="error", error_code="tool_timeout", error="超时")
     for result in (
         failed,
@@ -181,8 +185,8 @@ def test_failed_and_unverified_results_are_unchanged() -> None:
         original.model_copy(update={"tool_call_id": "other"}),
         original.model_copy(update={"result": _vector("payment")}),
     ):
-        assert compressor.compress(name, result) is result
-    assert compressor.compress("query_loki", original) is original
+        assert compressor.compress(name, result, store) is result
+    assert compressor.compress("query_loki", original, store) is original
 
 
 def test_parallel_results_and_repeated_call_ids_are_isolated_by_round() -> None:
@@ -201,7 +205,7 @@ def test_parallel_results_and_repeated_call_ids_are_isolated_by_round() -> None:
             return _vector(arguments["service"])
 
     tool = ParallelQuery({}, "query_prometheus")
-    registry = ToolRegistry([tool, ReadEvidence()])
+    registry = ToolRegistry([tool, ReadEvidence()], compressor=ToolResultCompressor(1))
     batch = Message(
         role="assistant",
         tool_calls=[

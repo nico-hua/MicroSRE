@@ -101,14 +101,12 @@ class ReadEvidence(Tool):
     parameters: type[BaseModel] = ReadEvidenceParams
     supports_concurrency = True
 
-    def __init__(self, store: EvidenceStore | None = None) -> None:
-        """应用级注册只提供工具定义，开始调查时再绑定当前会话的证据库。"""
-        self._store = store
-
-    def execute(self, arguments: dict[str, Any]) -> JsonValue:
+    def execute(
+        self, arguments: dict[str, Any], *, evidence_store: EvidenceStore | None = None
+    ) -> JsonValue:
         """只允许读取已生成的编号，缺失时提示核对编号，不回显输入。"""
         params = ReadEvidenceParams.model_validate(arguments)
-        entry = self._store.get(params.evidence_id) if self._store is not None else None
+        entry = evidence_store.get(params.evidence_id) if evidence_store is not None else None
         if entry is None:
             raise ToolArgumentError(hint="当前会话中没有该证据，请核对已返回的 evidence_id。")
         return evidence_page(entry, params.offset, params.limit)

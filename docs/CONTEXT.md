@@ -9,15 +9,15 @@
 
 ## 工具结果压缩
 
-单条压缩始终启用，默认阈值为 **2,048 Token**。可在当前工作目录的 `.env` 中用正整数调整。
+注册器在整批调用配对并保存完整脱敏快照后，才尝试压缩有编号的结果。应用启动时创建一个 `ToolResultCompressor`，与历史压缩器共用估算器。压缩时显式传入本次的证据库，工具结果不会在构建模型输入时再次压缩。默认阈值为 **2,048 Token**。可在当前工作目录的 `.env` 中用正整数调整。
 
 ```dotenv
 LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS=2048
 ```
 
-注释或移除该项会恢复默认阈值。Python 调用可用 `AgentConfig(tool_result_compression_threshold_tokens=4096)` 调整阈值。若工具清单不含 `read_evidence`，仍保存完整证据，单条结果保持原样。
+注释或移除该项会恢复默认阈值。独立使用注册器时可通过 `ToolRegistry(tools, compressor=ToolResultCompressor(4096))` 指定阈值。若工具清单不含 `read_evidence`，仍保存完整证据，单条结果保持原样。
 
-[ToolResultCompressor](../microsre/context/compression.py) 在本地处理单条工具消息，包含调用标识、结果和嵌套 JSON 的转义。只有原消息估算**严格大于**阈值且执行成功时才考虑替换。阈值不规定替换后的长度。处理时核对当前会话的 `evidence_id`、工具名、调用 ID 和快照内容。系统时间、MCP、`read_evidence`、终止工具、空结果、失败和未知结构保持原样。
+[ToolResultCompressor](../microsre/tools/compression.py) 在本地处理单条工具消息，包含调用标识、结果和嵌套 JSON 的转义。只有原消息估算**严格大于**阈值且执行成功时才考虑替换。阈值不规定替换后的长度。处理时核对当前会话的 `evidence_id`、工具名、调用 ID 和快照内容。系统时间、MCP、`read_evidence`、终止工具、空结果、失败和未知结构保持原样。
 
 | 数据 | 写入工具消息的内容 |
 | --- | --- |
@@ -83,7 +83,7 @@ recent_budget  = int((history_budget - summary_budget) * recent_history_ratio)
 
 ### 摘要覆盖了哪些消息
 
-[HistoryCompactor](../microsre/context/compactor.py) 用 `Session.messages` 的绝对位置记录覆盖前缀 `[0, summary_until)`，系统提示词与临时摘要均不占位。例如，用户消息后接两个各含一次工具调用的完整批次，覆盖这五条消息时 `summary_until=5`。下次从下标 5 开始，只提交旧摘要和新覆盖的历史。跨轮重复的调用 ID 不参与定位。
+[HistoryCompactor](../microsre/context/compactor.py) 按 `session.messages` 与 `new_messages` 拼接后的绝对位置记录覆盖前缀 `[0, summary_until)`，系统提示词与临时摘要均不占位。例如，用户消息后接两个各含一次工具调用的完整批次，覆盖这五条消息时 `summary_until=5`。下次从下标 5 开始，只提交旧摘要和新覆盖的历史。跨轮重复的调用 ID 不参与定位。
 
 主模型依次收到当前系统提示词、可选的 `assistant` 历史摘要、未覆盖的旧历史、当前用户原文和本次新增批次。若覆盖范围已越过当前输入，仍显式保留当前输入及紧邻的澄清批次各一次。旧澄清和对应回答可一起进入后续摘要，保留已确认的服务、时间范围与目标，程序不会把数字转换成选项文本。
 
@@ -101,12 +101,14 @@ recent_budget  = int((history_budget - summary_budget) * recent_history_ratio)
 
 ## 上下文管理器
 
-[ContextManager](../microsre/context/manager.py) 在应用装配时接收固定的 `AgentConfig`、模型客户端和估算器。服务每收到一条消息就派生一个独立的执行上下文。
+[ContextManager](../microsre/context/manager.py) 在启动时接收 `AgentConfig`、`TokenEstimator` 与 `HistoryCompactor`。共享组件不保存会话、当前问题或摘要。每次用户输入都由 [AgentRunner](../microsre/agent/runner.py) 从 `AgentRunSpec.session` 取得历史、摘要和边界，并将原始用户消息放在 `new_messages` 首位。
 
-1. `for_run(session, question, tool_names)` 深拷贝会话，保留创建时间和版本指纹，恢复摘要与证据，只追加一次用户输入。系统提示词按注册清单生成。
-2. `build(tool_definitions)` 从内部历史构建本轮输入，检查预算，返回只含 `messages` 和 `tools` 的独立快照。模型重试复制同一快照，不重复摘要或执行工具。
-3. 独立答复由 `append_assistant()` 保存。工具批次由 `append_tool_batch()` 复核顺序与标识，整批写入助手调用和工具回填。终止动作成功时只保存一份脱敏业务参数，工具消息保存短回执。
-4. `to_session()` 导出完整交互、摘要、绝对覆盖边界和全部证据。只有 `AgentLoop` 在执行成功后提交会话。下次输入恢复持久化数据并重新估算，工具判重状态和缓存不会跨请求复用。
+1. 每一轮，`build()` 依据 `max_steps` 和实际工具定义组装系统提示词。合并旧历史和增量，按传入的摘要边界构建候选输入。
+2. 输入未超过预算时直接保留摘要与边界。超出时，`HistoryCompactor.compact()` 仅使用传入的历史、工具占用、旧摘要、边界及有效证据编号，确认预算、结构和引用都有效后返回 `CompactionResult`。中间摘要只存在于函数局部。
+3. `ModelContext` 包含独立的 `messages` 和 `tools` 快照及最新的 `summary`、`summary_until`。只有前两项传给模型。Runner 将摘要及边界传入后续轮次，重试不重复构建快照。
+4. Runner 追加普通回答或完整工具调用批次。`AgentRunResult` 将增量消息、最新摘要和边界、完整证据及业务结果一起交回 Loop。会话保存前不裁剪原始历史。
+
+假设磁盘已有 5 条交互，用户输入位于下标 5，其后助手调用与工具回执分别位于 6、7。若新摘要覆盖到该批次末尾，`summary_until` 为 8。即使摘要本轮已覆盖当前输入，模型视图仍保留当前用户原文及必要的澄清选项。保存时只追加新增消息，下一次从下标 8 继续。
 
 ## 估算输入的范围
 
@@ -114,7 +116,7 @@ recent_budget  = int((history_budget - summary_budget) * recent_history_ratio)
 
 默认离线算法将连续英文字母或水平空白按每 4 个字符一组、连续数字按每 3 位一组向上取整。汉字、标点、换行等其余字符各计一。注入的估算器失效时，当前片段回退到默认算法。实际模型的分词和协议开销可能不同，估算只用于控制输入和压缩，不能用于计费。
 
-上下文只允许追加完整批次。历史未发生裁剪时复用已有前缀的估算，仅计算新增消息。工具定义变化会重新估算清单，摘要更新后按重组的模型视图重新计算。请求没有运行统计对象，HTTP 响应和会话文件均不保存估算缓存。
+Runner 为每次输入分配独立的 `EstimateCache`。按内容比较历史前缀，未发生变化时只估算新增消息。工具定义变化会重新估算清单，摘要更新后按重组的模型视图重新计算。请求没有运行统计对象，HTTP 响应和会话文件均不保存估算缓存。
 
 ## 离线核对
 

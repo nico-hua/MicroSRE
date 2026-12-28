@@ -93,7 +93,7 @@ def test_limit_bounds_active_calls_but_not_batch_size(limit: int) -> None:
             with lock:
                 active -= 1
 
-    registry = ToolRegistry([Probe(measure)], max_concurrency=limit).for_run()
+    registry = ToolRegistry([Probe(measure)], max_concurrency=limit)
     services = [str(i) for i in range(3 * limit)]
     results = registry.execute_batch(calls(*services))
     assert [item.result for item in results] == services

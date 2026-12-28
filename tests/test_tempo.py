@@ -11,7 +11,7 @@ import pytest
 from pydantic import JsonValue
 
 from microsre.agent.messages import ToolCall, ToolResult
-from microsre.tools.registry import ToolRegistry
+from microsre.tools.registry import ToolRegistry, ToolRunState
 from microsre.tools.tempo.client import TempoClient
 from microsre.tools.tempo.tools import GetTrace, SearchTraces
 
@@ -67,6 +67,7 @@ def success(call: ToolCall, payload: object) -> dict[str, Any]:
 
 def test_search_window_and_deduplication() -> None:
     """相对窗口执行时取值，默认参数和显式等价参数跨轮判重。"""
+    state = ToolRunState()
     send = Mock(side_effect=[httpx.Response(200, json={"traces": []}) for _ in range(3)])
     clock = Mock(side_effect=[_NOW + timedelta(seconds=i) for i in range(3)])
     with TempoClient(_URL, transport=httpx.MockTransport(send)) as client:
@@ -74,7 +75,7 @@ def test_search_window_and_deduplication() -> None:
         registry.get_definitions()
         clock.assert_not_called()
         for i in range(3):
-            result = registry.execute(search()).result
+            result = registry.execute(search(), state=state).result
             assert isinstance(result, dict) and not result["truncated"] and result["count"] == 0
             assert result["start"] == f"2025-12-31T23:55:0{i}Z"
             assert result["end"] == f"2026-01-01T00:00:0{i}Z"
@@ -86,7 +87,10 @@ def test_search_window_and_deduplication() -> None:
                 "end": str(1767225600 + i),
                 "limit": "11",
             }
-        assert registry.execute(search(window_minutes=5, limit=10)).error_code == "duplicate_call"
+        assert (
+            registry.execute(search(window_minutes=5, limit=10), state=state).error_code
+            == "duplicate_call"
+        )
         assert send.call_count == clock.call_count == 3
 
 
@@ -413,14 +417,15 @@ def test_direct_tools_and_fractional_second() -> None:
 
 def test_trace_id_normalized_before_repeat_detection() -> None:
     """相同 ID 的大小写不改变判重结果，空批次不同于 HTTP 404。"""
+    state = ToolRunState()
     send = Mock(side_effect=lambda _: httpx.Response(200, json={"batches": []}))
     with TempoClient(_URL, transport=httpx.MockTransport(send)) as client:
         registry = ToolRegistry([GetTrace(client)])
         for _ in range(3):
-            result = registry.execute(detail()).result
+            result = registry.execute(detail(), state=state).result
             assert isinstance(result, dict) and result["found"] and result["partial"]
             assert not result["truncated"] and result["count"] == 0
-        assert registry.execute(detail(_TRACE.upper())).error_code == "duplicate_call"
+        assert registry.execute(detail(_TRACE.upper()), state=state).error_code == "duplicate_call"
         assert send.call_count == 3
 
 

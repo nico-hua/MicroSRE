@@ -1,12 +1,13 @@
 """统一管理工具注册、定义查询与同步执行。"""
 
 import json
+import logging
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import partial
 from itertools import groupby
 from threading import Event
@@ -16,6 +17,7 @@ from jsonschema.protocols import Validator
 from pydantic import BaseModel, JsonValue, ValidationError
 
 from microsre.agent.messages import TerminalAction, ToolCall, ToolErrorCode, ToolResult
+from microsre.context.budget import DEFAULT_TOOL_RESULT_THRESHOLD_TOKENS
 from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.base import (
     DEFAULT_MAX_CONCURRENCY,
@@ -30,6 +32,7 @@ from microsre.tools.base import (
 from microsre.tools.builtin import TERMINAL_TOOL_TYPES, builtin_factories
 from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.builtin.submit_report import SubmitReport
+from microsre.tools.compression import ToolResultCompressor
 from microsre.tools.schema import compile_schema
 
 
@@ -52,6 +55,24 @@ class RegisteredTool:
         return deepcopy(self._definition)
 
 
+@dataclass(slots=True, repr=False)
+class ToolRunState:
+    """每次输入持有独立的判重状态和从会话恢复的证据，跨决策轮次复用。"""
+
+    evidence_store: EvidenceStore = field(default_factory=EvidenceStore)
+    last_signature: tuple[str, str] | None = None
+    consecutive_count: int = 0
+
+    def is_duplicate(self, name: str, normalized_json: str) -> bool:
+        """按模型请求顺序判重，拒绝第四次及以后连续重复的请求。"""
+        signature = (name, normalized_json)
+        if signature != self.last_signature:
+            self.last_signature = signature
+            self.consecutive_count = 0
+        self.consecutive_count += 1
+        return self.consecutive_count > 3
+
+
 @dataclass(slots=True)
 class _PreparedCall:
     """一项已通过校验和判重的请求，与原始请求位置绑定。"""
@@ -60,6 +81,7 @@ class _PreparedCall:
     call: ToolCall
     entry: RegisteredTool
     arguments: dict[str, Any]
+    invoke: Callable[[dict[str, Any]], JsonValue]
 
 
 class ToolRegistry:
@@ -71,16 +93,19 @@ class ToolRegistry:
         *,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         clock: Callable[[], float] = time.monotonic,
+        compressor: ToolResultCompressor | None = None,
     ) -> None:
         """默认注册全部内置工具。显式传入的工具序列作为完整清单，空序列保持为空。"""
         if type(max_concurrency) is not int or max_concurrency < 1:
             raise ValueError("max_concurrency 必须是正整数")
-        self.evidence_store: EvidenceStore | None = None
+        self._compressor = (
+            compressor
+            if compressor is not None
+            else ToolResultCompressor(DEFAULT_TOOL_RESULT_THRESHOLD_TOKENS)
+        )
         self._max_concurrency = max_concurrency
         self._entries: dict[str, RegisteredTool] = {}
         self._clock = clock
-        self._last_signature: tuple[str, str] | None = None
-        self._consecutive_count = 0
         if tools is None:
             tools = (factory() for factory in builtin_factories().values())
         for tool in tools:
@@ -90,29 +115,6 @@ class ToolRegistry:
     def max_concurrency(self) -> int:
         """返回同一批次允许同时执行的工具数量上限。"""
         return self._max_concurrency
-
-    def for_run(
-        self,
-        *,
-        clock: Callable[[], float] | None = None,
-        evidence_store: EvidenceStore | None = None,
-    ) -> "ToolRegistry":
-        """保持已注册工具及顺序不变，只隔离本次执行状态并绑定会话证据。"""
-        registry = ToolRegistry(
-            (),
-            max_concurrency=self.max_concurrency,
-            clock=self._clock if clock is None else clock,
-        )
-        registry._entries = self._entries.copy()
-        registry.evidence_store = evidence_store if evidence_store is not None else EvidenceStore()
-        # 只替换会话工具的实例，保留显式注册顺序和已校验的定义缓存。
-        for tool_type in (ReadEvidence, SubmitReport):
-            registered = registry.get(tool_type.name)
-            if registered is not None and type(registered.tool) is tool_type:
-                registry._entries[tool_type.name] = replace(
-                    registered, tool=tool_type(registry.evidence_store)
-                )
-        return registry
 
     def register(self, tool: Tool) -> None:
         """校验名称、超时和参数定义，全部成功后才写入记录。"""
@@ -167,11 +169,13 @@ class ToolRegistry:
                 return cast(TerminalAction, call.name)
         return None
 
-    def execute(self, call: ToolCall) -> ToolResult:
+    def execute(self, call: ToolCall, *, state: ToolRunState | None = None) -> ToolResult:
         """单个请求和批量请求使用相同的校验、判重和执行路径。"""
-        return self.execute_batch([call])[0]
+        return self.execute_batch([call], state=state)[0]
 
-    def execute_for_step(self, calls: Sequence[ToolCall], *, round_number: int) -> list[ToolResult]:
+    def execute_for_step(
+        self, calls: Sequence[ToolCall], *, round_number: int, state: ToolRunState
+    ) -> list[ToolResult]:
         """执行本轮请求，整批配对通过后按请求顺序为可取证的成功结果编号。"""
         if type(round_number) is not int or round_number < 1:
             raise ValueError("round_number 必须为正整数")
@@ -179,26 +183,42 @@ class ToolRegistry:
         if len(set(call_ids)) != len(call_ids):
             raise ValueError("同一轮的工具调用标识不能重复")
 
-        results = self.execute_batch(calls)
+        results = self.execute_batch(calls, state=state)
         # 一次核对数量、顺序和标识，防止批次末尾错配却已保存了前几条证据。
         if [result.tool_call_id for result in results] != call_ids:
             raise ValueError("工具结果与本轮请求不匹配")
-        if self.evidence_store is None:
-            return results
+        store = state.evidence_store
 
         for call, result in zip(calls, results, strict=True):
             entry = self.get(call.name)
             if result.status == "success" and entry is not None and entry.provides_evidence:
-                result.evidence_id = self.evidence_store.save(
+                result.evidence_id = store.save(
                     tool_name=call.name,
                     tool_call_id=call.tool_call_id,
                     round_number=round_number,
                     result=result.result,
                 )
+
+        # 整批完整证据已落入当前证据库，只有可信的读取工具可用时才允许省略记录。
+        reader = self.get(ReadEvidence.name)
+        if reader is None or type(reader.tool) is not ReadEvidence:
+            return results
+        for index, (call, result) in enumerate(zip(calls, results, strict=True)):
+            if not result.evidence_id:
+                continue
+            try:
+                results[index] = self._compressor.compress(call.name, result, store)
+            except Exception:
+                # 压缩只是优化。保留原结果，不把异常正文、参数或证据写入日志。
+                logging.getLogger(__name__).warning("工具结果压缩失败，保留原结果。")
         return results
 
-    def execute_batch(self, calls: Sequence[ToolCall]) -> list[ToolResult]:
-        """先按请求顺序准备整批，再有界执行，最终按原始索引汇总。"""
+    def execute_batch(
+        self, calls: Sequence[ToolCall], *, state: ToolRunState | None = None
+    ) -> list[ToolResult]:
+        """按请求顺序校验和判重，再有界执行。独立调用未提供状态时仅在批内判重。"""
+        if state is None:
+            state = ToolRunState()
         results: dict[int, ToolResult] = {}
         pending: list[_PreparedCall] = []
         # 先检查整批，避免拒绝终止动作前已经执行了查询或改变了连续判重状态。
@@ -209,7 +229,7 @@ class ToolRegistry:
             ]
         for index, call in enumerate(calls):
             try:
-                item = self._prepare(index, call)
+                item = self._prepare(index, call, state)
             except Exception as exc:
                 # 校验器自身出错也要隔离，且不能将原始参数或异常文本交给模型。
                 results[index] = _execution_error(call, exc)
@@ -229,7 +249,9 @@ class ToolRegistry:
                     results[job.index] = self._execute_prepared(job)
         return [results[index] for index in range(len(calls))]
 
-    def _prepare(self, index: int, call: ToolCall) -> _PreparedCall | ToolResult:
+    def _prepare(
+        self, index: int, call: ToolCall, state: ToolRunState
+    ) -> _PreparedCall | ToolResult:
         """按注册时的约束校验参数，对实际要执行的内容判重。"""
         entry = self.get(call.name)
         if entry is None:
@@ -274,19 +296,19 @@ class ToolRegistry:
             signature = json.dumps(normalized, sort_keys=True, allow_nan=False)
         except ValueError:
             return _failure(call, "invalid_arguments", "工具参数无法编码为有效 JSON")
-        if not entry.terminal and self._is_duplicate(call.name, signature):
+        if not entry.terminal and state.is_duplicate(call.name, signature):
             return _failure(call, "duplicate_call", "相同工具和参数已连续执行三次，请调整查询条件")
 
-        return _PreparedCall(index, call, entry, arguments)
-
-    def _is_duplicate(self, name: str, normalized_json: str) -> bool:
-        """按键排序后判重，拒绝第四次及以后连续重复的请求。"""
-        signature = (name, normalized_json)
-        if signature != self._last_signature:
-            self._last_signature = signature
-            self._consecutive_count = 0
-        self._consecutive_count += 1
-        return self._consecutive_count > 3
+        tool = entry.tool
+        invoke: Callable[[dict[str, Any]], JsonValue]
+        # 只给两个本地实现注入证据库，工具名、外部 Schema 或自声明属性都不能取得它。
+        if type(tool) is ReadEvidence or type(tool) is SubmitReport:
+            invoke = partial(tool.execute, evidence_store=state.evidence_store)
+        elif isinstance(tool, TimeoutAwareTool):
+            invoke = partial(tool.execute_with_timeout, timeout_seconds=entry.timeout_seconds)
+        else:
+            invoke = tool.execute
+        return _PreparedCall(index, call, entry, arguments, invoke)
 
     def _execute_parallel(self, jobs: list[_PreparedCall], results: dict[int, ToolResult]) -> None:
         """仅提交可立即执行的队首，任一任务完成后即可补位。"""
@@ -340,17 +362,10 @@ class ToolRegistry:
 
     def _invoke(self, job: _PreparedCall) -> JsonValue:
         """仅计量工具执行阶段，达到注册时限后丢弃迟到的结果。"""
-        tool = job.entry.tool
         timeout = job.entry.timeout_seconds
-        invoke: Callable[[dict[str, Any]], JsonValue]
-        if isinstance(tool, TimeoutAwareTool):
-            invoke = partial(tool.execute_with_timeout, timeout_seconds=timeout)
-        else:
-            invoke = tool.execute
-
         started = self._clock()
         try:
-            output = invoke(job.arguments)
+            output = job.invoke(job.arguments)
         except Exception as exc:
             # 超过时限才报告的普通 I/O 故障也按超时处理。
             if self._clock() - started >= timeout:

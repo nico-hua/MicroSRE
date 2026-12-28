@@ -5,13 +5,15 @@ from unittest.mock import patch
 import pytest
 from pydantic import Field, RootModel
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
+from microsre.agent.runner import AgentRunner
 from microsre.config import AgentConfig
+from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.base import DEFAULT_TOOL_TIMEOUT_SECONDS, describe_tool
 from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.builtin.reply_to_user import ReplyToUser
-from microsre.tools.registry import RegisteredTool, ToolRegistry
+from microsre.tools.compression import ToolResultCompressor
+from microsre.tools.registry import RegisteredTool, ToolRegistry, ToolRunState
 from tests.fakes import (
     BUILTIN_NAMES,
     FakeClock,
@@ -31,45 +33,60 @@ def test_empty_registry_and_unknown_lookup() -> None:
     assert registry.get_definitions() == []
 
 
-def test_builtin_reader_preserves_position_and_rebinds_only_its_store() -> None:
-    """清单可先注册读取工具，派生会话时保留位置，不向其他执行泄露快照。"""
-    base = ToolRegistry([ReadEvidence(), ReplyToUser()])
-    first = base.for_run()
-    second = first.for_run()
-    assert first.list_names() == second.list_names() == ["read_evidence", "reply_to_user"]
-    assert first.get_definitions() == second.get_definitions() == base.get_definitions()
-    assert not first.get("read_evidence").terminal
-    assert first.evidence_store is not None and base.evidence_store is None
+def test_reader_and_report_share_only_the_supplied_store() -> None:
+    """同一读证据和报告工具交替处理两组状态，记录、定义与注册顺序不变。"""
+    registry = ToolRegistry()
+    entries = [registry.get(name) for name in BUILTIN_NAMES]
+    definitions = registry.get_definitions()
+    first, second = ToolRunState(), ToolRunState()
     eid = first.evidence_store.save(
         tool_name="query_loki", tool_call_id="logs", round_number=1, result={"data": ["A"]}
     )
-    call = ToolCall(name="read_evidence", tool_call_id="read", arguments={"evidence_id": eid})
-    assert first.execute(call).result["data"] == ["A"]
-    assert second.execute(call).error_code == base.execute(call).error_code == "invalid_arguments"
-    alias = ReadEvidence(first.evidence_store)
+    read = ToolCall(name="read_evidence", tool_call_id="read", arguments={"evidence_id": eid})
+    report = ToolCall(
+        name="submit_report",
+        tool_call_id="report",
+        arguments={
+            "assessment": "anomaly_detected",
+            "summary": "异常",
+            "affected_services": [],
+            "findings": [{"description": "异常", "evidence_ids": [eid]}],
+            "hypotheses": [],
+            "propagation": [],
+            "pending_checks": [],
+            "recommendations": [],
+        },
+    )
+    assert registry.execute(read, state=first).result["data"] == ["A"]
+    assert registry.execute(report, state=second).error_code == "invalid_arguments"
+    assert registry.execute(read, state=second).error_code == "invalid_arguments"
+    assert registry.execute(report, state=first).status == "success"
+    second.evidence_store.save(
+        tool_name="query_loki", tool_call_id="x", round_number=1, result=["B"]
+    )
+    assert registry.execute(read, state=second).result["data"] == ["B"]
+    assert registry.execute(read, state=first).result["data"] == ["A"]
+    assert registry.list_names() == BUILTIN_NAMES and registry.get_definitions() == definitions
+    assert all(
+        registry.get(name) is entry for name, entry in zip(BUILTIN_NAMES, entries, strict=True)
+    )
+    alias = ReadEvidence()
     alias.name = "other_reader"
     with pytest.raises(ValueError, match="不能更改注册名称"):
         ToolRegistry([alias])
 
 
-def test_terminal_registration_is_local_to_one_investigation() -> None:
-    """默认清单在派生调查时保留原顺序，报告必须绑定新库，自定义清单按实际注册项执行。"""
+def test_terminal_registration_is_local_and_metadata_is_private() -> None:
+    """默认清单保留终止标志，模型和外部工具只能看到参数定义。"""
     base = ToolRegistry()
-    first = base.for_run()
-    second = first.for_run()
-    custom = ToolRegistry([ReadEvidence()]).for_run()
+    custom = ToolRegistry([ReadEvidence()])
     assert base.list_names() == BUILTIN_NAMES
-    assert first.list_names() == second.list_names() == BUILTIN_NAMES
     assert custom.list_names() == ["read_evidence"] and not custom.get("read_evidence").terminal
-    assert first.evidence_store is not None and second.evidence_store is not None
-    assert first.evidence_store is not second.evidence_store
     for name in ("submit_report", "ask_user", "reply_to_user"):
-        old, new = first.get(name), second.get(name)
-        assert old and new
-        if name == "submit_report":
-            assert old.tool is not new.tool
-        assert old.terminal and new.terminal and not new.provides_evidence
-        assert new.definition == old.definition and "terminal" not in new.definition
+        entry = base.get(name)
+        assert entry and entry.terminal and not entry.provides_evidence
+        assert "terminal" not in entry.definition
+    assert "evidence_store" not in str(base.get_definitions())
 
 
 @pytest.mark.parametrize("name", ["submit_report", "ask_user", "reply_to_user"])
@@ -103,16 +120,17 @@ def test_ordinary_tool_cannot_claim_a_terminal_action(name: str) -> None:
 def test_rejected_batch_cannot_consume_a_duplicate_slot_or_save_evidence() -> None:
     """非法批次不触碰普通工具的参数校验、执行和连续判重状态。"""
     tool = FakeTool({"order": "OK"})
-    registry = ToolRegistry([tool, ReplyToUser()]).for_run()
+    registry = ToolRegistry([tool, ReplyToUser()])
+    state = ToolRunState()
     query = ToolCall(tool_call_id="q", name=tool.name, arguments={"service": "order"})
     end = ToolCall(tool_call_id="end", name="reply_to_user", arguments={"message": "完成"})
     with patch.object(registry, "_prepare", side_effect=AssertionError) as prepare:
-        batch = registry.execute_for_step([query, end], round_number=1)
+        batch = registry.execute_for_step([query, end], round_number=1, state=state)
         prepare.assert_not_called()
     assert [result.error_code for result in batch] == ["invalid_arguments"] * 2
-    assert registry.evidence_store is not None and registry.evidence_store.ids() == set()
+    assert state.evidence_store is not None and state.evidence_store.ids() == set()
     assert not tool.calls
-    assert [registry.execute(query).error_code for _ in range(4)] == [
+    assert [registry.execute(query, state=state).error_code for _ in range(4)] == [
         None,
         None,
         None,
@@ -134,24 +152,25 @@ def test_step_records_only_eligible_results_in_the_given_round(enabled: bool) ->
     source = FakeTool({"order": "OK", "payment": TimeoutError()})
     source.provides_evidence = enabled
     other = FakeTool({"order": "ignored"}, name="other")
-    registry = ToolRegistry([source, other]).for_run()
+    registry = ToolRegistry([source, other])
+    state = ToolRunState()
     calls = [
         ToolCall(tool_call_id="a", name=source.name, arguments={"service": "order"}),
         ToolCall(tool_call_id="b", name=source.name, arguments={"service": "payment"}),
         ToolCall(tool_call_id="c", name=other.name, arguments={"service": "order"}),
     ]
     assert registry.execute_batch(calls[:1])[0].evidence_id is None
-    first = registry.execute_for_step(calls, round_number=2)
-    last = registry.execute_for_step(calls[:1], round_number=3)
+    first = registry.execute_for_step(calls, round_number=2, state=state)
+    last = registry.execute_for_step(calls[:1], round_number=3, state=state)
     assert [item.tool_call_id for item in first] == ["a", "b", "c"]
     assert [item.error_code for item in first] == [None, "tool_timeout", None]
     ids = [item.evidence_id for item in first + last]
     if enabled:
         assert ids == ["E001", None, None, "E002"]
-        assert registry.evidence_store is not None
-        assert [row["round_number"] for row in registry.evidence_store.index()] == [2, 3]
+        assert state.evidence_store is not None
+        assert [row["round_number"] for row in state.evidence_store.index()] == [2, 3]
     else:
-        assert ids == [None] * 4 and registry.evidence_store.index() == []
+        assert ids == [None] * 4 and state.evidence_store.index() == []
 
 
 @pytest.mark.parametrize("ids", [("a",), ("a", "b", "c"), ("b", "a"), ("a", "a")])
@@ -159,25 +178,27 @@ def test_step_checks_entire_batch_before_saving(ids: tuple[str, ...]) -> None:
     """结果数量或配对异常时，即使首条匹配也不能先写入证据。"""
     tool = FakeTool({})
     tool.provides_evidence = True
-    registry = ToolRegistry([tool]).for_run()
+    registry = ToolRegistry([tool])
+    state = ToolRunState()
     calls = [ToolCall(tool_call_id=i, name=tool.name) for i in ("a", "b")]
     replies = [ToolResult(tool_call_id=i, status="success", result="OK") for i in ids]
     with patch.object(registry, "execute_batch", return_value=replies) as batch:
         with pytest.raises(ValueError, match="不匹配"):
-            registry.execute_for_step(calls, round_number=1)
-        batch.assert_called_once_with(calls)
-    assert registry.evidence_store is not None and registry.evidence_store.index() == []
+            registry.execute_for_step(calls, round_number=1, state=state)
+        batch.assert_called_once_with(calls, state=state)
+    assert state.evidence_store is not None and state.evidence_store.index() == []
     assert all(reply.evidence_id is None for reply in replies)
 
 
 def test_invalid_step_metadata_is_rejected_before_execution() -> None:
     """无效轮次和同批重复标识不能触发外部查询。"""
-    registry = ToolRegistry().for_run()
+    registry = ToolRegistry()
+    state = ToolRunState()
     call = ToolCall(tool_call_id="a", name="lookup")
     with pytest.raises(ValueError, match="round_number"):
-        registry.execute_for_step([call], round_number=0)
+        registry.execute_for_step([call], round_number=0, state=state)
     with pytest.raises(ValueError, match="重复"):
-        registry.execute_for_step([call, call], round_number=1)
+        registry.execute_for_step([call, call], round_number=1, state=state)
 
 
 def test_register_keeps_instance_and_separates_execution_metadata() -> None:
@@ -336,19 +357,21 @@ def test_injected_registry_reuses_definitions_and_isolates_each_run() -> None:
             config=AgentConfig(max_steps=1),
         )
         first = agent.run("第一次")
+        first_history = saved_messages()
         agent.clear_session()
         second = agent.run("第二次")
         build.assert_called_once()
     assert len(tool.calls) == 6
-    for result in (first, second):
-        feedback = [m.tool_result for m in saved_messages() if m.tool_result]
+    assert first.stop_reason == second.stop_reason == "max_steps"
+    for history in (first_history, saved_messages()):
+        feedback = [m.tool_result for m in history if m.tool_result]
         assert [item.tool_call_id for item in feedback] == ["0", "1", "2", "3"]
         assert [item.error_code for item in feedback] == [None, None, None, "duplicate_call"]
-    assert llm.tools[0] == llm.tools[1] == registry.for_run().get_definitions()
+    assert llm.tools[0] == llm.tools[1] == registry.get_definitions()
 
 
-def test_run_clocks_and_statistics_do_not_overwrite_one_another() -> None:
-    """从同一注册器创建两个调查，交错执行时只有第一个时钟走到超时。"""
+def test_clocks_are_fixed_at_registry_construction() -> None:
+    """注册时注入固定时钟。交错执行两组工具时只有第一个时钟走到超时。"""
     first_clock, second_clock = FakeClock(), FakeClock()
 
     class SlowLog(FakeTool):
@@ -359,22 +382,22 @@ def test_run_clocks_and_statistics_do_not_overwrite_one_another() -> None:
             first_clock.sleep(30)
             return "OK"
 
-    registry = ToolRegistry([SlowLog({})])
-    first = registry.for_run(clock=first_clock)
-    second = registry.for_run(clock=second_clock)
+    tool = SlowLog({})
+    first = ToolRegistry([tool], clock=first_clock)
+    second = ToolRegistry([tool], clock=second_clock)
     call = ToolCall(tool_call_id="a", name="fake_logs", arguments={"service": "order"})
     assert first.execute(call).error_code == "tool_timeout"
     assert second.execute(call).result == "OK"
     assert first.execute(call).error_code == "tool_timeout"
 
 
-def test_loop_requires_preconfigured_registry() -> None:
+def test_runner_requires_preconfigured_registry() -> None:
     """只接收预先装配的注册器，不能省略或用原来的列表代替。"""
     model = FakeLLM()
     with pytest.raises(TypeError, match="registry"):
-        AgentLoop(llm=model)
+        AgentRunner(llm=model)
     with pytest.raises(TypeError, match="tools"):
-        AgentLoop(llm=model, tools=[])
+        AgentRunner(llm=model, tools=[])
     assert not model.histories
 
 
@@ -389,4 +412,71 @@ def test_run_reuses_preconfigured_registry_without_registering_tools() -> None:
             config=AgentConfig(),
         ).run("调查")
     assert model.tools == [registry.get_definitions()]
-    assert registry.evidence_store is None
+    assert not hasattr(registry, "evidence_store")
+
+
+@pytest.mark.parametrize("reader,broken", [(False, False), (True, False), (True, True)])
+def test_step_saves_whole_batch_before_optional_compression(reader: bool, broken: bool) -> None:
+    """先收齐整批快照。缺少回读工具或压缩器失败时，历史仍可使用原始结果。"""
+    rows = [f"service_latency_{i}" for i in range(50)]
+    payload = {"source": "prometheus", "metrics": rows, "count": len(rows), "truncated": True}
+    source = FakeTool({"order": payload, "payment": payload}, name="list_metrics")
+    source.provides_evidence = True
+    state = ToolRunState()
+    compressor = ToolResultCompressor(1)
+    original = compressor.compress
+
+    def compress(name: str, result: ToolResult, store: EvidenceStore) -> ToolResult:
+        """压缩首条时第二条记录也必须已经入库。"""
+        assert store is state.evidence_store
+        assert store.ids() == {"E001", "E002"}
+        if broken:
+            raise RuntimeError("private-marker")
+        return original(name, result, store)
+
+    registry = ToolRegistry([source, ReadEvidence()] if reader else [source], compressor=compressor)
+    calls = [
+        ToolCall(name=source.name, tool_call_id=service, arguments={"service": service})
+        for service in ("order", "payment")
+    ]
+    with patch.object(compressor, "compress", side_effect=compress) as invoke:
+        results = registry.execute_for_step(calls, round_number=2, state=state)
+        assert invoke.call_count == (2 if reader else 0)
+    assert [r.evidence_id for r in results] == ["E001", "E002"]
+    for result in results:
+        assert state.evidence_store.get(result.evidence_id).result == payload
+        if reader and not broken:
+            assert result.result["compressed"] and result.result["truncated"]
+            assert result.result["shown_count"] < len(rows)
+        else:
+            assert result.result == payload
+    assert (
+        registry.execute_for_step(
+            [ToolCall(name="missing", tool_call_id="x")], round_number=3, state=state
+        )[0].error_code
+        == "unknown_tool"
+    )
+    assert len(state.evidence_store.index()) == 2
+
+
+def test_external_tool_cannot_request_evidence_store() -> None:
+    """伪造受信名称、属性或调用参数均不能获得证据库或终止权限。"""
+
+    class Impostor(FakeTool):
+        """即使自称支持注入，仍按普通工具调用。"""
+
+        def execute_with_evidence(self, arguments: dict, *, evidence_store: EvidenceStore) -> str:
+            """该方法不允许被注册器调用。"""
+            raise AssertionError("越权执行")
+
+    tool = Impostor({"order": "ok"}, name="submit_report")
+    registry = ToolRegistry([tool])
+    state = ToolRunState()
+    state.evidence_store.save(
+        tool_name="query_loki", tool_call_id="q", round_number=1, result="private-marker"
+    )
+    call = ToolCall(name=tool.name, tool_call_id="x", arguments={"service": "order"})
+    forged = call.model_copy(update={"arguments": {"service": "order", "evidence_store": "E001"}})
+    assert registry.execute(call, state=state).result == "ok"
+    assert registry.execute(forged, state=state).error_code == "invalid_arguments"
+    assert registry.terminal_action([call]) is None and len(tool.calls) == 1

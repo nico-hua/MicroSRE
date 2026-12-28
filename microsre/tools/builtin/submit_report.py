@@ -19,14 +19,12 @@ class SubmitReport(Tool):
     )
     parameters: type[BaseModel] = DiagnosisReport
 
-    def __init__(self, store: EvidenceStore | None = None) -> None:
-        """应用级工具仅提供定义，进入调查时绑定当前会话证据库。"""
-        self._store = store
-
-    def execute(self, arguments: dict[str, Any]) -> JsonValue:
+    def execute(
+        self, arguments: dict[str, Any], *, evidence_store: EvidenceStore | None = None
+    ) -> JsonValue:
         """返回报告对象，引用无效时只给出固定提示，不传递原始异常内容。"""
         report = DiagnosisReport.model_validate(arguments)
-        available = self._store.ids() if self._store is not None else set()
+        available = evidence_store.ids() if evidence_store is not None else set()
         try:
             report.validate_references(available)
         except ValueError as exc:

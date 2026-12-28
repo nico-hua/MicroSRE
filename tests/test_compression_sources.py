@@ -3,9 +3,9 @@
 from typing import Any
 
 from microsre.agent.messages import ToolResult
-from microsre.context.compression import ToolResultCompressor
 from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.builtin.read_evidence import ReadEvidence
+from microsre.tools.compression import ToolResultCompressor
 
 START = "2026-01-01T00:00:00Z"
 END = "2026-01-01T00:01:00Z"
@@ -21,9 +21,9 @@ def _selected(
     store = EvidenceStore()
     eid = store.save(tool_name=name, tool_call_id="call", round_number=1, result=payload)
     original = ToolResult(tool_call_id="call", status="success", evidence_id=eid, result=payload)
-    compressor = ToolResultCompressor(threshold_tokens=1, evidence_store=store)
-    reply = compressor.compress(name, original)
-    assert reply == compressor.compress(name, original)
+    compressor = ToolResultCompressor(threshold_tokens=1)
+    reply = compressor.compress(name, original, store)
+    assert reply == compressor.compress(name, original, store)
     assert (reply.tool_call_id, reply.status, reply.evidence_id) == ("call", "success", eid)
     result = reply.result
     assert isinstance(result, dict) and result["compressed"] is True
@@ -36,9 +36,9 @@ def _selected(
     assert result["omitted_count"] == len(rows) - len(shown)
     assert shown == [rows[i] | {"offset": i} for i in offsets]
     assert original.result == store.get(eid).result == payload
-    reader = ReadEvidence(store)
+    reader = ReadEvidence()
     for i in set(range(len(rows))) - set(offsets):
-        page = reader.execute({"evidence_id": eid, "offset": i, "limit": 1})
+        page = reader.execute({"evidence_id": eid, "offset": i, "limit": 1}, evidence_store=store)
         assert page["data"] == [rows[i]] and page["page_truncated"] is False
     return set(offsets)
 

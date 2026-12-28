@@ -17,24 +17,39 @@
 flowchart TD
     CLI["start"] --> Config["load_config → AppConfig"]
     Config --> App["Application.open"]
-    App --> LLM["OpenAICompatibleClient"]
-    App --> Tools["load_tool_registry(settings)"]
+    App --> LLM["LLMClient"]
     App --> Session["SessionManager"]
-    App --> Factory["ContextManager 固定依赖"]
-    App --> Server["Uvicorn + FastAPI"]
-    Server --> Lock{"会话锁可用？"}
-    Lock -->|否| Conflict["409"]
-    Lock -->|发送| Loop["AgentLoop.run"]
-    Lock -->|清空| Clear["AgentLoop.clear_session"]
-    Clear --> Session
+    App --> Estimator["TokenEstimator"]
+    App --> Compactor["HistoryCompactor"]
+    App --> Compressor["ToolResultCompressor"]
+    App --> Tools["load_tool_registry → ToolRegistry"]
+    App --> Context["ContextManager"]
+    App --> Runner["AgentRunner"]
+    App --> Loop["AgentLoop"]
+    App --> API["FastAPI + Uvicorn"]
+    API --> Loop
     Loop --> Session
-    Loop --> Factory
-    Loop --> Tools
-    Loop --> Runner["AgentRunner"]
+    Loop --> Runner
     Runner --> LLM
+    Runner --> Context
+    Runner --> Tools
+    Tools --> Compressor
+    Context --> Compactor
+    Context --> Estimator
+    Compactor --> LLM
+    Compactor --> Estimator
+    Compressor --> Estimator
 ```
 
-同步路由在工作线程中持有同一把非阻塞锁，覆盖会话加载、调查及提交，或整个清空操作。调用方取消等待不能提前释放仍在使用的会话。错误通过固定文案映射，输入校验错误不回显原文。接口不暴露内部消息或工具结果。
+### 组件生命周期
+
+| 范围 | 对象 | 管理方式 |
+| --- | --- | --- |
+| 服务启动到关闭 | 配置、模型与数据源客户端、MCP 连接、工具实例和定义、注册器、估算器、两个压缩器、上下文管理器、Runner、Loop 和会话存储 | `Application` 一次装配，运行期间复用。组件不记录当前请求的会话、证据或判重状态 |
+| 每次用户输入 | `AgentRunSpec`、加载的 `Session`、新增消息、`ToolRunState`、`EvidenceStore`、摘要及边界、`EstimateCache`、`AgentRunResult` | 函数局部变量。仅正常完成的交互、摘要和证据写回默认会话 |
+| 每次主模型决策 | `ModelContext` | 独立的消息和工具定义快照，附带最新摘要与边界。重试复用同一轮输入，不重放工具 |
+
+同步路由在工作线程中持有非阻塞互斥锁，覆盖加载、执行和保存，清空会话也使用同一把锁。并发冲突返回 409。请求方取消等待不会提前释放正在使用的会话。服务通过固定错误文案保护用户输入与内部信息。
 
 ## 工具加载与连接生命周期
 
@@ -109,23 +124,23 @@ MCP（模型上下文协议）默认禁用，没有启用的服务时加载器�
 
 ## 工具注册与调查状态
 
-直接创建 [ToolRegistry()](../microsre/tools/registry.py) 默认注册全部内置工具。`ToolRegistry([tool])` 只注册指定工具，`ToolRegistry([])` 用于纯文本问答。`AgentLoop` 只接受已装配的注册器，调用 `for_run()` 时保留原有清单和顺序。
+直接创建 [ToolRegistry()](../microsre/tools/registry.py) 默认注册全部内置工具。`ToolRegistry([tool])` 只注册指定工具，`ToolRegistry([])` 用于纯文本问答。`Application` 在启动时装配好注册器并注入 `AgentRunner`。每次输入都复用同一份注册记录、校验器及工具实例。
 
 | 操作 | 行为 |
 | --- | --- |
 | `ToolRegistry(tools, max_concurrency=4)`、`register(tool)` | 批量初始化和单个注册共用同一路径。名称须唯一且匹配 `[A-Za-z0-9_-]{1,64}`。超时与参数 Schema 校验全部通过后才写入字典。 |
 | `list_names()` | 按注册顺序返回新的名称列表。 |
 | `get(name)` | 返回原工具的注册记录，名称未知时返回 `None`。 |
-| `for_run(evidence_store=…)` | 保留并发上限与工具时钟，复用普通工具和定义缓存，隔离判重状态。将已选的 `read_evidence` 和 `submit_report` 绑定到当前会话的证据库。 |
+| `ToolRunState(evidence_store=…)` | Runner 每次执行时创建一次，保存本次连续调用签名、次数和证据库，跨轮复用。 |
 | `get_definitions()` | 按注册顺序返回仅含名称、描述及参数 Schema 的定义副本。 |
 | `terminal_action(calls)` | 按本地注册标记检查整批是否含终止工具。只有三个受信实现能获得标记，其他工具的名称、描述和返回内容都不能触发终止。 |
-| `execute_for_step(calls, *, round_number)` | 调查入口。调用 `execute_batch()`，核对整批结果，按需为符合条件的成功查询保存证据。 |
-| `execute_batch(calls) -> list[ToolResult]` | 处理一轮的全部请求。结果与输入等长、同序，成功和失败都保留原 `tool_call_id`。 |
+| `execute_for_step(calls, *, round_number, state)` | 调查入口。调用 `execute_batch()`，核对整批结果，按序保存完整证据，再尝试精简可回读结果。 |
+| `execute_batch(calls, *, state=None)` | 处理一轮的全部请求。结果与输入等长、同序，成功和失败都保留原 `tool_call_id`。 |
 
 
 ### 批量执行与证据
 
-- `for_run(evidence_store=...)` 复用注册记录及参数校验器。新建的判重状态仅在本次输入内有效。已启用的 `read_evidence` 与 `submit_report` 绑定同一个会话证据库。
+- `execute()` 和 `execute_batch()` 不直接编号。单独调用时可显式传入同一个 `state` 延续判重，省略时仅在此次调用内有效。仅对受信的 `ReadEvidence` 和 `SubmitReport` 本地实现传入 `state.evidence_store`，普通工具与 MCP 无法通过参数或名称获取内部对象。
 - 调用线程按请求顺序校验和补齐默认值。同名工具、标准化参数连续相同三次后，拒绝后续重复。工具参数非法、超时和执行异常都按原调用 ID 回填。终止工具只能独占一轮，混合批次整批拒绝。
 - 同一轮可并发执行声明安全的工具。`max_concurrency` 默认 4，设为 1 时串行。未声明的自定义工具独占执行。同一 MCP 会话按顺序执行，仅队首参与调度。每个工具从实际执行时开始计时，默认 30 秒。底层 I/O 接收时限，普通同步函数返回后检查是否超时，不强制中断阻塞函数。
 - [注册器](../microsre/tools/registry.py) 先核对整批结果数量、顺序和 ID，再按请求顺序为可取证的成功查询分配编号。空结果和截断结果也保存。`read_evidence` 只能读取此前批次，不产生新证据。失败、系统时间和终止动作均不编号。详见[回读规则](TOOLS.md#read_evidence)。
@@ -160,26 +175,34 @@ MCP（模型上下文协议）默认禁用，没有启用的服务时加载器�
 
 ## Agent Loop 执行流程
 
-[AgentLoop](../microsre/agent/loop.py) 拒绝空白输入，读取会话并派生独立的上下文。它将恢复的证据库交给请求级注册器，再创建 [AgentRunner](../microsre/agent/runner.py)。每条用户输入只运行一次 `runner.run(context)`。每轮按循环位置标记证据来源。
+[AgentLoop](../microsre/agent/loop.py) 将加载的会话、本次用户消息和决策轮数上限封装为 [AgentRunSpec](../microsre/agent/runner.py)。每条输入只调用一次 `runner.run(spec)`。Runner 读取旧历史，在局部 `new_messages` 中先放用户原文，再按顺序追加本次助手消息和工具批次，全程不修改传入的会话。
 
 ```mermaid
 flowchart TD
-    Start["恢复 Session，追加用户原文"] --> Build["ContextManager.build"]
-    Build --> Model["LLMClient.chat_with_retry"]
-    Model --> Decision{"有工具请求？"}
-    Decision -->|否| Text["append_assistant"]
-    Decision -->|是| Batch["execute_for_step 校验并执行整批"]
-    Batch --> Evidence["按请求顺序核对 ID 并保存证据"]
-    Evidence --> Record["append_tool_batch 写入完整配对"]
-    Record --> Terminal{"单个终止动作成功？"}
-    Terminal -->|是| Output["返回对应业务结果"]
-    Terminal -->|否| More{"仍有决策轮次？"}
-    More -->|是| Build
-    More -->|否| Limit["max_steps"]
-    Limit --> Save["to_session 后原子保存"]
-    Output --> Save
-    Text --> Save
+    Start["加载 Session，构造 AgentRunSpec"] --> Run["Runner 初始化增量消息、证据、判重和摘要边界"]
+    Run --> Build["ContextManager.build 组装模型输入"]
+    Build --> Budget{"超过可用输入预算？"}
+    Budget -->|是| Compact["HistoryCompactor 增量摘要并复核预算"]
+    Budget -->|否| View["ModelContext"]
+    Compact --> View
+    View --> Model["保存最新摘要与边界，调用 chat_with_retry"]
+    Model --> Decision{"存在工具调用？"}
+    Decision -->|否| Text["清理并追加助手答复"]
+    Decision -->|是| Batch["ToolRegistry 执行整批并核对 ID"]
+    Batch --> Evidence["按请求顺序保存完整证据"]
+    Evidence --> Compress["可回读且有收益时压缩工具结果"]
+    Compress --> Record["Runner 核对配对，整批追加助手调用及回执"]
+    Record --> Stop{"终止动作成功？"}
+    Stop -->|是| Finish["封装 AgentRunResult"]
+    Text --> Finish
+    Stop -->|否| Limit{"还有决策轮次？"}
+    Limit -->|是| Build
+    Limit -->|否| Max["max_steps"] --> Finish
+    Finish --> Save["Loop 合并增量并原子保存"]
+    Save --> Return["仅返回 AgentResult"]
 ```
+
+`AgentRunResult` 是 Runner 与 Loop 之间的内部执行结果。`new_messages` 仅含这次新增的交互，`summary` 和 `summary_until` 是最新有效摘要与绝对边界，`evidence` 是整个会话的完整证据快照。未触发摘要时仍传回原摘要与边界。只有 `result` 进入 HTTP 响应。
 
 ### 停止原因与调查结果
 
@@ -197,11 +220,11 @@ flowchart TD
 
 ### 默认会话
 
-[ContextManager](../microsre/context/manager.py) 独占工作副本，恢复 `Session.messages`、历史摘要、绝对覆盖边界及完整证据，追加当前用户原文。系统提示词依据启用的工具和最大轮数组装。消息配对、[工具结果压缩和历史摘要](CONTEXT.md)都由上下文模块管理。成功的终止工具在助手调用中保留脱敏业务参数，工具消息仅保存短回执。
+[ContextManager](../microsre/context/manager.py) 根据轮数和工具定义生成系统提示词，组装旧历史与新增消息的临时视图。历史摘要只替换模型视图中的前缀。注册器在保存完整证据后处理[单条结果压缩](CONTEXT.md#工具结果压缩)。Runner 校验整个批次后追加消息，终止成功时在助手调用中保留脱敏参数，工具消息只保存短回执。
 
 [SessionManager](../microsre/session/manager.py) 在当前工作目录读写 `.microsre/session.jsonl`。第一行含版本、创建与更新时间、摘要、覆盖边界及记录数，其后依次为交互消息和证据。系统提示词、临时摘要消息、连接、判重状态和估算缓存不落盘。
 
-正常返回后，`AgentLoop` 将 `context.to_session()` 交给存储层。导出保留原创建时间和读取时的版本指纹。存储层在锁内核对版本，用同目录临时文件原子替换。模型异常、中断、压缩失败和不完整批次不提交，保存失败不重跑工具。`DELETE /v1/session` 仅清空这个文件，下一次取证从 `E001` 开始。
+正常返回后，`AgentLoop` 将新增消息接到原会话末尾，替换摘要、边界和证据列表。使用 `Session.model_copy(update=...)` 保留创建时间和读取时的版本指纹 `_revision`。存储层在锁内核对版本，用同目录临时文件原子替换。模型异常、中断、压缩失败和不完整批次不提交，保存失败不重跑工具。`DELETE /v1/session` 仅清空这个文件，下一次取证从 `E001` 开始。
 
 ## OpenAI 兼容客户端与 Function Calling
 
@@ -223,36 +246,42 @@ flowchart TD
 
 ```mermaid
 sequenceDiagram
-    participant A as HTTP API
     participant L as AgentLoop
+    participant S as SessionManager
     participant R as AgentRunner
     participant C as ContextManager
+    participant H as HistoryCompactor
     participant M as LLMClient
     participant T as ToolRegistry
-    A->>L: run(message)
-    L->>C: for_run(session, question, tool_names)
-    L->>T: for_run(evidence_store)
-    L->>R: run(context)
-    loop 最多 AGENT_MAX_STEPS 轮
-        R->>C: build(definitions)
-        opt 候选输入超预算
-            C->>M: 增量摘要请求，无工具
-            M-->>C: 校验摘要及最终预算
+    participant E as EvidenceStore
+    L->>S: get_or_create()
+    S-->>L: Session
+    L->>R: run(AgentRunSpec)
+    R->>E: 从会话快照恢复本次证据库
+    R->>T: get_definitions()
+    loop 每轮决策
+        R->>C: build(历史, 增量, 工具, 摘要, 边界, 证据编号, 轮数, 缓存)
+        opt 输入超预算
+            C->>H: compact(完整序列, 预算参数, 已有摘要及边界, 证据编号)
+            H->>M: 无工具的增量摘要请求
+            M-->>H: 结构化摘要
+            H-->>C: 经过引用及预算校验的 CompactionResult
         end
         C-->>R: ModelContext
-        R->>M: chat_with_retry
-        M-->>R: Message
-        alt 文本
-            R->>C: append_assistant
+        R->>M: chat_with_retry(messages, tools)
+        M-->>R: Assistant Message
+        alt 文本回答
+            R->>R: 追加清理后的答复并结束
         else 工具请求
-            R->>T: execute_for_step
-            T-->>R: 有序结果
-            R->>C: append_tool_batch
+            R->>T: execute_for_step(calls, round_number=step, state=state)
+            T->>E: 按需回读、校验引用或保存完整快照
+            T-->>R: 有序结果，按需压缩
+            R->>R: 取出终止业务输出，整批追加配对消息
         end
     end
-    R-->>L: AgentResult
-    L->>C: to_session()
-    L-->>A: 保存成功后返回业务结果
+    R-->>L: AgentRunResult
+    L->>S: save(合并后的会话)
+    L-->>L: 仅返回 AgentResult
 ```
 
 ## 实验服务调用链

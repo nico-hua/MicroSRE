@@ -263,10 +263,16 @@ class Client(LLMClient):
         assert [m.content for m in messages[1:]] == ["  原始输入  ", "收到", "3"]
         return Message(role="assistant", content="已恢复")
 from microsre.session.manager import SessionManager
-llm=Client()
-AgentLoop(llm=llm,registry=ToolRegistry(),session_manager=SessionManager(),
-    context_manager=ContextManager(config=AgentConfig(max_steps=7),llm=llm)
-).run("3")
+from microsre.agent.runner import AgentRunner
+from microsre.context.tokens import HeuristicTokenEstimator
+from microsre.context.compactor import HistoryCompactor
+llm = Client()
+config = AgentConfig(max_steps=7)
+estimator = HeuristicTokenEstimator()
+compactor = HistoryCompactor(llm=llm,config=config,token_estimator=estimator)
+context = ContextManager(config=config,compactor=compactor,token_estimator=estimator)
+runner = AgentRunner(llm=llm,registry=ToolRegistry(),context_manager=context)
+AgentLoop(runner=runner,session_manager=SessionManager(),config=config).run("3")
 """
     subprocess.run([sys.executable, "-c", program], cwd=tmp_path, check=True, timeout=30)
     assert [m.content for m in manager.get_or_create().messages] == [

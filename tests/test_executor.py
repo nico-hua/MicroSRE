@@ -6,7 +6,7 @@ import pytest
 from pydantic import JsonValue, field_validator
 
 from microsre.agent.messages import ToolCall, ToolResult
-from microsre.tools.registry import ToolRegistry
+from microsre.tools.registry import ToolRegistry, ToolRunState
 from tests.fakes import FakeClock, FakeTool, LogQuery
 
 
@@ -136,7 +136,8 @@ def test_three_timeouts_then_duplicate_keep_all_ids_and_counts() -> None:
         log_call("c", service="payment", limit=10),
         log_call("d", service="payment"),
     ]
-    results = [session.execute(call) for call in calls]
+    state = ToolRunState()
+    results = [session.execute(call, state=state) for call in calls]
 
     assert [(r.tool_call_id, r.error_code) for r in results] == [
         ("a", "tool_timeout"),
@@ -153,20 +154,24 @@ def test_duplicate_state_is_local_to_run_and_resets_on_change() -> None:
     logs = FakeTool({"order": "OK"})
     other = FakeTool({"order": "other"}, name="other")
     registry = ToolRegistry([logs, other])
-    first = registry.for_run()
-    second = registry.for_run()
+    first, second = ToolRunState(), ToolRunState()
     call = log_call("same", service="order")
 
     for _ in range(3):
-        assert first.execute(call).status == "success"
-    assert first.execute(call).error_code == "duplicate_call"
-    assert second.execute(call).status == "success"
-    assert first.execute(call).error_code == "duplicate_call"
-    assert first.execute(log_call("changed", service="order", limit=5)).status == "success"
+        assert registry.execute(call, state=first).status == "success"
+    assert registry.execute(call, state=first).error_code == "duplicate_call"
+    assert registry.execute(call, state=second).status == "success"
+    assert registry.execute(call, state=first).error_code == "duplicate_call"
+    assert (
+        registry.execute(log_call("changed", service="order", limit=5), state=first).status
+        == "success"
+    )
     for _ in range(3):
-        assert first.execute(call).status == "success"
-    assert first.execute(call.model_copy(update={"name": "other"})).result == "other"
-    assert first.execute(call).status == "success"
+        assert registry.execute(call, state=first).status == "success"
+    assert (
+        registry.execute(call.model_copy(update={"name": "other"}), state=first).result == "other"
+    )
+    assert registry.execute(call, state=first).status == "success"
 
 
 @pytest.mark.parametrize("late", ["private-marker", RuntimeError("private-marker")])
@@ -220,9 +225,8 @@ def test_timeout_aware_tool_uses_registered_timeout_after_validation() -> None:
             return self.execute(arguments)
 
     tool = TimedTool({"order": "OK", "payment": "late"})
-    registry = ToolRegistry([tool])
+    session = ToolRegistry([tool], clock=clock)
     tool.timeout_seconds = 60.0
-    session = registry.for_run(clock=clock)
     assert session.execute(log_call("fast", service="order")).result == "OK"
     late = session.execute(log_call("slow", service="payment"))
     assert late.error_code == "tool_timeout" and late.result is None

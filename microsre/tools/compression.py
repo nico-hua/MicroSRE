@@ -164,24 +164,26 @@ class ToolResultCompressor:
     def __init__(
         self,
         threshold_tokens: int,
-        evidence_store: EvidenceStore,
         token_estimator: TokenEstimator | None = None,
     ) -> None:
         """阈值按单条模型工具消息计量，等于阈值时不尝试压缩。"""
         if type(threshold_tokens) is not int or threshold_tokens <= 0:
             raise ValueError("工具结果压缩阈值必须为正整数")
         self.threshold_tokens = threshold_tokens
-        self._store = evidence_store
         self._estimator = (
             token_estimator if token_estimator is not None else HeuristicTokenEstimator()
         )
 
-    def compress(self, tool_name: str, result: ToolResult) -> ToolResult:
+    def compress(
+        self, tool_name: str, result: ToolResult, evidence_store: EvidenceStore
+    ) -> ToolResult:
         """只返回回填版本。预算检查由上下文管理器针对实际模型输入执行。"""
-        before = estimate_tool_tokens(result, self._estimator)
-        if before <= self.threshold_tokens or result.status != "success" or not result.evidence_id:
+        if result.status != "success" or not result.evidence_id:
             return result
-        entry = self._store.get(result.evidence_id)
+        before = estimate_tool_tokens(result, self._estimator)
+        if before <= self.threshold_tokens:
+            return result
+        entry = evidence_store.get(result.evidence_id)
         if (
             entry is None
             or entry.tool_name != tool_name

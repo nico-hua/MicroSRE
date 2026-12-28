@@ -13,7 +13,7 @@ from pydantic import JsonValue
 from microsre.agent.messages import ToolCall, ToolResult
 from microsre.tools.docker.client import DockerClient
 from microsre.tools.docker.tools import GetContainerEvents, GetContainers
-from microsre.tools.registry import ToolRegistry
+from microsre.tools.registry import ToolRegistry, ToolRunState
 from tests.fakes import FakeClock
 
 _PROJECT = "microsre-lab"
@@ -191,16 +191,20 @@ def test_events_are_independent_of_current_containers() -> None:
 
 def test_event_clock_default_window_and_empty_history() -> None:
     """相对时间只在执行时计算，历史为空与本地截断分开表示。"""
+    state = ToolRunState()
     clock = Mock(side_effect=[_NOW + timedelta(minutes=i) for i in range(3)])
     run = Mock(side_effect=[_HOST, ""] * 3)
     tools = registry(run, clock)
     clock.assert_not_called()
     for i in range(3):
-        result = success(tools.execute(events()))
+        result = success(tools.execute(events(), state=state))
         assert result["history_limited"] and not result["data"] and not result["truncated"]
         assert result["start"] == f"2025-12-31T23:5{5 + i}:00Z"
         assert result["end"] == f"2026-01-01T00:0{i}:00Z"
-    assert tools.execute(events(window_minutes=5, limit=20)).error_code == "duplicate_call"
+    assert (
+        tools.execute(events(window_minutes=5, limit=20), state=state).error_code
+        == "duplicate_call"
+    )
     assert clock.call_count == 3 and run.call_count == 6
 
 

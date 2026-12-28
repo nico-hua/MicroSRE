@@ -183,7 +183,7 @@ def test_clients_are_scoped_to_loading(config_file: Path, clients: list[httpx.Cl
         with load_tool_registry(load_tool_settings()) as registry:
             for index in range(2):
                 call = ToolCall(tool_call_id=str(index), name="list_metrics")
-                result = registry.for_run().execute(call)
+                result = registry.execute(call)
                 assert result.status == "success"
                 assert isinstance(result.result, dict) and result.result["metrics"] == ["up"]
             assert len(clients) == count and not clients[-1].is_closed

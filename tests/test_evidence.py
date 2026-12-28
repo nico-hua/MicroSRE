@@ -12,7 +12,7 @@ from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.builtin.current_time import GetCurrentTime
 from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.common.results import MAX_RESULT_BYTES, json_size
-from microsre.tools.registry import ToolRegistry
+from microsre.tools.registry import ToolRegistry, ToolRunState
 from tests.fakes import FakeLLM, FakeTool, make_agent, saved_evidence, saved_messages
 
 
@@ -26,7 +26,7 @@ def read(value: JsonValue, **arguments: Any) -> dict[str, Any]:
     store = EvidenceStore()
     arguments["evidence_id"] = save(store, value)
     call = ToolCall(name="read_evidence", tool_call_id="read", arguments=arguments)
-    result = ToolRegistry([ReadEvidence(store)]).execute(call)
+    result = ToolRegistry([ReadEvidence()]).execute(call, state=ToolRunState(store))
     assert result.status == "success" and result.evidence_id is None
     assert isinstance(result.result, dict) and json_size(result.result) <= MAX_RESULT_BYTES
     return result.result
@@ -134,9 +134,9 @@ def test_byte_limit_does_not_split_records_or_change_original_truncation() -> No
     ],
 )
 def test_invalid_reads_do_not_enter_tool(arguments: dict[str, Any]) -> None:
-    """格式和类型错误不计执行次数；格式正确但不存在的编号由读取工具拒绝。"""
+    """格式和类型错误在执行前拦截，格式正确但不存在的编号由读取工具拒绝。"""
     registry = ToolRegistry(
-        [ReadEvidence(EvidenceStore())],
+        [ReadEvidence()],
     )
     invalid = ToolCall(name="read_evidence", tool_call_id="bad", arguments=arguments)
     missing = ToolCall(
@@ -149,13 +149,14 @@ def test_invalid_reads_do_not_enter_tool(arguments: dict[str, Any]) -> None:
 
 
 def test_injected_reader_cannot_carry_evidence_into_new_run() -> None:
-    """从命令级注册器派生时，即使手动注入旧入口也不能跨调查读取。"""
+    """同一个工具已读取过其他会话的证据，新调查也不能复用之前的内容。"""
     previous = EvidenceStore()
     identifier = save(previous, "previous")
-    registry = ToolRegistry([ReadEvidence(previous)])
+    registry = ToolRegistry([ReadEvidence()])
     call = ToolCall(
         name="read_evidence", tool_call_id="read", arguments={"evidence_id": identifier}
     )
+    assert registry.execute(call, state=ToolRunState(previous)).status == "success"
     model = FakeLLM(Message(role="assistant", tool_calls=[call]))
     result = make_agent(
         model,

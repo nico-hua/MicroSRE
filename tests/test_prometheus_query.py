@@ -12,7 +12,7 @@ from microsre.agent.messages import Message, ToolCall
 from microsre.config import AgentConfig
 from microsre.tools.prometheus.client import PrometheusClient
 from microsre.tools.prometheus.tools import QueryPrometheus, QueryPrometheusParams
-from microsre.tools.registry import ToolRegistry
+from microsre.tools.registry import ToolRegistry, ToolRunState
 from tests.fakes import FakeLLM, make_agent
 
 _BASE = "https://metrics.invalid/private-marker/proxy"
@@ -198,6 +198,7 @@ def test_point_limit_is_inclusive(registry: ToolRegistry, requests: list[httpx.R
 
 def test_clock_read_once_per_execution() -> None:
     """相对窗口在执行时取值，补齐默认值后仍按原始相对窗口跨轮判重。"""
+    state = ToolRunState()
 
     def send(request: httpx.Request) -> httpx.Response:
         """无需访问真实服务。"""
@@ -212,11 +213,11 @@ def test_clock_read_once_per_execution() -> None:
         registry.get_definitions()
         clock.assert_not_called()
         for i in range(3):
-            reply = registry.execute(call(window_minutes=1))
+            reply = registry.execute(call(window_minutes=1), state=state)
             assert isinstance(reply.result, dict)
             assert reply.result["end"] == f"2026-12-26T17:02:0{3 + i}Z"
             assert reply.result["start"] == f"2026-12-26T17:01:0{3 + i}Z"
-        repeated = registry.execute(call(window_minutes=1, step_seconds=15, limit=10))
+        repeated = registry.execute(call(window_minutes=1, step_seconds=15, limit=10), state=state)
         assert repeated.error_code == "duplicate_call" and clock.call_count == 3
         value = tool.execute({"query": "x" * 4096, "time": "2026-01-01T00:00:00Z"})
         assert isinstance(value, dict) and value["time"] == "2026-01-01T00:00:00Z"

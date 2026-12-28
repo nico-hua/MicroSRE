@@ -31,7 +31,7 @@ def _report(**changes: object) -> dict[str, Any]:
 def test_terminal_tools_expose_the_parameter_models_directly() -> None:
     """模型直接提交报告、澄清或回复字段，无需嵌套对象或编码 JSON。"""
     for tool, name, params in (
-        (SubmitReport(None), "submit_report", DiagnosisReport),
+        (SubmitReport(), "submit_report", DiagnosisReport),
         (AskUser(), "ask_user", Clarification),
         (ReplyToUser(), "reply_to_user", ReplyParams),
     ):
@@ -47,23 +47,23 @@ def test_terminal_tools_expose_the_parameter_models_directly() -> None:
 def test_submit_report_checks_the_current_store_at_execution() -> None:
     """装配后取得的证据可用于提交，其他会话和未绑定证据库的工具不可复用。"""
     store = EvidenceStore()
-    submit = SubmitReport(store)
+    submit = SubmitReport()
     store.save(tool_name="query_loki", tool_call_id="logs", round_number=1, result=[])
     report = _report(
         assessment="anomaly_detected",
         summary=" 结账异常 ",
         findings=[{"description": "下游超时", "evidence_ids": ["E001"]}],
     )
-    assert submit.execute(report) == report | {"summary": "结账异常"}
-    for other in (SubmitReport(EvidenceStore()), SubmitReport(None)):
+    assert submit.execute(report, evidence_store=store) == report | {"summary": "结账异常"}
+    for other in (EvidenceStore(), None):
         with pytest.raises(ToolArgumentError) as error:
-            other.execute(report)
+            submit.execute(report, evidence_store=other)
         assert error.value.hint and "E001" not in error.value.hint
 
 
 def test_submit_report_without_evidence_allows_pending_checks_but_no_references() -> None:
     """没有证据时可以说明信息不足，正文引用同样须通过编号校验。"""
-    submit = SubmitReport(None)
+    submit = SubmitReport()
     assert submit.execute(_report(summary="日志 token=private-marker")) == _report(
         summary="日志 token=[已隐藏]"
     )

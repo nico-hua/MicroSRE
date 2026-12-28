@@ -9,9 +9,11 @@ from pydantic import BaseModel, Field
 
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message
+from microsre.agent.runner import AgentRunner
 from microsre.config import AgentConfig
+from microsre.context.compactor import HistoryCompactor
 from microsre.context.manager import ContextManager
-from microsre.context.tokens import TokenEstimator
+from microsre.context.tokens import HeuristicTokenEstimator, TokenEstimator
 from microsre.diagnosis.evidence import EvidenceStore
 from microsre.llm.base import LLMClient
 from microsre.session.manager import SessionManager
@@ -108,12 +110,16 @@ def make_agent(
     session_manager: SessionManager | None = None,
 ) -> AgentLoop:
     """使用与服务相同的接口，在测试工作目录内组装独立的调查入口。"""
+    config = config or AgentConfig()
+    estimator = token_estimator or HeuristicTokenEstimator()
+    context = ContextManager(
+        config=config,
+        token_estimator=estimator,
+        compactor=HistoryCompactor(llm=llm, config=config, token_estimator=estimator),
+    )
     return AgentLoop(
-        llm=llm,
-        registry=registry,
-        context_manager=ContextManager(
-            config=config or AgentConfig(), llm=llm, token_estimator=token_estimator
-        ),
+        runner=AgentRunner(llm=llm, registry=registry, context_manager=context),
+        config=config,
         session_manager=session_manager or SessionManager(),
     )
 

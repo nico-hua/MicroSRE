@@ -36,6 +36,14 @@ Invoke-RestMethod -Uri "$base/v1/messages" -Method Post -ContentType 'applicatio
 
 确认无需保留当前会话时运行 `Invoke-RestMethod -Uri "$base/v1/session" -Method Delete`。完整请求、五类响应及错误处理见 [HTTP API](docs/API.md)。
 
+## 服务如何处理一次输入
+
+服务启动时完成装配。模型和数据源连接、工具实例、`AgentRunner`、`ContextManager` 及压缩器在进程内复用。每条输入使用独立的判重记录、证据库和估算缓存。
+
+1. `AgentLoop` 读取默认会话，将旧会话、用户原文和最大轮数交给 `AgentRunner`。
+2. Runner 维护本次新增消息。每轮由 `ContextManager` 构建模型输入，超过预算时增量更新摘要。`ToolRegistry` 先保存完整脱敏证据，再按需压缩回填结果。
+3. 正常结束后，Loop 将新增交互、最新摘要及完整证据合并到会话。HTTP 只返回业务结果。详见[组件生命周期](docs/ARCHITECTURE.md#组件生命周期)。
+
 ## 工具调用
 
 省略 `tools.toml` 时默认启用系统时间、报告提交、澄清、文本回复和证据回读五个内置工具。要接入外部数据源，请参照 [tools.example.toml](tools.example.toml) 在工作目录中创建 `tools.toml`，只开启所需的只读数据源，修改后重启服务。例如接入本机实验项目的指标和日志。
@@ -147,11 +155,11 @@ Agent 源码位于 [microsre/](microsre/)，测试位于 [tests/](tests/)。Agen
 | [api](microsre/api/) | 请求校验、互斥访问与业务结果返回 |
 | [config](microsre/config/) | 读取当前目录的 `.env` 和 `tools.toml`，校验轮数、模型和工具设置 |
 | [agent](microsre/agent/) | 调查生命周期、同步决策循环、消息协议与系统提示词 |
-| [context](microsre/context/) | 回填时精简工具结果，决策前估算 Token、按预算生成增量摘要并构建输入快照 |
+| [context](microsre/context/) | 决策前估算 Token、按预算生成增量摘要并构建输入快照 |
 | [diagnosis](microsre/diagnosis/) | 管理会话内的证据快照、按编号读取、诊断报告模型和引用校验 |
 | [session](microsre/session/) | 校验并原子保存当前目录的单个默认会话 |
 | [llm](microsre/llm/) | 模型客户端基类、请求重试、OpenAI 兼容客户端与协议转换 |
-| [tools](microsre/tools/) | 按配置加载系统、Prometheus、Loki、Tempo、Docker 和 MCP 工具，管理连接，统一注册、校验和执行 |
+| [tools](microsre/tools/) | 按配置加载系统、Prometheus、Loki、Tempo、Docker 和 MCP 工具，管理连接、注册与执行，保存证据并精简可回读的结果 |
 
 在仓库根目录运行 Agent 离线测试并查看覆盖率。默认不收集 `lab/tests/`，无需安装实验服务依赖。
 

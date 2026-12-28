@@ -17,7 +17,6 @@ from microsre.agent.prompts import build_system_prompt
 from microsre.config import AgentConfig, LLMSettings, load_config
 from microsre.context.budget import ContextBudget
 from microsre.context.tokens import HeuristicTokenEstimator
-from microsre.diagnosis.evidence import EvidenceStore
 from microsre.diagnosis.report import DiagnosisReport
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
@@ -35,6 +34,7 @@ from microsre.session import Session, SessionManager
 from microsre.tools.base import ToolDefinition, describe_tool
 from microsre.tools.builtin import TERMINAL_TOOL_TYPES
 from microsre.tools.builtin.read_evidence import ReadEvidence
+from microsre.tools.compression import ToolResultCompressor
 from microsre.tools.prometheus.client import PrometheusClient
 from microsre.tools.prometheus.tools import ListMetrics
 from microsre.tools.registry import ToolRegistry
@@ -425,7 +425,9 @@ def test_compression_in_http_request_and_retry(tmp_path: Path) -> None:
                 settings=load_config().llm, transport=api.transport, sleep=clock.sleep
             ) as client,
         ):
-            registry = ToolRegistry([ListMetrics(source), ReadEvidence()])
+            registry = ToolRegistry(
+                [ListMetrics(source), ReadEvidence()], compressor=ToolResultCompressor(threshold)
+            )
             result = make_agent(
                 client,
                 registry=registry,
@@ -728,7 +730,7 @@ def test_payment_investigation_with_function_calling() -> None:
                     | {"additionalProperties": False},
                 },
             },
-            {"type": "function", "function": describe_tool(ReadEvidence(EvidenceStore()))},
+            {"type": "function", "function": describe_tool(ReadEvidence())},
         ],
     }
     feedback = ToolResult(tool_call_id="pay-7", status="success", result=evidence)

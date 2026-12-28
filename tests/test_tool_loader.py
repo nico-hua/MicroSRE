@@ -29,7 +29,7 @@ def test_missing_selection_registers_all_tools(config_file: Path, content: str |
     assert settings.builtin is None
     assert settings.max_concurrency == 4
     with load_tool_registry(load_tool_settings()) as registry:
-        assert registry.evidence_store is None
+        assert not hasattr(registry, "evidence_store")
         assert registry.max_concurrency == 4
         assert registry.list_names() == BUILTIN_NAMES
         assert [item["name"] for item in registry.get_definitions()] == BUILTIN_NAMES
@@ -41,7 +41,7 @@ def test_example_matches_default_registration(config_file: Path) -> None:
     config_file.write_bytes(example.read_bytes())
     assert load_tool_settings().builtin == BUILTIN_NAMES
     with load_tool_registry(load_tool_settings()) as registry:
-        assert registry.evidence_store is None
+        assert not hasattr(registry, "evidence_store")
         assert registry.max_concurrency == 4
         assert registry.list_names() == BUILTIN_NAMES
 
@@ -56,17 +56,14 @@ def test_obsolete_tool_option_is_rejected(config_file: Path, value: str) -> None
 
 
 def test_reader_is_bound_only_to_one_investigation(config_file: Path) -> None:
-    """仅复制普通注册项，每次派生调查都绑定独立的读取入口。"""
+    """读取工具实例不保留证据库，模型也不能通过参数传入证据库。"""
     config_file.write_text('[tools]\nbuiltin=["read_evidence"]', encoding="utf-8")
     with load_tool_registry(load_tool_settings()) as registry:
-        assert registry.evidence_store is None
-        first = registry.for_run()
-        second = first.for_run()
+        assert not hasattr(registry, "evidence_store")
         assert registry.list_names() == ["read_evidence"]
-        assert first.list_names() == second.list_names() == ["read_evidence"]
-        assert first.get("read_evidence") is not second.get("read_evidence")
-        assert first.evidence_store is not None and second.evidence_store is not None
-        assert first.evidence_store is not second.evidence_store
+        reader = registry.get("read_evidence")
+        assert reader and not hasattr(reader.tool, "_store")
+        assert "evidence_store" not in str(registry.get_definitions())
 
 
 @pytest.mark.parametrize(("selection", "names"), [("", BUILTIN_NAMES), ("builtin = []", [])])
@@ -82,9 +79,6 @@ def test_serial_limit_does_not_change_selection(
     ):
         assert registry.list_names() == names
         assert registry.max_concurrency == 1
-        current = registry.for_run()
-        assert current.max_concurrency == 1
-        assert current.list_names() == names
 
 
 def test_mcp_registry_inherits_concurrency_limit(config_file: Path) -> None:
@@ -103,7 +97,6 @@ def test_mcp_registry_inherits_concurrency_limit(config_file: Path) -> None:
         with load_tool_registry(load_tool_settings()) as registry:
             assert registry.list_names() == ["cluster__pods"]
             assert registry.max_concurrency == 7
-            assert registry.for_run().max_concurrency == 7
 
 
 @pytest.mark.parametrize(

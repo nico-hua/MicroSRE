@@ -9,7 +9,7 @@ import pytest
 from microsre.agent.messages import Message, ToolCall, ToolResult
 from microsre.config import AgentConfig
 from microsre.context.budget import ContextBudget
-from microsre.context.compactor import HistoryCompactor, summary_view
+from microsre.context.compactor import CompactionResult, HistoryCompactor, summary_view
 from microsre.context.tokens import estimate_message_tokens
 from microsre.diagnosis.evidence import EvidenceStore
 from microsre.llm.exceptions import (
@@ -82,9 +82,7 @@ def _batch(
     ]
 
 
-def _setup(
-    llm: FakeLLM, *, window: int = 22, store: EvidenceStore | None = None, **kwargs: Any
-) -> HistoryCompactor:
+def _setup(llm: FakeLLM, *, window: int = 22, **kwargs: Any) -> HistoryCompactor:
     """默认历史预算 20、摘要上限 4、近期目标 8。"""
     config = AgentConfig(
         context_budget=ContextBudget(context_window=window), summary_max_tokens=4, **kwargs
@@ -93,7 +91,6 @@ def _setup(
         token_estimator=SizedEstimator(),
         llm=llm,
         config=config,
-        evidence_store=store if store is not None else EvidenceStore(),
     )
     return manager
 
@@ -104,13 +101,26 @@ def _initial(question: str) -> list[Message]:
 
 
 def _compact(
-    manager: HistoryCompactor, history: list[Message], definitions: int = 0
-) -> list[Message]:
-    """直接测试历史压缩器的输出及其预算承诺。"""
-    messages, size = manager.compact(tuple(history), definitions)
-    assert size == sum(estimate_message_tokens(messages, manager.token_estimator))
-    assert size + definitions <= manager.budget.input_budget_tokens
-    return list(messages)
+    manager: HistoryCompactor,
+    history: list[Message],
+    definitions: int = 0,
+    *,
+    previous: CompactionResult | None = None,
+    store: EvidenceStore | None = None,
+) -> CompactionResult:
+    """显式传入调用方保留的摘要，独立核对最终输入占用与预算。"""
+    result = manager.compact(
+        history=tuple(history),
+        definition_tokens=definitions,
+        summary=previous.summary if previous else None,
+        summary_until=previous.summary_until if previous else 0,
+        evidence_ids=store.ids() if store else set(),
+    )
+    assert result.message_tokens == sum(
+        estimate_message_tokens(result.messages, manager.token_estimator)
+    )
+    assert result.message_tokens + definitions <= manager.budget.input_budget_tokens
+    return result
 
 
 def _payload(model: FakeLLM, index: int = 0) -> dict[str, Any]:
@@ -143,7 +153,7 @@ def test_direct_options_validated(kwargs: dict[str, Any]) -> None:
 
 
 def test_high_watermark_and_exact_suffix_budget() -> None:
-    """恰好达到上限只预警。压缩后恰好容纳两批，其中一批包含并发调用。"""
+    """压缩后恰好容纳两批，其中一批包含并发调用。"""
     model = FakeLLM(_summary())
     manager = _setup(model)
     history = _initial("目标")
@@ -151,16 +161,17 @@ def test_high_watermark_and_exact_suffix_budget() -> None:
     assert model.histories == []
     history.extend(_batch(3, 4))
     original = deepcopy(history)
-    sent = _compact(manager, history)
+    compacted = _compact(manager, history)
+    sent = list(compacted.messages)
     assert history == original
-    assert manager.summary_until == 3
+    assert compacted.summary_until == 3
     assert sent[:3:2] == history[:2] and sent[3:] == history[4:]
     assert sent[1].role == "assistant" and "历史调查数据" in sent[1].content
     assert len(message_parameters(sent)) == 8
     assert _payload(model)["question"] == "目标"
     assert _payload(model)["previous_summary"] is None
     history.extend(_batch(4, 3))
-    reused = summary_view(tuple(history), manager.summary, 1, manager.summary_until)
+    reused = summary_view(tuple(history), compacted.summary, 1, compacted.summary_until)
     assert reused[1] == sent[1] and len(model.histories) == 1
 
 
@@ -172,9 +183,10 @@ def test_latest_batch_uses_soft_target_and_hard_limit(
     model = FakeLLM(_summary("早期"), _summary("全部"))
     manager = _setup(model)
     history = _initial("问") + _batch(1, 10) + _batch(2, last, parallel=True)
-    sent = _compact(manager, history)
+    compacted = _compact(manager, history)
+    sent = list(compacted.messages)
     assert len(sent) == sent_count
-    assert manager.summary_until == (3 if requests == 1 else 6)
+    assert compacted.summary_until == (3 if requests == 1 else 6)
     if requests == 2:
         assert [r["index"] for r in _payload(model, 1)["history"]] == [4, 5, 6]
         assert _payload(model, 1)["previous_summary"]["findings"][0]["text"] == "早期"
@@ -190,28 +202,31 @@ def test_recent_ratio_keeps_longest_contiguous_suffix(ratio: float, kept: int) -
     history = _initial("目标")
     for index in range(6):
         history.extend(_batch(index, 4))
-    sent = _compact(manager, history)
-    assert manager.summary_until == len(history) - 1 - kept * 2
+    compacted = _compact(manager, history)
+    sent = list(compacted.messages)
+    assert compacted.summary_until == len(history) - 1 - kept * 2
     assert sent[3:] == history[-kept * 2 :]
 
 
 def test_incremental_coverage_with_reused_ids() -> None:
-    """新增内容只总结一次，已覆盖消息被替换时作废摘要，缩短历史时回到无摘要状态。"""
+    """重复的调用 ID 不影响绝对边界，每批新增记录只总结一次。"""
     model = FakeLLM(_summary("一"), _summary("二"), _summary("三"), _summary("重建"))
     manager = _setup(model)
     history = _initial("问")
+    compacted = None
     for i in range(3):
         history.extend(_batch(i, 21))
-        sent = _compact(manager, history)
+        compacted = _compact(manager, history, previous=compacted)
+        sent = list(compacted.messages)
         payload = _payload(model, i)
         assert [r["index"] for r in payload["history"]] == [2 + i * 2, 3 + i * 2]
         assert payload["history"][1]["tool_name"] == "fake_logs"
         assert payload["history"][1]["result"]["batch"] == i
         if i:
             assert payload["previous_summary"]["findings"][0]["text"] == "一二"[i - 1]
-        assert manager.summary_until == len(history) - 1
+        assert compacted.summary_until == len(history) - 1
     assert len(model.histories) == 3
-    assert list(summary_view(tuple(history), manager.summary, 1, manager.summary_until)) == sent
+    assert list(summary_view(tuple(history), compacted.summary, 1, compacted.summary_until)) == sent
 
 
 def test_summary_request_and_output_redact_sensitive_fields() -> None:
@@ -222,7 +237,8 @@ def test_summary_request_and_output_redact_sensitive_fields() -> None:
     history[2].content = "password=MARKER_01"
     history[2].tool_calls[0].arguments["token"] = "MARKER_02"
     history[3].tool_result.result["secret"] = "MARKER_03"
-    sent = _compact(manager, history)
+    compacted = _compact(manager, history)
+    sent = list(compacted.messages)
     assert "MARKER_" not in model.histories[0][1].content
     assert "MARKER_" not in sent[1].content
     assert history[3].tool_result.result["secret"] == "MARKER_03"
@@ -235,7 +251,7 @@ def test_ineffective_or_malformed_summary_response_does_not_reach_main_model() -
     with pytest.raises(ContextWindowExceededError) as exc:
         _compact(manager, [Message(role="user", content="问题")] + _batch(1, 30))
     assert "private-marker" not in str(exc.value)
-    assert manager.summary is None
+    assert not hasattr(manager, "summary")
 
 
 def test_complete_records_batched_once_in_original_order() -> None:
@@ -246,14 +262,14 @@ def test_complete_records_batched_once_in_original_order() -> None:
         token_estimator=LengthEstimator(),
         llm=model,
         config=AgentConfig(context_budget=budget, summary_max_tokens=250, recent_history_ratio=0.1),
-        evidence_store=EvidenceStore(),
     )
     history = [Message(role="user", content="问题")]
     for i in range(6):
         batch = _batch(i, 2)
         batch[1].tool_result.result = {"text": "记录" * 180}
         history.extend(batch)
-    sent = _compact(manager, history)
+    compacted = _compact(manager, history)
+    sent = list(compacted.messages)
     assert sent[-2:] == history[-2:]
     covered = []
     for i, request in enumerate(model.histories):
@@ -262,7 +278,7 @@ def test_complete_records_batched_once_in_original_order() -> None:
         if i:
             assert batch["previous_summary"]["findings"][0]["text"] == f"第{i - 1}批"
         covered.extend(r["index"] for r in batch["history"])
-    assert covered == list(range(1, manager.summary_until))
+    assert covered == list(range(1, compacted.summary_until))
 
 
 def test_changed_definitions_and_recent_suffix_do_not_resend_covered_history() -> None:
@@ -270,10 +286,10 @@ def test_changed_definitions_and_recent_suffix_do_not_resend_covered_history() -
     model = FakeLLM(_summary(), _summary())
     manager = _setup(model)
     history = _initial("问") + _batch(1, 10) + _batch(2, 18)
-    _compact(manager, history)
+    first = _compact(manager, history)
     history[-1].tool_result.result["cost"] = 16
-    _compact(manager, history, 2)
-    assert manager.summary_until == len(history) - 1
+    compacted = _compact(manager, history, 2, previous=first)
+    assert compacted.summary_until == len(history) - 1
     assert [r["index"] for r in _payload(model, 1)["history"]] == [4, 5]
 
 
@@ -303,7 +319,7 @@ def test_invalid_summary_never_replaces_history(reply: Message) -> None:
     with pytest.raises(ContextWindowExceededError) as exc:
         _compact(manager, history)
     assert "机密正文" not in str(exc.value)
-    assert history == original and manager.summary is None
+    assert history == original and not hasattr(manager, "summary")
 
 
 def test_summary_references_only_covered_evidence_and_commits_atomically() -> None:
@@ -314,16 +330,16 @@ def test_summary_references_only_covered_evidence_and_commits_atomically() -> No
     model = FakeLLM(
         _summary("已查", "E001"), _summary("越界", "E003"), _summary("增量", "E001", "E002")
     )
-    manager = _setup(model, store=store)
+    manager = _setup(model)
     history = _initial("问") + _batch(1, 21, eid="E001")
-    _compact(manager, history)
-    first = manager.summary
+    first = _compact(manager, history, store=store)
+    original = deepcopy(first.summary)
     history.extend(_batch(2, 20, eid="E002") + _batch(3, 7, eid="E003"))
     with pytest.raises(ContextWindowExceededError, match="证据"):
-        _compact(manager, history)
-    assert manager.summary is first and manager.summary_until == 3
-    _compact(manager, history)
-    assert manager.summary_until == 5
+        _compact(manager, history, previous=first, store=store)
+    assert first.summary == original and first.summary_until == 3
+    updated = _compact(manager, history, previous=first, store=store)
+    assert updated.summary_until == 5
     assert store.get("E001").result == {"batch": 1}
 
 
@@ -339,11 +355,11 @@ def test_large_record_is_fragmented_only_in_summary_input() -> None:
         token_estimator=estimator,
         llm=model,
         config=AgentConfig(context_budget=budget, summary_max_tokens=300),
-        evidence_store=store,
     )
     history = [Message(role="user", content="关联日志")] + _batch(1, 2, eid=eid)
     history[-1].tool_result.result = payload
-    sent = _compact(manager, history)
+    compacted = _compact(manager, history, store=store)
+    sent = list(compacted.messages)
     assert len(sent) == 2
     assert history[-1].tool_result.result == store.get(eid).result == payload
     parts = []
@@ -364,14 +380,14 @@ def test_large_record_is_fragmented_only_in_summary_input() -> None:
 
 
 @pytest.mark.parametrize("error", [LLMTimeoutError, LLMAuthenticationError])
-def test_failed_summary_request_preserves_error_and_usage(error: type[Exception]) -> None:
+def test_failed_summary_request_preserves_error(error: type[Exception]) -> None:
     """重试耗尽或认证失败时保留模型错误分类，主模型轮次保持独立。"""
     clock = FakeClock()
     model = FakeLLM(error(), error(), error(), sleep=clock.sleep)
     manager = _setup(model)
     with pytest.raises(error):
         _compact(manager, [Message(role="user", content="问")] + _batch(1, 30))
-    assert manager.summary is None
+    assert not hasattr(manager, "summary")
 
 
 def test_no_space_or_invalid_batch_fails_before_summary_request() -> None:
@@ -395,7 +411,6 @@ def test_summary_prompt_and_question_must_fit_before_request() -> None:
         token_estimator=estimator,
         llm=FakeLLM(),
         config=AgentConfig(context_budget=budget),
-        evidence_store=EvidenceStore(),
     )
     history = [Message(role="user", content="问题" * 50)] + _batch(1, 2)
     history[-1].tool_result.result = "x" * 2000
@@ -409,7 +424,7 @@ def test_summary_message_envelope_must_fit_dynamic_budget() -> None:
     manager = _setup(FakeLLM(reply), window=9)
     with pytest.raises(ContextWindowExceededError, match="预留"):
         _compact(manager, _initial("问") + _batch(1, 8))
-    assert manager.summary is None
+    assert not hasattr(manager, "summary")
 
 
 @pytest.mark.parametrize("extra", [0, 1])

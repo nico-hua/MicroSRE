@@ -398,7 +398,7 @@ def test_session_continues_clarification_evidence_report_and_follow_up(tmp_path:
     assert saved_messages()[-1].tool_result.result == "诊断报告已成功提交"
     assert saved_evidence().get("E001") == old and saved_evidence().get("E002").round_number == 2
     assert len(saved.evidence) == 1 and saved_messages()[: len(saved.messages)] == saved.messages
-    assert len(logs.calls) == 2 and not registry.evidence_store
+    assert len(logs.calls) == 2 and not hasattr(registry, "evidence_store")
     assert all(m.role != "system" for m in saved_messages())
 
     before_followup = saved_messages()

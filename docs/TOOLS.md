@@ -12,9 +12,9 @@ MicroSRE 默认依次注册五个内置工具，分别是 `get_current_time`、[
 | [`get_trace`](#get_trace) | 给定一次请求，哪个服务在等待下游？错误如何向上传播？ | Tempo 调用树 | 启用 Tempo |
 | [`get_containers`](#get_containers) | 哪些实例仍在运行？已停止的实例何时退出？ | 本机 Compose 项目容器 | 启用 Docker |
 | [`get_container_events`](#get_container_events) | 异常窗口内哪些容器停止、启动或改变了健康状态？ | 本机 Docker 事件历史 | 启用 Docker |
-| [`read_evidence`](#read_evidence) | 能否核对刚才查询里的一条记录，不重复访问数据源？ | 当前会话的证据快照 | 默认注册，执行时绑定会话 |
+| [`read_evidence`](#read_evidence) | 能否核对刚才查询里的一条记录，不重复访问数据源？ | 当前会话的证据快照 | 默认注册，执行时传入证据库 |
 
-还可以通过 [MCP 接入外部工具](#mcp-外部工具)。服务启动时只装配已选择的工具。系统提示词按实际能力组装，每条消息共享应用级连接，单独绑定会话证据和判重状态。
+还可以通过 [MCP 接入外部工具](#mcp-外部工具)。服务启动时只装配已选择的工具。系统提示词按实际能力组装。每条用户输入复用已注册的工具、定义、校验器和数据源连接，使用独立的 `ToolRunState`。
 
 下文的查询示例中，输入是模型提交的 `arguments`，输出是工具成功时的 `result`。
 
@@ -471,9 +471,9 @@ MicroSRE 默认依次注册五个内置工具，分别是 `get_current_time`、[
 
 **按编号复核当前会话中已返回的记录。** 例如，先从 Loki 取得一批日志，后续需要核对其中一笔请求的 `trace_id` 时，可以直接读快照。若原始消息已包含足够的信息，直接使用即可。要获取更新的数据或原查询未返回的记录，需要调整查询后访问数据源。
 
-默认注册 `read_evidence`，每次 `run()` 将其绑定到当前会话的证据库。若显式指定工具清单且未选中它，系统仍保存快照，但不会精简单条工具结果。当前会话从 `E001` 连续编号，同一会话跨请求共用，`DELETE /v1/session` 后重新开始。历史证据只描述当时的状态。Prometheus、Loki、Tempo、Docker 和白名单 MCP 工具查询成功后，回填的 `ToolResult` 在 `result` 同级附上 `evidence_id`。空结果、未找到 Trace 的成功响应和已截断结果同样编号。系统时间、失败请求和读取本身不编号。
+默认注册 `read_evidence`，执行时由注册器向同一个工具实例显式传入当前证据库。若显式指定工具清单且未选中它，系统仍保存快照，但不会精简单条工具结果。当前会话从 `E001` 连续编号，同一会话跨请求共用，`DELETE /v1/session` 后重新开始。历史证据只描述当时的状态。Prometheus、Loki、Tempo、Docker 和白名单 MCP 工具查询成功后，回填的 `ToolResult` 在 `result` 同级附上 `evidence_id`。空结果、未找到 Trace 的成功响应和已截断结果同样编号。系统时间、失败请求和读取本身不编号。
 
-注册器先保存完整快照，随后 `ContextManager.append_tool_batch()` 在估算超过阈值（默认 2,048 Token）时尝试[压缩单条工具结果](CONTEXT.md#工具结果压缩)。`result.compressed=true` 表示调查历史中的这条消息只展示部分记录或样本。`count` 是快照记录数，`shown_count` 和 `omitted_count` 表示展示和省略的记录数。`offset` 指向记录在快照中的原始位置。矩阵按序列读取，`omitted_samples` 在每条序列内单独统计。需要核实时，用 `evidence_id`、`offset` 和 `limit=1` 读取完整记录。`truncated` 描述原查询，`page_truncated` 只描述当前页。
+注册器先保存整批完整快照，随后调用 [ToolResultCompressor](../microsre/tools/compression.py)，在估算超过阈值（默认 2,048 Token）时尝试[压缩单条工具结果](CONTEXT.md#工具结果压缩)。`result.compressed=true` 表示调查历史中的这条消息只展示部分记录或样本。`count` 是快照记录数，`shown_count` 和 `omitted_count` 表示展示和省略的记录数。`offset` 指向记录在快照中的原始位置。矩阵按序列读取，`omitted_samples` 在每条序列内单独统计。需要核实时，用 `evidence_id`、`offset` 和 `limit=1` 读取完整记录。`truncated` 描述原查询，`page_truncated` 只描述当前页。
 
 若触发[历史压缩](CONTEXT.md#历史压缩与增量摘要)，主模型可能只看到早期查询的摘要与证据编号。例如，摘要保留了日志查询 `E001`，但缺少某条日志的 `trace_id`。可按编号读取对应页，从日志取出标识，再调用 [get_trace](#get_trace)，无需重新查询 Loki。回读页不做单条压缩。该轮变成早期历史后，整批消息仍可能纳入摘要。摘要没有提及某条记录，不能证明它不存在。
 
@@ -509,7 +509,7 @@ MicroSRE 默认依次注册五个内置工具，分别是 `get_current_time`、[
 
 ### 如何读取一页
 
-- [AgentRunner](../microsre/agent/runner.py) 每轮调用 `ToolRegistry.execute_for_step(calls, round_number=...)`。注册器复用 `execute_batch()` 执行请求，核对整批 ID 后才按请求顺序保存证据。直接调用 `execute()` 或 `execute_batch()` 不会自动编号。
+- [AgentRunner](../microsre/agent/runner.py) 每轮调用 `ToolRegistry.execute_for_step(calls, round_number=step, state=state)`。注册器复用 `execute_batch()` 执行请求，核对整批 ID 后才按请求顺序保存证据。直接调用 `execute()` 或 `execute_batch()` 不会自动编号。
 - [ReadEvidence](../microsre/tools/builtin/read_evidence.py) 只查当前会话的 [EvidenceStore](../microsre/diagnosis/evidence.py)。整批执行完才保存新证据，同批请求不能提前读取。不存在的编号和非法参数返回 `invalid_arguments`。连续第 4 次相同读取仍会收到 `duplicate_call`。
 - `data` 统一返回列表。按原结果的 `metrics` 名称或 `data` 记录分页，矩阵的一条序列视为一条记录。Prometheus 标量或字符串样本对作为整体，例如 `[[1767225600,"0"]]`。MCP 读取 `content`，保留服务名和工具名。普通文本和非列表结果各占一条。
 - `total` 仅统计快照内可读的记录。`count` 是当页实际返回数。若 `has_more=true`，下次将 `offset` 增加 `count`。偏移达到或超过总数时返回空页。
@@ -535,7 +535,7 @@ entry = store.get("E001")
 
 ## 终止工具
 
-在创建 `AgentLoop` 前完成工具注册。`ToolRegistry()` 默认包含下表三个工具，`ToolRegistry([tool])` 只使用所列工具。服务使用 `load_tool_registry(config.tools)`。`[tools]` 中省略 `builtin` 默认全选，显式列表保持所列顺序，`builtin = []` 禁用所有内置工具。终止能力仅由可信本地实现提供。
+[Application](../microsre/cli/application.py) 在启动时完成注册，处理新请求时复用同一组实例。`ToolRegistry()` 默认包含下表三个工具，`ToolRegistry([tool])` 只使用所列工具。服务使用 `load_tool_registry(config.tools, compressor=compressor)`。`[tools]` 中省略 `builtin` 默认全选，显式列表保持所列顺序，`builtin = []` 禁用所有内置工具。终止能力仅由可信本地实现提供。
 
 | 工具 | 模型提交的参数 | 成功时的 `AgentResult` |
 | --- | --- | --- |
@@ -556,6 +556,14 @@ MCP（模型上下文协议）允许 Agent 调用外部服务提供的工具。*
 3. 优先读取结构化结果，否则合并文本。返回值标明 `source="mcp"`、`server`、`tool` 和 `content`。内容经[脱敏](../microsre/tools/mcp/sanitize.py)后超过 8192 个字符时，只返回文本预览并标记截断。
 
 工具配置见 [tools.example.toml](../tools.example.toml)。只启用已确认只读的服务和工具，白名单按远端原名匹配。更改配置后重启。注册、判重、并发和消息回填见[架构设计](ARCHITECTURE.md#工具注册与调查状态)。
+
+## 执行期间的状态与证据
+
+[AgentRunner](../microsre/agent/runner.py) 为每条输入创建 `ToolRunState(evidence_store=EvidenceStore(session.evidence))`。该对象在同一次执行内跨轮复用。首次查询可以接着历史证据编号，连续判重从头开始。单独调用 `execute` 或 `execute_batch` 时，可用 `state=state` 延续判重。省略时仅在当前调用内生效。
+
+- 注册器按原始请求顺序完成参数校验与判重。对普通工具使用已有的执行接口，只有受信的 `ReadEvidence` 和 `SubmitReport` 在执行时接收同一个 `evidence_store` 关键字参数。该对象不会进入参数 Schema 或 MCP 请求。
+- `execute_for_step` 在所有结果配对通过后按顺序编号并保存证据。若当前清单含可信读取工具，再将当前证据库交给共享的压缩器。压缩无收益或失败时保留原结果。
+- Runner 从终止工具成功结果取得完整输出，确认批次配对后，把助手调用和所有回执一次性追加到本次增量。只有整个请求正常完成后，Loop 才提交完整会话。
 
 ## 直接验证只读工具
 

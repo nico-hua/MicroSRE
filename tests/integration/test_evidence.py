@@ -13,6 +13,7 @@ from microsre.config import AgentConfig
 from microsre.context.budget import ContextBudget
 from microsre.context.tokens import HeuristicTokenEstimator, estimate_message_tokens
 from microsre.tools.builtin.read_evidence import ReadEvidence
+from microsre.tools.compression import ToolResultCompressor
 from microsre.tools.loki.client import LokiClient
 from microsre.tools.loki.tools import QueryLoki
 from microsre.tools.registry import ToolRegistry
@@ -30,7 +31,7 @@ def _request(call_id: str, name: str, **args: Any) -> Message:
 
 
 @pytest.fixture
-def evidence_registry() -> Iterator[ToolRegistry]:
+def evidence_registry(threshold: int) -> Iterator[ToolRegistry]:
     """复用真实工具，只允许调查各访问一次 Loki 和 Tempo。"""
     span_id = "0123456789abcdef"
     requests: list[tuple[str, str]] = []
@@ -67,7 +68,10 @@ def evidence_registry() -> Iterator[ToolRegistry]:
         LokiClient("https://loki.invalid", transport=httpx.MockTransport(respond)) as loki,
         TempoClient("https://tempo.invalid", transport=httpx.MockTransport(respond)) as tempo,
     ):
-        yield ToolRegistry([QueryLoki(loki), GetTrace(tempo), ReadEvidence()])
+        yield ToolRegistry(
+            [QueryLoki(loki), GetTrace(tempo), ReadEvidence()],
+            compressor=ToolResultCompressor(threshold),
+        )
     assert requests == [
         ("loki.invalid", "/loki/api/v1/query_range"),
         ("tempo.invalid", f"/api/traces/{TRACE_ID}"),
@@ -170,6 +174,7 @@ def test_agent_reads_loki_evidence_before_fetching_trace(
     assert missing and missing.error_code == "invalid_arguments" and missing.evidence_id is None
 
 
+@pytest.mark.parametrize("threshold", [512])
 def test_compacted_loki_history_guides_evidence_read_and_tempo(
     evidence_registry: ToolRegistry,
 ) -> None:

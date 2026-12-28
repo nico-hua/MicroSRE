@@ -10,7 +10,7 @@ from pydantic import JsonValue
 
 from microsre.agent.messages import ToolCall
 from microsre.tools.base import ToolArgumentError
-from microsre.tools.registry import ToolRegistry
+from microsre.tools.registry import ToolRegistry, ToolRunState
 from tests.fakes import FakeTool
 
 
@@ -103,10 +103,9 @@ def test_schema_snapshot_and_local_references_are_reused() -> None:
         registry = ToolRegistry([tool])
         tool.parameters["$defs"]["limit"]["maximum"] = 100
         registry.get_definitions()[0]["parameters"]["$defs"].clear()
-        session = registry.for_run()
-        assert session.get_definitions()[0]["parameters"] == original
-        assert session.execute(request("bad", limit=11)).error_code == "invalid_arguments"
-        assert session.execute(request("good", limit=10)).result == "ok"
+        assert registry.get_definitions()[0]["parameters"] == original
+        assert registry.execute(request("bad", limit=11)).error_code == "invalid_arguments"
+        assert registry.execute(request("good", limit=10)).result == "ok"
         check.assert_called_once()
     assert tool.calls == [{"limit": 10}]
 
@@ -155,13 +154,17 @@ def test_open_schema_preserves_arguments_but_forbids_timeout() -> None:
 
 def test_schema_duplicate_detection_ignores_nested_key_order() -> None:
     """规范化 JSON 后判重，调用 ID 和对象键顺序不影响连续次数。"""
+    state = ToolRunState()
     tool = SchemaTool({"type": "object"})
     registry = ToolRegistry(
         [tool],
     )
     for i in range(3):
-        assert registry.execute(request(str(i), tags={"a": 1, "b": 2})).status == "success"
-    fourth = registry.execute(request("4", tags={"b": 2, "a": 1}))
+        assert (
+            registry.execute(request(str(i), tags={"a": 1, "b": 2}), state=state).status
+            == "success"
+        )
+    fourth = registry.execute(request("4", tags={"b": 2, "a": 1}), state=state)
     assert fourth.error_code == "duplicate_call"
     assert len(tool.calls) == 3
 

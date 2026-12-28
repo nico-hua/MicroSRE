@@ -6,6 +6,7 @@ from contextlib import ExitStack, contextmanager
 from microsre.config.tools import MCPServerSettings, ToolSettings
 from microsre.tools.base import Tool
 from microsre.tools.builtin import builtin_factories
+from microsre.tools.compression import ToolResultCompressor
 from microsre.tools.docker.client import DockerClient
 from microsre.tools.docker.tools import GetContainerEvents, GetContainers
 from microsre.tools.loki.client import LokiClient
@@ -72,11 +73,14 @@ def _register_server(
 
 
 @contextmanager
-def load_tool_registry(settings: ToolSettings) -> Iterator[ToolRegistry]:
+def load_tool_registry(
+    settings: ToolSettings, *, compressor: ToolResultCompressor | None = None
+) -> Iterator[ToolRegistry]:
     """全部工具成功装配后才交给应用，未启用 MCP 时无需启动事件循环。"""
     registry = ToolRegistry(
         _builtins(settings.builtin),
         max_concurrency=settings.max_concurrency,
+        compressor=compressor,
     )
     with ExitStack() as stack:
         if settings.prometheus.enabled:

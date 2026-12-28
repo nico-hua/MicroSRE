@@ -12,7 +12,7 @@ from pydantic import JsonValue
 from microsre.agent.messages import ToolCall, ToolResult
 from microsre.tools.loki.client import LokiClient
 from microsre.tools.loki.tools import QueryLoki
-from microsre.tools.registry import ToolRegistry
+from microsre.tools.registry import ToolRegistry, ToolRunState
 
 _URL = "https://logs.invalid/private-marker/proxy"
 _NOW = datetime(2026, 1, 1, 8, 0, 0, tzinfo=timezone(timedelta(hours=8)))
@@ -58,6 +58,7 @@ def success(kind: str, rows: object, **args: JsonValue) -> dict[str, Any]:
 
 def test_request_defaults_and_normalized_duplicates() -> None:
     """排队和判重均不读取时钟，省略默认值与显式填写算同一查询。"""
+    state = ToolRunState()
     clock = Mock(side_effect=[_NOW + timedelta(seconds=i) for i in range(3)])
     send = Mock(side_effect=[response("streams", []) for _ in range(3)])
     with LokiClient(_URL, transport=httpx.MockTransport(send)) as client:
@@ -66,7 +67,7 @@ def test_request_defaults_and_normalized_duplicates() -> None:
         clock.assert_not_called()
         original = call()
         for i in range(3):
-            reply = registry.execute(original)
+            reply = registry.execute(original, state=state)
             result = reply.result
             assert isinstance(result, dict) and result["count"] == 0 and not result["truncated"]
             assert result["start"] == f"2025-12-31T23:55:0{i}Z"
@@ -87,7 +88,7 @@ def test_request_defaults_and_normalized_duplicates() -> None:
             }
         assert original.arguments == {"query": _QUERY}
         explicit = call(window_minutes=5, step_seconds=15, limit=20, direction="backward")
-        assert registry.execute(explicit).error_code == "duplicate_call"
+        assert registry.execute(explicit, state=state).error_code == "duplicate_call"
         assert clock.call_count == send.call_count == 3
 
 

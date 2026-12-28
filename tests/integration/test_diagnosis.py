@@ -90,7 +90,7 @@ def _run(
                 ReadEvidence(),
             ]
         )
-        definitions = registry.for_run().get_definitions()
+        definitions = registry.get_definitions()
         agent = make_agent(
             model,
             registry=registry,
