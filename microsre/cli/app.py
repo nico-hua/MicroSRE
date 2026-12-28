@@ -8,11 +8,12 @@ from typing import Annotated
 import typer
 
 from microsre.agent.loop import AgentLoop
-from microsre.agent.prompts import build_system_prompt
-from microsre.cli.display import format_answer, format_model_error, show_trace
-from microsre.config import ToolConfigurationError, load_llm_settings, resolve_max_steps
+from microsre.cli.display import format_model_error, format_result, show_trace
+from microsre.config import ToolConfigurationError, load_run_settings
+from microsre.context.manager import ContextManager
 from microsre.llm.exceptions import LLMConfigurationError, LLMError, LLMInvalidResponseError
 from microsre.llm.openai_compatible import OpenAICompatibleClient
+from microsre.session.manager import SessionError, SessionManager
 from microsre.tools.loader import ToolLoadError, load_tool_registry
 from microsre.tools.registry import ToolRegistry
 
@@ -74,6 +75,17 @@ def _parse_steps(value: str) -> int:
 
 
 @app.command()
+def clear() -> None:
+    """清空当前目录的默认会话，包括历史、摘要和证据。"""
+    try:
+        SessionManager().clear()
+    except SessionError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+    typer.echo("当前会话已清空。")
+
+
+@app.command()
 def ask(
     question: Annotated[str, typer.Argument(metavar="问题", help="问题或故障现象。")],
     verbose: Annotated[
@@ -96,41 +108,25 @@ def ask(
 
     try:
         with _load_registry() as registry:
-            steps = resolve_max_steps(max_steps)
-            settings = load_llm_settings()
-            threshold = settings.tool_result_compression_threshold_tokens
+            settings, config = load_run_settings(max_steps)
             with OpenAICompatibleClient(settings=settings) as client:
                 agent = AgentLoop(
-                    llm=client,
-                    registry=registry,
-                    # 当前 ask 只向终端输出文本，暂不让模型提交报告或请求用户交互。
-                    terminal_tools_enabled=False,
-                    max_steps=steps,
-                    system_prompt=build_system_prompt(
-                        steps,
-                        evidence_enabled=registry.evidence_enabled,
-                        compression_enabled=threshold is not None,
-                        history_compaction_enabled=settings.history_compaction_enabled,
-                    ),
-                    context_budget=settings.context_budget,
-                    tool_result_compression_threshold_tokens=threshold,
-                    history_compaction_enabled=settings.history_compaction_enabled,
-                    summary_max_tokens=settings.summary_max_tokens,
-                    recent_history_ratio=settings.recent_history_ratio,
+                    llm=client, registry=registry, config=config, context_manager=ContextManager()
                 )
-                result = agent.run(question.strip())
+                result = agent.run(question)
 
         if verbose:
-            show_trace(
-                result, set(registry.list_names()), evidence_enabled=registry.evidence_enabled
-            )
+            show_trace(result, set(registry.list_names()))
         if result.stop_reason == "max_steps":
-            typer.echo(f"已达到最大轮数（{steps} 轮），调查未完成。", err=True)
+            typer.echo(f"已达到最大轮数（{config.max_steps} 轮），调查未完成。", err=True)
             raise typer.Exit(3)
-        answer = format_answer(result.final_answer or "")
+        answer = format_result(result)
         if not answer:
             raise LLMInvalidResponseError("模型未返回可显示的回答")
         typer.echo(answer)
+    except SessionError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
     except LLMError as error:
         typer.echo(format_model_error(error), err=True)
         raise typer.Exit(2 if isinstance(error, LLMConfigurationError) else 1) from None

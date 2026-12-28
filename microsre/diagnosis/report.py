@@ -14,6 +14,7 @@ from pydantic import (
 )
 
 from microsre.diagnosis.evidence import EVIDENCE_ID_PATTERN
+from microsre.tools.base import ToolArgumentError
 from microsre.tools.common.sanitize import CleanText, clean_string_input
 
 _REPORT_CONFIG = ConfigDict(
@@ -31,7 +32,7 @@ _TEXT_REFERENCE = re.compile(r"(?<![A-Za-z0-9])E[0-9]{3,}(?![A-Za-z0-9])")
 def _unique_ids(ids: list[str]) -> list[str]:
     """在编号规范化后检查同一条引用列表，跨事实或传播步骤允许复用。"""
     if len(ids) != len(set(ids)):
-        raise ValueError("同一引用列表中的证据编号不能重复")
+        raise ToolArgumentError(hint="同一引用列表中的证据编号不能重复")
     return ids
 
 
@@ -108,9 +109,13 @@ class DiagnosisReport(BaseModel):
         """异常与未见异常都需要检查事实，证据不足时必须指出如何继续核实。"""
         if self.assessment == "insufficient_evidence":
             if not self.pending_checks:
-                raise ValueError("证据不足时必须提供待确认事项或核实方法")
+                raise ToolArgumentError(
+                    hint="证据不足时必须提供待确认事项或核实方法（pending_checks）"
+                )
         elif not self.findings:
-            raise ValueError("判断是否观察到异常必须提供有证据支持的检查事实")
+            raise ToolArgumentError(
+                hint="判断是否观察到异常必须提供有证据支持的检查事实（findings）"
+            )
         return self
 
     def references(self) -> set[str]:

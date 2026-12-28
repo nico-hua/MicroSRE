@@ -9,10 +9,12 @@ from pydantic import JsonValue, ValidationError
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
 from microsre.agent.stats import ExecutionStats
+from microsre.config import AgentConfig
+from microsre.context.manager import ContextManager
 from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.builtin.current_time import GetCurrentTime
+from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.common.results import MAX_RESULT_BYTES, json_size
-from microsre.tools.evidence import ReadEvidence
 from microsre.tools.registry import ToolRegistry
 from tests.fakes import FakeLLM, FakeTool
 
@@ -149,30 +151,29 @@ def test_invalid_reads_do_not_enter_tool(arguments: dict[str, Any]) -> None:
     assert stats.tool_call_count == 2 and stats.tool_execution_count == 1
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_injected_reader_cannot_carry_evidence_into_new_run(enabled: bool) -> None:
+def test_injected_reader_cannot_carry_evidence_into_new_run() -> None:
     """从命令级注册器派生时，即使手动注入旧入口也不能跨调查读取。"""
     previous = EvidenceStore()
     identifier = save(previous, "previous")
-    registry = ToolRegistry([ReadEvidence(previous)], evidence_enabled=enabled)
+    registry = ToolRegistry([ReadEvidence(previous)])
     call = ToolCall(
         name="read_evidence", tool_call_id="read", arguments={"evidence_id": identifier}
     )
     model = FakeLLM(Message(role="assistant", tool_calls=[call]))
-    result = AgentLoop(model, registry=registry, max_steps=1).run("复核")
+    result = AgentLoop(
+        model, registry=registry, config=AgentConfig(max_steps=1), context_manager=ContextManager()
+    ).run("复核")
     feedback = result.messages[-1].tool_result
-    assert feedback and feedback.error_code == ("invalid_arguments" if enabled else "unknown_tool")
+    assert feedback and feedback.error_code == "invalid_arguments"
     assert result.evidence_index == [] and "previous" not in result.model_dump_json()
 
 
 def test_reader_conflict_and_error_protocol() -> None:
     """同名工具不能覆盖读取入口，错误回填不能携带证据编号。"""
-    registry = ToolRegistry([FakeTool({}, name="read_evidence")], evidence_enabled=True)
-    with pytest.raises(ValueError, match="重复.*read_evidence"):
-        AgentLoop(FakeLLM(), registry=registry).run("调查")
-    assert registry.list_names() == ["read_evidence"]
-    with pytest.raises(ValueError, match="evidence_enabled"):
-        ToolRegistry(evidence_enabled=1)
+    registry = ToolRegistry([])
+    with pytest.raises(ValueError, match="read_evidence"):
+        registry.register(FakeTool({}, name="read_evidence"))
+    assert registry.list_names() == []
     with pytest.raises(ValidationError):
         ToolResult(
             tool_call_id="bad",
@@ -218,8 +219,10 @@ def test_same_batch_visibility_duplicate_reads_and_last_round() -> None:
         Message(role="assistant", content="完成"),
     )
     source = Source({"order": "one", "payment": "two"}, name="lookup")
-    registry = ToolRegistry([source, GetCurrentTime()], evidence_enabled=True)
-    agent = AgentLoop(model, registry=registry, max_steps=2)
+    registry = ToolRegistry([source, GetCurrentTime(), ReadEvidence()])
+    agent = AgentLoop(
+        model, registry=registry, config=AgentConfig(max_steps=2), context_manager=ContextManager()
+    )
     result = agent.run("第一轮调查")
     assert result.stop_reason == "max_steps"
     feedback = [msg.tool_result for msg in result.messages if msg.tool_result]
@@ -233,6 +236,7 @@ def test_same_batch_visibility_duplicate_reads_and_last_round() -> None:
     assert [row["tool_call_id"] for row in result.evidence_index] == ["query", "query"]
     assert result.get_evidence("E002").result == "two"
     feedback[0].result = "修改历史"
+    agent.clear_session()
     following = agent.run("第二轮调查")
     assert following.get_evidence("E001").result == "two"
     assert following.get_evidence("E002") is None

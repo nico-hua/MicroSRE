@@ -10,6 +10,8 @@ from pydantic import JsonValue, ValidationError
 
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
+from microsre.config import AgentConfig
+from microsre.context.manager import ContextManager
 from microsre.tools.prometheus.client import PrometheusClient
 from microsre.tools.prometheus.tools import QueryPrometheus, QueryPrometheusParams
 from microsre.tools.registry import ToolRegistry
@@ -315,7 +317,12 @@ def test_model_corrects_query_using_safe_hint() -> None:
         Message(role="assistant", content="结果为 2"),
     )
     with PrometheusClient(_BASE, transport=httpx.MockTransport(send)) as client:
-        result = AgentLoop(model, [QueryPrometheus(client)]).run("计算表达式")
+        result = AgentLoop(
+            model,
+            registry=ToolRegistry([QueryPrometheus(client)]),
+            config=AgentConfig(),
+            context_manager=ContextManager(),
+        ).run("计算表达式")
     assert queries == ["1 +", "1 + 1"] and result.stats.retry_count == 0
     fixed = model.histories[2][-1].tool_result
     assert fixed and fixed.tool_call_id == "fix" and isinstance(fixed.result, dict)

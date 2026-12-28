@@ -2,11 +2,20 @@
 
 import os
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from pydantic import AnyHttpUrl, SecretStr
 
-from microsre.config import CONFIG_KEYS, LLMSettings, load_llm_settings, resolve_max_steps
+from microsre.config import (
+    CONFIG_KEYS,
+    AgentConfig,
+    LLMSettings,
+    load_agent_config,
+    load_llm_settings,
+    load_run_settings,
+    resolve_max_steps,
+)
 from microsre.context.budget import ContextBudget
 from microsre.llm.exceptions import LLMConfigurationError
 
@@ -56,7 +65,6 @@ def test_removed_budget_keys_are_ignored(tmp_path: Path) -> None:
         "LLM_RESERVED_OUTPUT_TOKENS",
         "LLM_CONTEXT_SAFETY_MARGIN",
         "LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS",
-        "LLM_HISTORY_COMPACTION_ENABLED",
         "DEFAULT_SUMMARY_MAX_TOKENS",
         "DEFAULT_RECENT_HISTORY_RATIO",
         "AGENT_MAX_STEPS",
@@ -167,11 +175,11 @@ def test_dotenv_defaults_and_key_redaction(tmp_path: Path) -> None:
     assert settings.model == "test-model"
     assert settings.timeout_seconds == 30
     assert settings.max_retries == 2
-    assert settings.context_budget is None
-    assert settings.tool_result_compression_threshold_tokens is None
-    assert settings.history_compaction_enabled is False
-    assert settings.summary_max_tokens == 1024
-    assert settings.recent_history_ratio == 0.5
+    config = load_agent_config()
+    assert config.context_budget == ContextBudget(context_window=131_072)
+    assert config.tool_result_compression_threshold_tokens == 2048
+    assert config.summary_max_tokens == 1024
+    assert config.recent_history_ratio == 0.5
     assert marker not in str(settings)
     assert marker not in repr(settings)
     assert marker not in settings.model_dump_json()
@@ -181,7 +189,6 @@ def test_history_compaction_uses_exact_file_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """系统变量和带 LLM 前缀的别名均不能改变历史压缩配置。"""
-    monkeypatch.setenv("LLM_HISTORY_COMPACTION_ENABLED", "true")
     monkeypatch.setenv("DEFAULT_SUMMARY_MAX_TOKENS", "7")
     monkeypatch.setenv("DEFAULT_RECENT_HISTORY_RATIO", "0.8")
     path = tmp_path / ".env"
@@ -191,26 +198,21 @@ def test_history_compaction_uses_exact_file_keys(
         "LLM_DEFAULT_SUMMARY_MAX_TOKENS=2\nLLM_DEFAULT_RECENT_HISTORY_RATIO=0.2\n"
     )
     path.write_text(base, encoding="utf-8")
-    defaults = load_llm_settings()
-    assert not defaults.history_compaction_enabled
+    defaults = load_agent_config()
     assert defaults.summary_max_tokens == 1024 and defaults.recent_history_ratio == 0.5
     path.write_text(
-        base + "LLM_CONTEXT_WINDOW=8192\nLLM_HISTORY_COMPACTION_ENABLED=true\n"
+        base + "LLM_CONTEXT_WINDOW=8192\n"
         "DEFAULT_SUMMARY_MAX_TOKENS=512\nDEFAULT_RECENT_HISTORY_RATIO=0.75\n",
         encoding="utf-8-sig",
     )
-    settings = load_llm_settings()
-    assert settings.history_compaction_enabled
+    settings = load_agent_config()
     assert settings.summary_max_tokens == 512 and settings.recent_history_ratio == 0.75
-    assert settings.tool_result_compression_threshold_tokens is None
+    assert settings.tool_result_compression_threshold_tokens == 2048
 
 
 @pytest.mark.parametrize(
     ("key", "value"),
     [
-        ("LLM_HISTORY_COMPACTION_ENABLED", ""),
-        ("LLM_HISTORY_COMPACTION_ENABLED", "private-marker"),
-        ("LLM_HISTORY_COMPACTION_ENABLED", "1"),
         ("DEFAULT_SUMMARY_MAX_TOKENS", ""),
         ("DEFAULT_SUMMARY_MAX_TOKENS", "0"),
         ("DEFAULT_SUMMARY_MAX_TOKENS", "1.5"),
@@ -229,14 +231,14 @@ def test_history_compaction_uses_exact_file_keys(
     ],
 )
 def test_invalid_history_options_are_sanitized(tmp_path: Path, key: str, value: str) -> None:
-    """未启用时也检查显式填写的参数，错误仅提示准确的配置名称。"""
+    """检查显式填写的参数，错误仅提示准确的配置名称。"""
     (tmp_path / ".env").write_text(
         "LLM_API_KEY=offline-marker\nLLM_BASE_URL=https://example.invalid\nLLM_MODEL=test\n"
         f"LLM_CONTEXT_WINDOW=8192\n{key}={value}\n",
         encoding="utf-8",
     )
     with pytest.raises(LLMConfigurationError, match=key) as error:
-        load_llm_settings()
+        load_agent_config()
     assert "marker" not in str(error.value) and "LLM_API_KEY" not in str(error.value)
 
 
@@ -249,11 +251,11 @@ def test_compression_threshold_uses_only_file_without_requiring_budget(
     path = tmp_path / ".env"
     base = "LLM_API_KEY=offline-marker\nLLM_BASE_URL=https://example.invalid\nLLM_MODEL=test\n"
     path.write_text(base, encoding="utf-8")
-    assert load_llm_settings().tool_result_compression_threshold_tokens is None
-    path.write_text(base + f'{key}=" 2048 "\n', encoding="utf-8-sig")
-    settings = load_llm_settings()
-    assert settings.tool_result_compression_threshold_tokens == 2048
-    assert settings.context_budget is None
+    assert load_agent_config().tool_result_compression_threshold_tokens == 2048
+    path.write_text(base + f'{key}=" 512 "\n', encoding="utf-8-sig")
+    settings = load_agent_config()
+    assert settings.tool_result_compression_threshold_tokens == 512
+    assert settings.context_budget == ContextBudget(context_window=131_072)
 
 
 @pytest.mark.parametrize(
@@ -268,14 +270,30 @@ def test_invalid_compression_threshold_is_sanitized(tmp_path: Path, suffix: str)
         encoding="utf-8",
     )
     with pytest.raises(LLMConfigurationError, match=key) as error:
-        load_llm_settings()
+        load_agent_config()
     assert "marker" not in str(error.value) and "LLM_API_KEY" not in str(error.value)
+
+
+def test_example_budget_reserves_space_from_128k(tmp_path: Path) -> None:
+    """校验示例窗口及两项预留组合，防止文档与实际解析结果偏离。"""
+    example = Path(__file__).resolve().parents[1] / ".env.example"
+    content = example.read_text(encoding="utf-8")
+    for name, value in [
+        ("LLM_API_KEY", "offline-marker"),
+        ("LLM_BASE_URL", "https://example.invalid"),
+        ("LLM_MODEL", "test"),
+    ]:
+        content = content.replace(f"{name}=\n", f"{name}={value}\n")
+    (tmp_path / ".env").write_text(content, encoding="utf-8")
+    budget = load_agent_config().context_budget
+    assert budget.context_window == 131_072
+    assert budget.input_budget_tokens == 118_784
 
 
 def test_context_budget_uses_only_explicit_file_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """同名系统变量不能开启预算或补齐预留项，不根据模型名推断窗口。"""
+    """同名系统变量不能改变预算或补齐预留项，不根据模型名推断窗口。"""
     monkeypatch.setenv("LLM_CONTEXT_WINDOW", "400")
     monkeypatch.setenv("LLM_RESERVED_OUTPUT_TOKENS", "3")
     monkeypatch.setenv("LLM_CONTEXT_SAFETY_MARGIN", "7")
@@ -285,15 +303,15 @@ def test_context_budget_uses_only_explicit_file_settings(
         "LLM_MODEL=test-64k\nLLM_CONTEXT_BUDGET=invalid\n"
     )
     path.write_text(base, encoding="utf-8")
-    assert load_llm_settings().context_budget is None
+    assert load_agent_config().context_budget == ContextBudget(context_window=131_072)
     window = base + 'LLM_CONTEXT_WINDOW=" 65536 "\n'
     path.write_text(window, encoding="utf-8-sig")
-    assert load_llm_settings().context_budget == ContextBudget(context_window=65536)
+    assert load_agent_config().context_budget == ContextBudget(context_window=65536)
     path.write_text(
         window + "LLM_RESERVED_OUTPUT_TOKENS=8192\nLLM_CONTEXT_SAFETY_MARGIN=4096\n",
         encoding="utf-8",
     )
-    assert load_llm_settings().context_budget == ContextBudget(
+    assert load_agent_config().context_budget == ContextBudget(
         context_window=65536, reserved_output_tokens=8192, safety_margin=4096
     )
 
@@ -334,7 +352,7 @@ def test_invalid_budget_reports_only_related_keys(
         encoding="utf-8",
     )
     with pytest.raises(LLMConfigurationError) as error:
-        load_llm_settings()
+        load_agent_config()
     assert str(error.value) == "请检查模型配置：" + "、".join("LLM_" + name for name in affected)
 
 
@@ -403,3 +421,36 @@ def test_missing_or_invalid_settings(tmp_path: Path, field: str, value: str | No
 
     assert "offline-marker" not in str(error.value)
     assert "offline-marker" not in repr(error.value)
+
+
+def test_run_settings_use_one_snapshot_and_isolate_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """装配前仅读一次文件，显式轮数覆盖文件值，Agent 配置不携带连接凭据。"""
+
+    read = Mock(
+        return_value={
+            "LLM_API_KEY": "offline-marker",
+            "LLM_MODEL": "offline",
+            "LLM_BASE_URL": "https://example.invalid",
+            "AGENT_MAX_STEPS": "invalid",
+            "LLM_MAX_RETRIES": "0",
+            "DEFAULT_SUMMARY_MAX_TOKENS": "320",
+            "DEFAULT_RECENT_HISTORY_RATIO": "0.3",
+        }
+    )
+    monkeypatch.setattr("microsre.config.read_dotenv", read)
+    settings, config = load_run_settings(max_steps=3)
+    read.assert_called_once_with()
+    assert settings.max_retries == 0
+    assert config == AgentConfig(
+        max_steps=3, max_retries=0, summary_max_tokens=320, recent_history_ratio=0.3
+    )
+    assert "offline" not in config.model_dump_json()
+
+
+def test_agent_config_needs_no_model_credentials(tmp_path: Path) -> None:
+    """只组装执行配置时可直接配合离线模型。"""
+    assert load_agent_config() == AgentConfig()
+    (tmp_path / ".env").write_text("AGENT_MAX_STEPS=5", encoding="utf-8")
+    assert load_agent_config() == AgentConfig(max_steps=5)

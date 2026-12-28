@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from pydantic import JsonValue
 
-from microsre.agent.messages import AgentResult, Message, StopReason
+from microsre.agent.messages import TERMINAL_RECEIPTS, AgentResult, Message, StopReason
 from microsre.agent.stats import ExecutionStats
 from microsre.context.manager import ContextManager
 from microsre.llm.base import LLMClient
@@ -55,14 +55,12 @@ class AgentRunner:
             )
             action = spec.registry.terminal_action(assistant.tool_calls)
             messages.append(assistant.terminal_record(results) if action else assistant)
+            # 只有独占批次的终止请求可能成功。完整输出留给调用方，历史只重复一条短回执。
+            if action is not None and results[0].status == "success":
+                reason, output = action, results[0].result
+                results = [results[0].model_copy(update={"result": TERMINAL_RECEIPTS[action]})]
             messages.extend(spec.context_manager.build_tool_messages(assistant.tool_calls, results))
-            if action is not None:
-                # 终止调用仅能单独成功。混合批次已被整批拒绝，每项都有相同的安全错误。
-                outcome = results[0]
-                if outcome.status == "error":
-                    reason, output = "terminal_error", outcome.error
-                else:
-                    reason, output = action, outcome.result
+            if reason != "max_steps":
                 break
 
         result = AgentResult.from_run(messages, stats, reason, output)

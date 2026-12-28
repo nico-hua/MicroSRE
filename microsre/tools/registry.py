@@ -29,8 +29,8 @@ from microsre.tools.base import (
     validate_tool_name,
 )
 from microsre.tools.builtin import TERMINAL_TOOL_TYPES, builtin_factories
+from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.builtin.submit_report import SubmitReport
-from microsre.tools.evidence import ReadEvidence
 from microsre.tools.schema import compile_schema
 
 
@@ -72,16 +72,12 @@ class ToolRegistry:
         tools: Iterable[Tool] | None = None,
         *,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
-        evidence_enabled: bool = False,
         stats: ExecutionStats | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """默认注册全部内置工具。显式传入的工具序列作为完整清单，空序列保持为空。"""
         if type(max_concurrency) is not int or max_concurrency < 1:
             raise ValueError("max_concurrency 必须是正整数")
-        if not isinstance(evidence_enabled, bool):
-            raise ValueError("evidence_enabled 必须是布尔值")
-        self.evidence_enabled = evidence_enabled
         self.evidence_store: EvidenceStore | None = None
         self._max_concurrency = max_concurrency
         self._entries: dict[str, RegisteredTool] = {}
@@ -103,41 +99,31 @@ class ToolRegistry:
         self,
         stats: ExecutionStats,
         *,
-        clock: Callable[[], float] = time.monotonic,
-        terminal_tools_enabled: bool | None = None,
+        clock: Callable[[], float] | None = None,
+        evidence_store: EvidenceStore | None = None,
     ) -> "ToolRegistry":
-        """复用普通工具定义，按本次调查的证据范围重新装配读取和终止工具。"""
-        if terminal_tools_enabled is not None and type(terminal_tools_enabled) is not bool:
-            raise ValueError("terminal_tools_enabled 必须是布尔值")
+        """保持已注册工具及顺序不变，只隔离本次执行状态并绑定会话证据。"""
         registry = ToolRegistry(
             (),
             max_concurrency=self.max_concurrency,
-            evidence_enabled=self.evidence_enabled,
             stats=stats,
-            clock=clock,
+            clock=self._clock if clock is None else clock,
         )
-        for name, entry in self._entries.items():
-            if isinstance(entry.tool, ReadEvidence):
-                continue
-            if entry.terminal and terminal_tools_enabled is False:
-                continue
-            registry._entries[name] = entry
-        if terminal_tools_enabled:
-            # 显式注入的自定义工具清单可按需补齐终止工具，普通同名工具仍会触发冲突。
-            for factory in TERMINAL_TOOL_TYPES:
-                existing = registry.get(factory.name)
-                if existing is None or not existing.terminal:
-                    registry.register(factory())
-        if self.evidence_enabled:
-            registry.evidence_store = EvidenceStore()
-            registry.register(ReadEvidence(registry.evidence_store))
-        # 原位置替换实例，复用定义缓存。没有启用取证时也不能继承外部传入的证据库。
-        submit = registry.get(SubmitReport.name)
-        if submit is not None and submit.terminal:
-            registry._entries[SubmitReport.name] = replace(
-                submit, tool=SubmitReport(registry.evidence_store)
-            )
+        registry._entries = self._entries.copy()
+        registry.evidence_store = evidence_store if evidence_store is not None else EvidenceStore()
+        # 只替换会话工具的实例，保留显式注册顺序和已校验的定义缓存。
+        for tool_type in (ReadEvidence, SubmitReport):
+            registered = registry.get(tool_type.name)
+            if registered is not None and type(registered.tool) is tool_type:
+                registry._entries[tool_type.name] = replace(
+                    registered, tool=tool_type(registry.evidence_store)
+                )
         return registry
+
+    @property
+    def can_read_evidence(self) -> bool:
+        """检查当前清单能否回读证据，避免省略无法恢复的记录。"""
+        return ReadEvidence.name in self._entries
 
     def register(self, tool: Tool) -> None:
         """校验名称、超时和参数定义，全部成功后才写入记录。"""
@@ -145,6 +131,8 @@ class ToolRegistry:
         validate_tool_name(name)
         if name in self._entries:
             raise ValueError(f"工具名称重复：{name}")
+        if name == ReadEvidence.name and type(tool) is not ReadEvidence:
+            raise ValueError("read_evidence 是内置证据读取工具的保留名称")
 
         timeout = resolve_tool_timeout(tool)
         definition = describe_tool(tool)
@@ -153,6 +141,8 @@ class ToolRegistry:
         terminal = type(tool) in TERMINAL_TOOL_TYPES
         if terminal and name != type(tool).name:
             raise ValueError("终止工具不能更改注册名称")
+        if isinstance(tool, ReadEvidence) and name != ReadEvidence.name:
+            raise ValueError("证据读取工具不能更改注册名称")
         self._entries[name] = RegisteredTool(
             tool=tool,
             timeout_seconds=timeout,
@@ -182,7 +172,7 @@ class ToolRegistry:
 
     @property
     def terminal_actions(self) -> tuple[TerminalAction, ...]:
-        """按当前实际启用的终止工具生成提示，避免把同名普通工具误作终止动作。"""
+        """按注册顺序返回受信的终止动作，不含同名普通工具。"""
         return tuple(
             cast(TerminalAction, name) for name, entry in self._entries.items() if entry.terminal
         )
@@ -274,15 +264,23 @@ class ToolRegistry:
             try:
                 params = validator.model_validate(arguments, strict=True, extra="forbid")
             except ValidationError as exc:
-                if entry.terminal:
-                    # 额外字段名也可能含敏感输入，终止时不向调用方转发校验路径。
-                    return _failure(call, "invalid_arguments", "终止工具参数无效")
                 issues = []
                 for issue in exc.errors(include_input=False):
                     # 只接受工具显式提供的安全提示，不转发校验器消息或错误上下文。
                     error = issue.get("ctx", {}).get("error")
                     if isinstance(error, ToolArgumentError) and error.hint:
                         issues.append(error.hint)
+                    elif issue["type"] == "extra_forbidden" and issue["loc"] == (
+                        "timeout_seconds",
+                    ):
+                        issues.append("请移除 timeout_seconds，工具超时仅由本地实现配置")
+                    elif issue["type"] == "extra_forbidden":
+                        # 未声明的字段名也来自模型，不能把它当成安全字段路径回显。
+                        issues.append("存在未声明的字段（extra_forbidden），请按工具定义提交")
+                    elif entry.terminal:
+                        field_name = ".".join(map(str, issue["loc"])) or "arguments"
+                        hint = _TERMINAL_HINTS.get(issue["type"], "请核对字段格式及取值")
+                        issues.append(f"{field_name}（{hint}）")
                     else:
                         field_name = ".".join(map(str, issue["loc"])) or "arguments"
                         issues.append(f"{field_name} ({issue['type']})")
@@ -299,7 +297,7 @@ class ToolRegistry:
             signature = json.dumps(normalized, sort_keys=True, allow_nan=False)
         except ValueError:
             return _failure(call, "invalid_arguments", "工具参数无法编码为有效 JSON")
-        if self._is_duplicate(call.name, signature):
+        if not entry.terminal and self._is_duplicate(call.name, signature):
             return _failure(call, "duplicate_call", "相同工具和参数已连续执行三次，请调整查询条件")
 
         return _PreparedCall(index, call, entry, arguments)
@@ -400,6 +398,19 @@ def _execution_queues(jobs: list[_PreparedCall]) -> deque[deque[_PreparedCall]]:
             ready.append(queue)
         queue.append(job)
     return ready
+
+
+_TERMINAL_HINTS = {
+    "missing": "缺少必填字段",
+    "string_type": "必须是字符串",
+    "string_too_short": "文本不能为空",
+    "list_type": "必须是列表",
+    "model_type": "必须是对象",
+    "too_short": "列表条目不足，请检查最小数量",
+    "too_long": "列表条目过多，请检查最大数量",
+    "string_pattern_mismatch": "请按 E001 格式引用证据",
+    "literal_error": "请使用工具定义中的枚举值",
+}
 
 
 def _execution_error(call: ToolCall, exc: Exception) -> ToolResult:

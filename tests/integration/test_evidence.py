@@ -9,7 +9,13 @@ import pytest
 
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
+from microsre.agent.prompts import build_system_prompt
+from microsre.config import AgentConfig
 from microsre.context.budget import ContextBudget
+from microsre.context.manager import ContextManager
+from microsre.context.stats import estimate_message_tokens
+from microsre.context.tokens import HeuristicTokenEstimator
+from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.loki.client import LokiClient
 from microsre.tools.loki.tools import QueryLoki
 from microsre.tools.registry import ToolRegistry
@@ -64,7 +70,7 @@ def evidence_registry() -> Iterator[ToolRegistry]:
         LokiClient("https://loki.invalid", transport=httpx.MockTransport(respond)) as loki,
         TempoClient("https://tempo.invalid", transport=httpx.MockTransport(respond)) as tempo,
     ):
-        yield ToolRegistry([QueryLoki(loki), GetTrace(tempo)], evidence_enabled=True)
+        yield ToolRegistry([QueryLoki(loki), GetTrace(tempo), ReadEvidence()])
     assert requests == [
         ("loki.invalid", "/loki/api/v1/query_range"),
         ("tempo.invalid", f"/api/traces/{TRACE_ID}"),
@@ -104,9 +110,9 @@ def _answer(history: Sequence[Message]) -> Message:
     return Message(role="assistant", content=f"{span['name']} 的状态为 {span['status']}")
 
 
-@pytest.mark.parametrize("threshold", [None, 512])
+@pytest.mark.parametrize(("threshold", "compressed"), [(16_384, False), (512, True)])
 def test_agent_reads_loki_evidence_before_fetching_trace(
-    threshold: int | None, evidence_registry: ToolRegistry
+    threshold: int, compressed: bool, evidence_registry: ToolRegistry
 ) -> None:
     """从快照第二条日志取 Trace ID，复用循环时不得读到上次调查的证据。"""
 
@@ -116,7 +122,7 @@ def test_agent_reads_loki_evidence_before_fetching_trace(
         assert logs and logs.tool_call_id == "logs" and logs.evidence_id == "E001"
         assert isinstance(logs.result, dict) and logs.result["count"] == 12
         assert not logs.result["truncated"]
-        if threshold is not None:
+        if compressed:
             assert logs.result["compressed"] and logs.result["omitted_count"] > 0
             assert 1 not in {item["offset"] for item in logs.result["data"]}
             assert TRACE_ID not in logs.model_dump_json()
@@ -131,12 +137,18 @@ def test_agent_reads_loki_evidence_before_fetching_trace(
         Message(role="assistant", content="本次调查尚无对应证据。"),
     )
     registry = evidence_registry
-    agent = AgentLoop(model, registry=registry, tool_result_compression_threshold_tokens=threshold)
+    agent = AgentLoop(
+        model,
+        registry=registry,
+        config=AgentConfig(tool_result_compression_threshold_tokens=threshold),
+        context_manager=ContextManager(),
+    )
     result = agent.run("核对支付请求的第二条日志和对应调用链。")
+    agent.clear_session()
     following = agent.run("查看 E001。")
 
-    assert registry.list_names() == ["query_loki", "get_trace"]
-    assert [tool["name"] for tool in model.tools[0]] == [*registry.list_names(), "read_evidence"]
+    assert registry.list_names() == ["query_loki", "get_trace", "read_evidence"]
+    assert [tool["name"] for tool in model.tools[0]] == registry.list_names()
     assert model.tools == [model.tools[0]] * 6
     assert result.final_answer == "POST /payments 的状态为 ERROR"
     assert result.model_call_count == result.stats.model_request_count == 4
@@ -147,9 +159,9 @@ def test_agent_reads_loki_evidence_before_fetching_trace(
     assert len(original.result["data"]) == 12
     assert page.result["data"] == [original.result["data"][1]]
     assert model.histories[3] == result.messages[:-1]
-    assert model.histories[1][2] == result.messages[2]
-    if threshold is not None:
-        assert result.messages[2].tool_result.result["compressed"]
+    assert model.histories[1][-1] == result.messages[3]
+    if compressed:
+        assert result.messages[3].tool_result.result["compressed"]
         assert [row.compressed_result_count for row in result.stats.context_rounds] == [0, 1, 1, 1]
     assert following.stats.compressed_result_count == 0
     assert set(result.stats.context_rounds[-1].tool_result_tokens_by_name) == {
@@ -157,10 +169,10 @@ def test_agent_reads_loki_evidence_before_fetching_trace(
         "read_evidence",
         "get_trace",
     }
-    for number, message in [("E001", result.messages[2]), ("E002", result.messages[6])]:
+    for number, message in [("E001", result.messages[3]), ("E002", result.messages[7])]:
         evidence = result.get_evidence(number)
         assert evidence and message.tool_result and number == message.tool_result.evidence_id
-        if number == "E002" or threshold is None:
+        if number == "E002" or not compressed:
             assert evidence.result == message.tool_result.result
         assert "private-marker" not in str(evidence.result)
     assert result.get_evidence("E003") is None
@@ -174,6 +186,9 @@ def test_compacted_loki_history_guides_evidence_read_and_tempo(
 ) -> None:
     """前几页日志触发历史裁剪，模型再从摘要定位证据并核对被省略的调用链。"""
     question = "核对支付日志中的错误，再检查第二条日志的调用链。"
+
+    system = Message(role="system", content=build_system_prompt(6))
+    (system_tokens,) = estimate_message_tokens([system], HeuristicTokenEstimator())
 
     def inspect_errors(history: Sequence[Message]) -> Message:
         """首轮压缩已省略目标记录，先读取错误日志所在页。"""
@@ -203,7 +218,7 @@ def test_compacted_loki_history_guides_evidence_read_and_tempo(
         assert TRACE_ID not in user.content and "private-marker" not in user.content
         logs = payload["history"][1]
         assert logs["role"] == "tool" and logs["result"]["compressed"]
-        assert logs["result"] == model.histories[1][2].tool_result.result
+        assert logs["result"] == model.histories[1][-1].tool_result.result
         summary = {
             "findings": [{"text": "支付日志含错误。", "evidence_ids": [logs["evidence_id"]]}],
             "hypotheses": [],
@@ -214,7 +229,8 @@ def test_compacted_loki_history_guides_evidence_read_and_tempo(
 
     def read_from_summary(history: Sequence[Message]) -> Message:
         """主模型已看不到原日志调用，使用摘要中的编号定位遗漏的记录。"""
-        user, summary, recent, page = history
+        current_system, summary, user, recent, page = history
+        assert current_system == system
         assert user.content == question and summary.role == "assistant"
         assert recent.tool_calls[0].tool_call_id == page.tool_result.tool_call_id == "after"
         assert TRACE_ID not in str(history)
@@ -234,11 +250,13 @@ def test_compacted_loki_history_guides_evidence_read_and_tempo(
     result = AgentLoop(
         model,
         registry=evidence_registry,
-        context_budget=ContextBudget(context_window=5000),
-        tool_result_compression_threshold_tokens=512,
-        history_compaction_enabled=True,
-        summary_max_tokens=512,
-        max_steps=6,
+        config=AgentConfig(
+            context_budget=ContextBudget(context_window=system_tokens + 5000),
+            tool_result_compression_threshold_tokens=512,
+            summary_max_tokens=512,
+            max_steps=6,
+        ),
+        context_manager=ContextManager(),
     ).run(question)
 
     stats = result.stats
@@ -250,12 +268,12 @@ def test_compacted_loki_history_guides_evidence_read_and_tempo(
     assert result.tool_call_count == stats.tool_execution_count == 5
     assert stats.history_compaction_count == stats.summary_request_count == 1
     assert model.tools == [model.tools[0]] * 3 + [[]] + [model.tools[0]] * 3
-    assert model.histories[4][1] == model.histories[5][1] == model.histories[6][1]
+    assert model.histories[4][:2] == model.histories[5][:2] == model.histories[6][:2]
     assert [row.summary_tokens > 0 for row in stats.context_rounds] == [False] * 3 + [True] * 3
     assert [row.compressed_result_count for row in stats.context_rounds] == [0, 1, 1, 0, 0, 0]
     assert all(row.budget.exceeded_tokens == 0 for row in stats.context_rounds)
-    assert len(result.messages) == 12 and result.messages[2] == model.histories[1][2]
+    assert len(result.messages) == 13 and result.messages[3] == model.histories[1][-1]
     evidence = result.get_evidence("E001")
     assert evidence and len(evidence.result["data"]) == 12 and "compressed" not in evidence.result
-    assert result.messages[8].tool_result.result["data"] == [evidence.result["data"][1]]
+    assert result.messages[9].tool_result.result["data"] == [evidence.result["data"][1]]
     assert [entry["round_number"] for entry in result.evidence_index] == [1, 5]

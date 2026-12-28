@@ -87,7 +87,6 @@ def load_tool_registry() -> Iterator[ToolRegistry]:
     registry = ToolRegistry(
         _builtins(settings.builtin),
         max_concurrency=settings.max_concurrency,
-        evidence_enabled=settings.evidence_enabled,
     )
     with ExitStack() as stack:
         if settings.prometheus.enabled:

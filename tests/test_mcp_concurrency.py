@@ -14,6 +14,8 @@ from pydantic import JsonValue
 
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
+from microsre.config import AgentConfig
+from microsre.context.manager import ContextManager
 from microsre.tools.builtin.current_time import GetCurrentTime
 from microsre.tools.mcp import client
 from microsre.tools.mcp.adapter import MCPTool
@@ -134,7 +136,9 @@ def test_agent_mixes_mcp_and_builtin_before_cleanup(
         monkeypatch.setattr(connection, "call_tool", call_tool)
         registry = ToolRegistry([remote("east", "logs", connection), clock], max_concurrency=2)
         try:
-            AgentLoop(model, registry=registry).run("排查支付服务")
+            AgentLoop(
+                model, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+            ).run("排查支付服务")
         finally:
             assert events == ["logs:start", "logs:end"]
             assert len(set(workers)) == 2

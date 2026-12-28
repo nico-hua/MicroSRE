@@ -12,7 +12,7 @@ from microsre.llm.base import LLMClient
 from microsre.tools.base import ToolDefinition
 
 # 独立记录命令级注册顺序，避免被测工厂漏注册工具时同步改变预期。
-BUILTIN_NAMES = ["get_current_time", "submit_report", "ask_user", "reply_to_user"]
+BUILTIN_NAMES = ["get_current_time", "submit_report", "ask_user", "reply_to_user", "read_evidence"]
 
 
 class FakeLLM(LLMClient):

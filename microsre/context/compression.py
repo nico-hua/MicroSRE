@@ -9,6 +9,7 @@ from microsre.agent.messages import ToolResult
 from microsre.context.stats import estimate_tool_tokens
 from microsre.context.tokens import HeuristicTokenEstimator, TokenEstimator
 from microsre.diagnosis.evidence import EvidenceStore
+from microsre.tools.builtin.read_evidence import evidence_page
 from microsre.tools.common.results import (
     MAX_RESULT_BYTES,
     json_size,
@@ -16,7 +17,6 @@ from microsre.tools.common.results import (
     valid_matrix_series,
     valid_sample,
 )
-from microsre.tools.evidence import evidence_page
 
 _ERROR = re.compile(r"\b(?:error|fatal|critical|panic|exception)\b", re.IGNORECASE)
 
@@ -227,6 +227,6 @@ class ToolResultCompressor:
             if any(evidence_page(entry, i, 1)["data"] != [row] for i, row in enumerate(rows)):
                 return result, before
         except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
-            # 外部返回结构不受支持时保留原消息，不能令可选压缩中断调查。
+            # 外部返回结构不受支持时保留原消息，压缩失败不应中断调查。
             return result, before
         return candidate, after

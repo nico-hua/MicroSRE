@@ -64,3 +64,8 @@ class ContextBudget(BaseModel, frozen=True, strict=True, extra="forbid", hide_in
         if type(estimated_input_tokens) is not int or estimated_input_tokens < 0:
             raise ValueError("估算输入必须为非负整数")
         return BudgetUsage(self.input_budget_tokens, estimated_input_tokens)
+
+
+# 未指定上下文窗口时仍需执行预算检查。冻结的预算只保存容量，不包含会话状态。
+DEFAULT_CONTEXT_BUDGET = ContextBudget(context_window=131_072)
+DEFAULT_TOOL_RESULT_THRESHOLD_TOKENS = 2048

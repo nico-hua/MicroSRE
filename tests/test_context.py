@@ -8,10 +8,15 @@ import pytest
 
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
+from microsre.agent.prompts import build_system_prompt
 from microsre.agent.stats import ExecutionStats, TokenUsage
+from microsre.config import AgentConfig
 from microsre.context.budget import ContextBudget
+from microsre.context.manager import ContextManager
 from microsre.context.tokens import HeuristicTokenEstimator
 from microsre.llm.exceptions import LLMTimeoutError
+from microsre.tools.builtin.read_evidence import ReadEvidence
+from microsre.tools.registry import ToolRegistry
 from tests.fakes import FakeClock, FakeLLM, FakeTool
 
 
@@ -48,7 +53,7 @@ def test_offline_estimator(text: str, expected: int) -> None:
 
 
 def test_plain_question_and_independent_runs() -> None:
-    """无系统消息和工具时只估算用户输入，多次调查各自维护峰值与用量。"""
+    """未指定工具时估算用户输入和会话读取工具，多次调查各自维护峰值与用量。"""
     estimator = RecordingEstimator()
     empty = ExecutionStats()
     assert empty.peak_context is None and empty.peak_reported_input_tokens is None
@@ -56,31 +61,45 @@ def test_plain_question_and_independent_runs() -> None:
 
     def answer(messages: Sequence[Message]) -> Message:
         """首次调用模型时已经估算本轮输入。"""
-        assert [json.loads(text) for text in estimator.parts] == [
-            {"role": "user", "content": messages[0].content}
-        ]
+        definitions, system, user = map(json.loads, estimator.parts)
+        assert system == {"role": "system", "content": build_system_prompt(10)}
+        assert [t["function"]["name"] for t in definitions] == ["read_evidence"]
+        assert user == {"role": "user", "content": messages[1].content}
         return Message(role="assistant", content="回答")
 
     zero = TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
     model = FakeLLM(answer, Message(role="assistant", content="第二次", usage=zero))
-    agent = AgentLoop(model, tools=[], token_estimator=estimator)
+    agent = AgentLoop(
+        model,
+        registry=ToolRegistry([ReadEvidence()]),
+        context_manager=ContextManager(token_estimator=estimator),
+        config=AgentConfig(),
+    )
     first = agent.run("你好").stats
+    agent.clear_session()
     second = agent.run("新的问题").stats
 
     (row,) = first.context_rounds
     assert row is first.peak_context
-    assert row.round_number == row.message_count == row.model_request_count == 1
-    assert row.tool_count == row.retry_count == row.system_tokens == row.assistant_tokens == 0
-    assert row.tool_result_tokens == row.tool_definition_tokens == row.tool_result_ratio == 0
-    assert row.user_tokens == row.estimated_input_tokens == len(estimator.parts[0])
-    assert row.budget is None and first.peak_budget_round is None
-    assert first.warning_rounds is first.exceeded_rounds is None
+    assert row.round_number == row.model_request_count == 1 and row.message_count == 2
+    assert row.tool_count == 1
+    assert row.retry_count == row.assistant_tokens == 0
+    assert row.tool_result_tokens == row.tool_result_ratio == 0
+    assert row.tool_definition_tokens == len(estimator.parts[0])
+    assert row.system_tokens == len(estimator.parts[1])
+    assert row.user_tokens == len(estimator.parts[2])
+    assert (
+        row.estimated_input_tokens
+        == row.system_tokens + row.user_tokens + row.tool_definition_tokens
+    )
+    assert row.budget.input_budget_tokens == 131_072 and first.peak_budget_round is row
+    assert first.warning_rounds == first.exceeded_rounds == 0
     assert first.peak_reported_input_tokens is None and row.usage == TokenUsage()
     assert not first.usage_complete and second.usage_complete
     (again,) = second.context_rounds
     assert again is not row and again.round_number == 1
     assert second.peak_reported_input_tokens == 0 and again.usage == zero
-    assert second.cumulative_estimated_input_tokens == len(estimator.parts[1])
+    assert second.cumulative_estimated_input_tokens == sum(map(len, estimator.parts[3:]))
 
 
 def test_rounds_map_reused_ids_to_their_own_tools() -> None:
@@ -98,14 +117,17 @@ def test_rounds_map_reused_ids_to_their_own_tools() -> None:
         Message(role="assistant", content="结论", usage=TokenUsage(prompt_tokens=12)),
     )
     estimator = RecordingEstimator()
-    result = AgentLoop(model, [logs, events], system_prompt="只读", token_estimator=estimator).run(
-        "排查"
-    )
+    result = AgentLoop(
+        model,
+        registry=ToolRegistry([logs, events, ReadEvidence()]),
+        context_manager=ContextManager(token_estimator=estimator),
+        config=AgentConfig(),
+    ).run("排查")
     stats = result.stats
     first, second, third = stats.context_rounds
     assert [r.round_number for r in stats.context_rounds] == [1, 2, 3]
     assert [r.message_count for r in stats.context_rounds] == [2, 5, 7]
-    assert all(r.tool_count == 2 for r in stats.context_rounds)
+    assert all(r.tool_count == 3 for r in stats.context_rounds)
     definitions, system, user, batch, log, error, followup, event = estimator.parts
     assert json.loads(definitions) == [{"type": "function", "function": t} for t in model.tools[0]]
     assert first.tool_definition_tokens == third.tool_definition_tokens == len(definitions)
@@ -148,7 +170,13 @@ def test_unregistered_names_are_not_persisted_in_stats() -> None:
         ),
         Message(role="assistant", content="结束"),
     )
-    stats = AgentLoop(model).run("private-question").stats
+    stats = (
+        AgentLoop(
+            model, registry=ToolRegistry(), config=AgentConfig(), context_manager=ContextManager()
+        )
+        .run("private-question")
+        .stats
+    )
     row = stats.context_rounds[1]
     assert row.tool_result_tokens > 0
     assert row.tool_result_tokens_by_name == {"未知工具": row.tool_result_tokens}
@@ -171,7 +199,12 @@ def test_estimator_failure_never_retries_model(
             return invalid
 
     model = FakeLLM(Message(role="assistant", content="已完成"))
-    result = AgentLoop(model, tools=[], token_estimator=BrokenEstimator()).run("private-question")
+    result = AgentLoop(
+        model,
+        registry=ToolRegistry([ReadEvidence()]),
+        context_manager=ContextManager(token_estimator=BrokenEstimator()),
+        config=AgentConfig(),
+    ).run("private-question")
     assert result.final_answer == "已完成" and result.stats.model_request_count == 1
     assert result.stats.retry_count == 0 and len(model.histories) == 1
     text = '{"role":"user","content":"private-question"}'
@@ -187,7 +220,12 @@ def test_protocol_estimate_does_not_reject_a_custom_client_history() -> None:
         Message(role="assistant", tool_calls=[call], usage=TokenUsage(prompt_tokens=123)),
         Message(role="assistant", content="参数有误"),
     )
-    result = AgentLoop(model, [FakeTool({})], token_estimator=estimator).run("检查")
+    result = AgentLoop(
+        model,
+        registry=ToolRegistry([FakeTool({}), ReadEvidence()]),
+        context_manager=ContextManager(token_estimator=estimator),
+        config=AgentConfig(),
+    ).run("检查")
     assert result.stop_reason == "final_answer" and result.stats.tool_execution_count == 0
     assert model.histories[1][-1].tool_result.error_code == "invalid_arguments"
     assert math.isnan(model.histories[1][-2].tool_calls[0].arguments["service"])
@@ -214,15 +252,12 @@ def test_retry_and_last_unsent_batch() -> None:
             usage=TokenUsage(prompt_tokens=0),
         ),
     )
-    budget = ContextBudget(context_window=1000, reserved_output_tokens=100)
+    budget = ContextBudget(context_window=5000, reserved_output_tokens=100)
     result = AgentLoop(
-        model,
-        [tool],
-        max_steps=2,
-        token_estimator=estimator,
-        context_budget=budget,
-        clock=clock,
-        sleep=clock.sleep,
+        model.with_retry_options(sleep=clock.sleep),
+        registry=ToolRegistry([tool, ReadEvidence()]),
+        context_manager=ContextManager(token_estimator=estimator),
+        config=AgentConfig(max_steps=2, context_budget=budget),
     ).run("调查")
     assert result.stop_reason == "max_steps" and clock.waits == [1]
     assert model.histories[1] == model.histories[2] == result.messages[:-2]
@@ -231,13 +266,13 @@ def test_retry_and_last_unsent_batch() -> None:
     first, last = result.stats.context_rounds
     assert (first.model_request_count, first.retry_count) == (1, 0)
     assert (last.model_request_count, last.retry_count) == (2, 1)
-    assert last.message_count == 3 and last.usage.prompt_tokens == 0
+    assert last.message_count == 4 and last.usage.prompt_tokens == 0
     assert result.stats.peak_reported_input_tokens == 0
-    assert len(estimator.parts) == 4
+    assert len(estimator.parts) == 5
     assert "第一批" in estimator.parts[-1] and "未发送结果" not in str(estimator.parts)
     assert last.estimated_input_tokens == sum(map(len, estimator.parts))
     assert last.budget == budget.evaluate(sum(map(len, estimator.parts)))
-    assert last.budget.remaining_tokens == 900 - last.estimated_input_tokens
+    assert last.budget.remaining_tokens == budget.input_budget_tokens - last.estimated_input_tokens
     assert result.stats.peak_budget_round is last
     assert result.stats.cumulative_estimated_input_tokens == (
         first.estimated_input_tokens + last.estimated_input_tokens

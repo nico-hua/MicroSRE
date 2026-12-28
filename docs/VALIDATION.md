@@ -15,8 +15,8 @@ python -m pytest -v tests/integration/test_diagnosis.py
 - Redis、PostgreSQL、Payment 以及恢复后的 Redis 四类场景逐跳核对日志和 Span。Payment 另覆盖连接失败和超时两种表现。两个不同数据源的传输用同步屏障验证实际并发，回填顺序仍须匹配模型的请求顺序。
 - Exporter 用例用成功支付样本反驳数据库停机假设。证据不全用例覆盖截断、日志超时、空搜索、非法参数、修正查询和模型重试。重试前后模型收到相同历史，已执行工具不会重放。
 - FakeClock 测到的退避时间和未报告的 Token 不进入在线基线。默认 pytest 不访问模型或实验服务。
-- Phase 5.1 起，同一组回归还对照每次请求的消息数、8 个工具定义和已回填的工具名称，验证重试复用一条[上下文记录](CONTEXT.md)。下文的历史调查仅保留了累计用量，无法从中还原逐轮峰值。
-- Phase 5.2 的七个离线用例将可用输入预算设为 512 Token，确认首轮超出预算后仍能完成原调查。[模拟 HTTP 测试](../tests/test_openai_compatible.py)另行核对预算开关前后的请求正文和重试。此设置仅用于回归，未重跑下文的在线调查。
+- Phase 5.1 起，同一组回归还对照每次请求的消息数、8 个查询工具与 `read_evidence` 的定义和已回填的工具名称，验证重试复用一条[上下文记录](CONTEXT.md)。下文的历史调查仅保留了累计用量，无法从中还原逐轮峰值。
+- 七个离线用例使用 128K 窗口，输出与安全预留共 512 Token，逐轮核对实际输入的估算占比。[模拟 HTTP 测试](../tests/test_openai_compatible.py)另行核对恰好达到预算时的请求正文和重试。此设置仅用于回归，未重跑下文的在线调查。
 
 ### 真实实验与隔离
 
@@ -128,28 +128,33 @@ $question = @"
 @'
 import sys
 from contextlib import ExitStack, chdir
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from microsre.session import SessionManager
 from microsre.agent.loop import AgentLoop
-from microsre.agent.prompts import build_system_prompt
-from microsre.cli.display import format_answer, show_trace
-from microsre.config import load_llm_settings, resolve_max_steps
+from microsre.cli.display import format_result, show_trace
+from microsre.config import load_run_settings
+from microsre.context.manager import ContextManager
 from microsre.llm.openai_compatible import OpenAICompatibleClient
 from microsre.tools.loader import load_tool_registry
 
 if len(sys.argv) != 4 or sys.argv[1] != "--run-llm-live":
     raise SystemExit("Live investigation disabled")
-settings = load_llm_settings()
-steps = resolve_max_steps(None)
+settings, config = load_run_settings()
 with ExitStack() as stack:
     with chdir(sys.argv[2]):
         registry = stack.enter_context(load_tool_registry())
     client = stack.enter_context(OpenAICompatibleClient(settings=settings))
-    agent = AgentLoop(client, registry=registry, max_steps=steps,
-                      max_retries=settings.max_retries, system_prompt=build_system_prompt(steps),
-                      context_budget=settings.context_budget)
+    # 每个场景独立，禁止读写默认会话或复用其他场景的证据。
+    directory = Path(stack.enter_context(TemporaryDirectory()))
+    agent = AgentLoop(
+        llm=client, registry=registry, config=config, context_manager=ContextManager(),
+        session_manager=SessionManager(directory),
+    )
     result = agent.run(sys.argv[3])
     show_trace(result, set(registry.list_names()))
-    print(settings.model, steps, result.stats.usage_complete)
-    print(format_answer(result.final_answer or ""))
+    print(settings.model, config.max_steps, result.stats.usage_complete)
+    print(format_result(result) or result.stop_reason)
 '@ | python - --run-llm-live "$work" "$question"
 ```
 

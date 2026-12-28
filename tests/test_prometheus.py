@@ -10,6 +10,9 @@ from pydantic import JsonValue
 
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
+from microsre.agent.prompts import build_system_prompt
+from microsre.config import AgentConfig
+from microsre.context.manager import ContextManager
 from microsre.tools.prometheus.client import PrometheusClient, PrometheusResponseError
 from microsre.tools.prometheus.tools import ListMetrics
 from microsre.tools.registry import ToolRegistry
@@ -259,7 +262,9 @@ def test_concurrent_discovery_returns_paired_evidence_to_model() -> None:
     llm = FakeLLM(requests, again, Message(role="assistant", content="部分查询超时。"))
     with PrometheusClient(_URL, transport=httpx.MockTransport(respond)) as client:
         registry = ToolRegistry([ListMetrics(client)])
-        result = AgentLoop(llm, registry=registry).run("发现指标")
+        result = AgentLoop(
+            llm, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+        ).run("发现指标")
     user = Message(role="user", content="发现指标")
     timeout = ToolResult(
         tool_call_id="slow", status="error", error_code="tool_timeout", error="工具执行超时"
@@ -267,6 +272,7 @@ def test_concurrent_discovery_returns_paired_evidence_to_model() -> None:
     found = ToolResult(
         tool_call_id="ok",
         status="success",
+        evidence_id="E001",
         result={
             "source": "prometheus",
             "metrics": ["payment_total"],
@@ -275,6 +281,7 @@ def test_concurrent_discovery_returns_paired_evidence_to_model() -> None:
         },
     )
     assert llm.histories[1] == [
+        Message(role="system", content=build_system_prompt(10)),
         user,
         requests,
         Message(role="tool", tool_result=timeout),
@@ -283,6 +290,7 @@ def test_concurrent_discovery_returns_paired_evidence_to_model() -> None:
     final = ToolResult(
         tool_call_id="all",
         status="success",
+        evidence_id="E002",
         result={
             "source": "prometheus",
             "metrics": ["up"],

@@ -93,7 +93,6 @@ class ExecutionStats(BaseModel, extra="forbid"):
     usage: TokenUsage = Field(default_factory=TokenUsage)
     usage_complete: bool = True
     context_rounds: list[ContextRound] = Field(default_factory=list)
-    compression_enabled: bool = False
     history_compaction_count: int = 0
     summary_request_count: int = 0
     summary_retry_count: int = 0

@@ -65,7 +65,7 @@ def test_trace_pairs_by_id_within_each_round(capsys: pytest.CaptureFixture[str])
             elapsed_seconds=1.25,
         ),
     )
-    show_trace(result, {"fake_logs", "list_metrics"}, evidence_enabled=True)
+    show_trace(result, {"fake_logs", "list_metrics"})
     trace = capsys.readouterr().err
     assert "1.25" in trace and "异常原文" not in trace and "结论" not in trace
     assert "limit=3" in trace and "limit=5" in trace
@@ -129,7 +129,6 @@ def test_trace_distinguishes_compression_estimates_from_usage(
 ) -> None:
     """压缩汇总以累计输入作分母，服务端用量独立展示。"""
     stats = ExecutionStats(
-        compression_enabled=True,
         context_rounds=[
             ContextRound(round_number=1, message_count=1, tool_count=2, user_tokens=20),
             ContextRound(
@@ -152,7 +151,7 @@ def test_trace_distinguishes_compression_estimates_from_usage(
         stop_reason="final_answer",
         stats=stats,
     )
-    show_trace(result, {"list_metrics"}, evidence_enabled=True)
+    show_trace(result, {"list_metrics"})
     trace = capsys.readouterr().err
     assert "工具结果压缩（本地估算）" in trace and "按轮累计展示 1 次" in trace
     assert "压缩前 100" in trace and "压缩后 70" in trace

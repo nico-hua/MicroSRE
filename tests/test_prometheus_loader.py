@@ -15,7 +15,9 @@ from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
 from microsre.agent.stats import ExecutionStats
 from microsre.cli import app
+from microsre.config import AgentConfig
 from microsre.config.tools import ToolConfigurationError, load_tool_settings
+from microsre.context.manager import ContextManager
 from microsre.tools.loader import ToolLoadError, load_tool_registry
 from tests.fakes import BUILTIN_NAMES, FakeLLM
 
@@ -224,7 +226,9 @@ def test_discovery_and_query_run_concurrently_in_order(
         Message(role="assistant", tool_calls=calls), Message(role="assistant", content="完成")
     )
     with load_tool_registry() as registry:
-        result = AgentLoop(model, registry=registry).run("列出指标并检查抓取状态")
+        result = AgentLoop(
+            model, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+        ).run("列出指标并检查抓取状态")
     assert len(clients) == 1 and clients[0].is_closed
     names, values = (item.tool_result for item in model.histories[1][-2:])
     assert names and names.tool_call_id == "names" and isinstance(names.result, dict)
@@ -267,7 +271,9 @@ def test_model_discovers_and_queries_metric(config_file: Path, clients: list[htt
 
     llm = FakeLLM(Message(role="assistant", tool_calls=[discover]), query, answer)
     with load_tool_registry() as registry:
-        result = AgentLoop(llm, registry=registry).run("请先确认指标名，再检查 node-a 的抓取状态")
+        result = AgentLoop(
+            llm, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+        ).run("请先确认指标名，再检查 node-a 的抓取状态")
     assert result.final_answer == "node-a 的抓取状态为 0"
     assert result.model_call_count == 3 and result.stats.tool_execution_count == 2
     assert llm.histories[2] == result.messages[:-1]

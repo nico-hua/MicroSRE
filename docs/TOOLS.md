@@ -1,6 +1,6 @@
 # Agent 工具设计
 
-MicroSRE 默认按顺序注册四个内置工具，即 `get_current_time` 和[三个终止工具](#终止工具) `submit_report`、`ask_user`、`reply_to_user`。Prometheus、Loki、Tempo 和 Docker 可独立启用。下表列出查询和证据读取工具。
+MicroSRE 默认依次注册五个内置工具，分别是 `get_current_time`、[三个终止工具](#终止工具)（`submit_report`、`ask_user`、`reply_to_user`）和 [read_evidence](#read_evidence)。Prometheus、Loki、Tempo 和 Docker 可独立启用。下表列出查询和证据读取工具。
 
 | 工具 | 适合回答的问题 | 数据来源 | 何时可用 |
 | --- | --- | --- | --- |
@@ -12,9 +12,9 @@ MicroSRE 默认按顺序注册四个内置工具，即 `get_current_time` 和[�
 | [`get_trace`](#get_trace) | 给定一次请求，哪个服务在等待下游？错误如何向上传播？ | Tempo 调用树 | 启用 Tempo |
 | [`get_containers`](#get_containers) | 哪些实例仍在运行？已停止的实例何时退出？ | 本机 Compose 项目容器 | 启用 Docker |
 | [`get_container_events`](#get_container_events) | 异常窗口内哪些容器停止、启动或改变了健康状态？ | 本机 Docker 事件历史 | 启用 Docker |
-| [`read_evidence`](#read_evidence) | 能否核对刚才查询里的一条记录，不重复访问数据源？ | 当前调查的内存快照 | `tools.evidence_enabled = true`，仅在调查内可用 |
+| [`read_evidence`](#read_evidence) | 能否核对刚才查询里的一条记录，不重复访问数据源？ | 当前会话的证据快照 | 默认注册，执行时绑定会话 |
 
-还可以通过 [MCP 接入外部工具](#mcp-外部工具)。在当前工作目录运行 `python -m microsre tools list` 可查看命令级工具，包含选中的终止工具，不含调查内的 `read_evidence`。该命令无需模型配置，不请求 Prometheus、Loki 或 Tempo，不启动 Docker 子进程，但会连接已启用的 MCP 服务发现工具。
+还可以通过 [MCP 接入外部工具](#mcp-外部工具)。在当前工作目录运行 `python -m microsre tools list` 可查看命令级工具，默认包含 `read_evidence` 和三个终止工具。该命令无需模型配置，不请求 Prometheus、Loki 或 Tempo，不启动 Docker 子进程，但会连接已启用的 MCP 服务发现工具。
 
 下文的查询示例中，输入是模型提交的 `arguments`，输出是工具成功时的 `result`。
 
@@ -469,17 +469,17 @@ MicroSRE 默认按顺序注册四个内置工具，即 `get_current_time` 和[�
 
 ## read_evidence
 
-**按编号复核本次调查中已返回的记录。** 例如，先从 Loki 取得一批日志，后续需要核对其中一笔请求的 `trace_id` 时，可以直接读快照。若原始消息已包含足够的信息，直接使用即可。要获取更新的数据或原查询未返回的记录，需要调整查询后访问数据源。
+**按编号复核当前会话中已返回的记录。** 例如，先从 Loki 取得一批日志，后续需要核对其中一笔请求的 `trace_id` 时，可以直接读快照。若原始消息已包含足够的信息，直接使用即可。要获取更新的数据或原查询未返回的记录，需要调整查询后访问数据源。
 
-在 `tools.toml` 的 `[tools]` 下设置 `evidence_enabled = true`。每次调查从 `E001` 开始。Prometheus、Loki、Tempo、Docker 和白名单 MCP 工具查询成功后，回填的 `ToolResult` 在 `result` 同级附上 `evidence_id`。空结果、未找到 Trace 的成功响应和已截断结果同样编号。系统时间、失败请求和读取本身不编号。
+默认注册 `read_evidence`，每次 `run()` 将其绑定到当前会话的证据库。若显式指定工具清单且未选中它，系统仍保存快照，但不会精简单条工具结果。系统提示词直接说明五个内置工具的用途，模型按本轮实际收到的工具定义调用。当前会话从 `E001` 连续编号，跨次 `ask` 共用，`clear` 后重新开始。历史证据只描述当时的状态。Prometheus、Loki、Tempo、Docker 和白名单 MCP 工具查询成功后，回填的 `ToolResult` 在 `result` 同级附上 `evidence_id`。空结果、未找到 Trace 的成功响应和已截断结果同样编号。系统时间、失败请求和读取本身不编号。
 
-注册器先保存完整快照，随后 `ContextManager.build_tool_messages()` 按需[压缩单条工具结果](CONTEXT.md#工具结果压缩)。`result.compressed=true` 表示调查历史中的这条消息只展示部分记录或样本。`count` 是快照记录数，`shown_count` 和 `omitted_count` 表示展示和省略的记录数。`offset` 指向记录在快照中的原始位置。矩阵按序列读取，`omitted_samples` 在每条序列内单独统计。需要核实时，用 `evidence_id`、`offset` 和 `limit=1` 读取完整记录。`truncated` 描述原查询，`page_truncated` 只描述当前页。
+注册器先保存完整快照，随后 `ContextManager.build_tool_messages()` 在估算超过阈值（默认 2,048 Token）时尝试[压缩单条工具结果](CONTEXT.md#工具结果压缩)。`result.compressed=true` 表示调查历史中的这条消息只展示部分记录或样本。`count` 是快照记录数，`shown_count` 和 `omitted_count` 表示展示和省略的记录数。`offset` 指向记录在快照中的原始位置。矩阵按序列读取，`omitted_samples` 在每条序列内单独统计。需要核实时，用 `evidence_id`、`offset` 和 `limit=1` 读取完整记录。`truncated` 描述原查询，`page_truncated` 只描述当前页。
 
-若开启[历史压缩](CONTEXT.md#历史压缩与增量摘要)，主模型可能只看到早期查询的摘要与证据编号。例如，摘要保留了日志查询 `E001`，但缺少某条日志的 `trace_id`。可按编号读取对应页，从日志取出标识，再调用 [get_trace](#get_trace)，无需重新查询 Loki。回读页不做单条压缩。该轮变成早期历史后，整批消息仍可能纳入摘要。摘要没有提及某条记录，不能证明它不存在。
+若触发[历史压缩](CONTEXT.md#历史压缩与增量摘要)，主模型可能只看到早期查询的摘要与证据编号。例如，摘要保留了日志查询 `E001`，但缺少某条日志的 `trace_id`。可按编号读取对应页，从日志取出标识，再调用 [get_trace](#get_trace)，无需重新查询 Loki。回读页不做单条压缩。该轮变成早期历史后，整批消息仍可能纳入摘要。摘要没有提及某条记录，不能证明它不存在。
 
 | 参数 | 约束 |
 | --- | --- |
-| `evidence_id` | 必填，使用本次调查已返回的编号，如 `E001`。编号仅在当前调查内有效。 |
+| `evidence_id` | 必填，使用当前会话已返回的编号，如 `E001`。编号仅在当前会话内有效。 |
 | `offset` | 从 0 开始的记录偏移，默认 0，非负整数。 |
 | `limit` | 最多读取的完整记录数，默认 10，范围 1 至 50。 |
 
@@ -510,7 +510,7 @@ MicroSRE 默认按顺序注册四个内置工具，即 `get_current_time` 和[�
 ### 如何读取一页
 
 - [AgentRunner](../microsre/agent/runner.py) 每轮调用 `ToolRegistry.execute_for_step(calls, round_number=...)`。注册器复用 `execute_batch()` 执行请求，核对整批 ID 后才按请求顺序保存证据。直接调用 `execute()` 或 `execute_batch()` 不会自动编号。
-- [ReadEvidence](../microsre/tools/evidence.py) 只查本次调查的 [EvidenceStore](../microsre/diagnosis/evidence.py)。整批执行完才保存新证据，同批请求不能提前读取。不存在的编号和非法参数返回 `invalid_arguments`。连续第 4 次相同读取仍会收到 `duplicate_call`。
+- [ReadEvidence](../microsre/tools/builtin/read_evidence.py) 只查当前会话的 [EvidenceStore](../microsre/diagnosis/evidence.py)。整批执行完才保存新证据，同批请求不能提前读取。不存在的编号和非法参数返回 `invalid_arguments`。连续第 4 次相同读取仍会收到 `duplicate_call`。
 - `data` 统一返回列表。按原结果的 `metrics` 名称或 `data` 记录分页，矩阵的一条序列视为一条记录。Prometheus 标量或字符串样本对作为整体，例如 `[[1767225600,"0"]]`。MCP 读取 `content`，保留服务名和工具名。普通文本和非列表结果各占一条。
 - `total` 仅统计快照内可读的记录。`count` 是当页实际返回数。若 `has_more=true`，下次将 `offset` 增加 `count`。偏移达到或超过总数时返回空页。
 - 每页紧凑 UTF-8 JSON 最多 16 KiB。`page_truncated=true` 表示有整条记录因本页空间不足而未返回。若此时 `count=0`，单条记录已放不下，可将偏移增加 1 跳过这条并说明缺口。普通空页不会设置这个标志。
@@ -518,7 +518,7 @@ MicroSRE 默认按顺序注册四个内置工具，即 `get_current_time` 和[�
 
 ### 在 Python 中核对证据
 
-使用 [AgentLoop 返回的 result](../README.md#工具调用) 即可读取。`result.messages` 保留交互顺序和写入时的工具消息。即使消息已经精简或在后续请求中由摘要代替，`get_evidence()` 仍返回工具实际交付的脱敏快照副本，原工具连接关闭后也可用。下一次 `run()` 会建立新的证据库。
+使用 [AgentLoop 返回的 result](../README.md#工具调用) 即可读取。`result.messages` 保留交互顺序和写入时的工具消息。即使消息已经精简或在后续请求中由摘要代替，`get_evidence()` 仍返回工具实际交付的脱敏快照副本，原工具连接关闭后也可用。下一次 `run()` 从会话恢复独立的证据副本，新增记录不会改变先前的返回值。`round_number` 从每次用户输入的第一轮重新计数，跨输入引用请使用 `evidence_id`。
 
 ```python
 for item in result.evidence_index:
@@ -533,15 +533,17 @@ if entry is not None:
 
 ## 终止工具
 
-`AgentLoop(llm)` 和 `ToolRegistry()` 默认包含下表三个工具。传入工具列表时只使用所列工具。通过 `load_tool_registry()` 加载时，可用 [`tools.builtin` 选择内置工具](CLI.md#查看和选择工具)。CLI 的 `ask` 暂时关闭终止工具，仍返回文本。
+在创建 `AgentLoop` 前完成工具注册。`ToolRegistry()` 默认包含下表三个工具，`ToolRegistry([tool])` 只使用所列工具。通过 `load_tool_registry()` 加载时，可用 [`tools.builtin` 选择内置工具](CLI.md#查看和选择工具)。CLI 的 `ask` 按实际选择注册并展示对应结果。
 
 | 工具 | 模型提交的参数 | 成功时的 `AgentResult` |
 | --- | --- | --- |
-| [`submit_report`](../microsre/tools/builtin/submit_report.py) | 直接传入[诊断报告](ARCHITECTURE.md#结构化故障诊断报告)的全部字段，无需外层 `report`。引用列表和正文中的证据编号都必须来自本次调查。 | `result.report` 为校验后的报告。没有可引用的证据时，可提交不含引用的 `insufficient_evidence` 报告，在 `pending_checks` 中写明待核实项。 |
-| [`ask_user`](../microsre/tools/builtin/ask_user.py) | `question` 只问一个关键问题，`options` 提供 2 至 5 个清理后互不重复的非空文本选项。问题和选项均不得索取凭据。 | `result.clarification` 包含问题和选项。用户也可自由作答。工具不等待输入，当前不支持恢复会话。 |
+| [`submit_report`](../microsre/tools/builtin/submit_report.py) | 直接传入[诊断报告](ARCHITECTURE.md#结构化故障诊断报告)的全部字段，无需外层 `report`。引用列表和正文中的证据编号都必须来自当前会话。 | `result.report` 为校验后的报告。没有可引用的证据时，可提交不含引用的 `insufficient_evidence` 报告，在 `pending_checks` 中写明待核实项。 |
+| [`ask_user`](../microsre/tools/builtin/ask_user.py) | `question` 只问一个关键问题，`options` 提供 2 至 5 个清理后互不重复的非空文本选项。问题和选项均不得索取凭据。 | `result.clarification` 包含问题和选项。用户也可自由作答。工具直接返回。下一次 `ask` 把原始输入追加为用户消息，模型结合选项理解编号或自由回答。 |
 | [`reply_to_user`](../microsre/tools/builtin/reply_to_user.py) | `message` 为回复正文，清理后不能为空。 | `result.final_answer` 为清理后的文本。 |
 
-终止工具必须单独调用。若与普通工具混用或同时请求多个终止工具，整批都不执行，按每个 `tool_call_id` 回填错误。单独调用沿用参数校验和执行流程，不生成证据。成功或失败都在回填后立即[结束调查](ARCHITECTURE.md#停止原因与调查结果)。
+终止工具必须单独调用。若与普通工具混用或同时请求多个终止工具，整批都不执行，按每个 `tool_call_id` 回填错误。单独调用沿用参数校验和执行流程，不生成证据。参数、引用或执行失败时回填安全错误，模型可在剩余轮次修正或补查证据。失败的终止批次只留调用名、标识、空参数对象和逐项错误，不保存被拒绝的原始参数。
+
+成功后立即[结束本次执行](ARCHITECTURE.md#停止原因与调查结果)。校验、脱敏后的完整内容保存在助手调用参数，交给调用方的业务输出从执行结果取得。历史中的 `tool.result` 只保留短回执，`ask_user` 为“等待用户回复”，`reply_to_user` 为“已成功回复用户”，`submit_report` 为“诊断报告已成功提交”。终止动作不自动重试，也不占用普通工具的连续重复次数。
 
 ## MCP 外部工具
 

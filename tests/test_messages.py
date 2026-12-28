@@ -12,9 +12,8 @@ from microsre.agent.messages import AgentResult, Message, ToolCall, ToolResult
         ("final_answer", {}),
         ("reply_to_user", {"final_answer": " "}),
         ("ask_user", {"final_answer": "问题"}),
-        ("submit_report", {"terminal_error": "拒绝"}),
+        ("submit_report", {"final_answer": "拒绝"}),
         ("max_steps", {"final_answer": "中间说明"}),
-        ("terminal_error", {"terminal_error": "拒绝", "final_answer": "回答"}),
         (
             "reply_to_user",
             {

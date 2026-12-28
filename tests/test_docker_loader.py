@@ -14,7 +14,8 @@ from typer.testing import CliRunner
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
 from microsre.cli import app
-from microsre.config import DockerSettings, load_tool_settings
+from microsre.config import AgentConfig, DockerSettings, load_tool_settings
+from microsre.context.manager import ContextManager
 from microsre.tools.docker.client import DockerClient
 from microsre.tools.loader import ToolLoadError, load_tool_registry
 from microsre.tools.loki.client import LokiClient
@@ -98,7 +99,7 @@ def test_list_without_docker(config_file: Path, config: str, expected: list[str]
     assert load_tool_settings().docker.project == PROJECT
     with (
         patch("microsre.tools.loader.DockerClient", wraps=DockerClient) as create,
-        patch("microsre.cli.app.load_llm_settings", side_effect=AssertionError),
+        patch("microsre.cli.app.load_run_settings", side_effect=AssertionError),
     ):
         result = CliRunner().invoke(app, ["tools", "list"])
     create.assert_called_once_with(PROJECT)
@@ -149,7 +150,7 @@ def _feedback(message: Message, call_id: str) -> dict[str, Any]:
 
 def test_docker_evidence_keeps_empty_snapshots_and_event_window(config_file: Path) -> None:
     """区分容器查询失败与查无记录，历史为空时也保留窗口及有限保留标记。"""
-    config_file.write_text("[tools]\nevidence_enabled=true\n" + DOCKER, encoding="utf-8")
+    config_file.write_text("[tools]\n" + DOCKER, encoding="utf-8")
     window = {"start": "2025-01-01T00:00:00Z", "end": "2025-01-01T00:05:00Z"}
 
     def docker(command: list[str], timeout_seconds: float) -> str:
@@ -172,7 +173,12 @@ def test_docker_evidence_keeps_empty_snapshots_and_event_window(config_file: Pat
         ),
         load_tool_registry() as registry,
     ):
-        result = AgentLoop(model, registry=registry, max_steps=1).run("核对容器和历史")
+        result = AgentLoop(
+            model,
+            registry=registry,
+            config=AgentConfig(max_steps=1),
+            context_manager=ContextManager(),
+        ).run("核对容器和历史")
 
     failed = result.messages[-3].tool_result
     assert failed and failed.error_code == "execution_error" and failed.evidence_id is None
@@ -267,7 +273,9 @@ def test_agent_follows_loki_dependency(config_file: Path) -> None:
         ),
         load_tool_registry() as registry,
     ):
-        result = AgentLoop(model, registry=registry).run("核对依赖超时前后的容器状态。")
+        result = AgentLoop(
+            model, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+        ).run("核对依赖超时前后的容器状态。")
     assert result.final_answer == "redis 当前运行，故障窗口内曾停止。"
     assert result.tool_call_count == result.stats.tool_execution_count == 3
     assert result.model_call_count == 3 and model.histories[-1] == result.messages[:-1]

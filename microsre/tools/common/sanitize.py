@@ -9,11 +9,11 @@ _HIDDEN = "[已隐藏]"
 SENSITIVE_FIELD = re.compile(
     r"api[ _-]?key|token|secret|password|passwd|pwd|authorization|cookie|"
     r"private[ _-]?key|access[ _-]?key|idempotency[ _-]?key|session[ _-]?id|"
-    r"\bauth\b|credentials?",
+    r"\bauth\b|credentials?|密码|密钥|秘钥|口令|令牌|私钥",
     re.I,
 )
 _CREDENTIAL = re.compile(
-    rf"""(?i)((?:{SENSITIVE_FIELD.pattern})["']?\s*[:=]\s*(?:bearer\s+|basic\s+)?"""
+    rf"""(?i)((?:{SENSITIVE_FIELD.pattern})["']?\s*[:=：]\s*(?:bearer\s+|basic\s+)?"""
     r"""|\b(?:bearer|basic)\s+)(?:"[^"\n]*(?:"|$)|'[^'\n]*(?:'|$)|[^\s,}]+)"""
 )
 

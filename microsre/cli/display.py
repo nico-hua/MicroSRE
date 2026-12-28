@@ -24,7 +24,7 @@ from microsre.llm.exceptions import (
     LLMTimeoutError,
     LLMUnsupportedToolError,
 )
-from microsre.tools.evidence import ReadEvidence
+from microsre.tools.builtin.read_evidence import ReadEvidence
 
 
 def format_model_error(error: LLMError) -> str:
@@ -59,6 +59,45 @@ def format_answer(answer: str) -> str:
         text,
     )
     return re.sub(r"(?a)\bsk-[a-zA-Z0-9_-]{8,}", "[已隐藏]", text).strip()
+
+
+def format_result(result: AgentResult) -> str:
+    """渲染已校验的业务输出，不读取工具参数或等待用户输入。"""
+    if result.clarification is not None:
+        request = result.clarification
+        lines = [request.question]
+        lines.extend(f"{index}. {option}" for index, option in enumerate(request.options, 1))
+        lines.append("请用下一次 ask 输入选项编号或补充说明。")
+        return format_answer("\n".join(lines))
+    report = result.report
+    if report is None:
+        return format_answer(result.final_answer or "")
+    assessment = {
+        "anomaly_detected": "发现异常",
+        "no_anomaly_observed": "调查范围内未观察到异常",
+        "insufficient_evidence": "证据不足",
+    }[report.assessment]
+    lines = [f"诊断报告 · {assessment}", report.summary]
+    if report.affected_services:
+        lines.append("受影响服务：" + "、".join(report.affected_services))
+    for fact in report.findings:
+        lines.append(f"事实：{fact.description} [{', '.join(fact.evidence_ids)}]")
+    for index, cause in enumerate(report.hypotheses, 1):
+        lines.append(f"候选根因 {index}：{cause.description}")
+        for label, claims in (
+            ("支持", cause.supporting_evidence),
+            ("反驳", cause.counter_evidence),
+        ):
+            for claim in claims:
+                lines.append(f"  {label}：{claim.description} [{', '.join(claim.evidence_ids)}]")
+    for step in report.propagation:
+        lines.append(
+            f"传播：{step.source} → {step.target}，{step.description} "
+            f"[{', '.join(step.evidence_ids)}]"
+        )
+    lines.extend(f"待确认：{item}" for item in report.pending_checks)
+    lines.extend(f"建议：{item}" for item in report.recommendations)
+    return format_answer("\n".join(lines))
 
 
 def _tool_label(name: str, tool_names: set[str]) -> str:
@@ -128,7 +167,9 @@ def _show_budget(console: Console, stats: ExecutionStats) -> None:
     )
 
 
-def _show_context(console: Console, stats: ExecutionStats, tool_names: set[str]) -> None:
+def _show_context(
+    console: Console, stats: ExecutionStats, tool_names: set[str], current_names: set[str]
+) -> None:
     """逐轮对照本地估算和服务端用量，并展示估算输入峰值轮的工具结果构成。"""
     peak = stats.peak_context
     if peak is None:
@@ -175,7 +216,8 @@ def _show_context(console: Console, stats: ExecutionStats, tool_names: set[str])
     # 多个未注册名称共用一个展示项，仍保留它们贡献的全部 Token。
     counts: Counter[str] = Counter()
     for name, tokens in peak.tool_result_tokens_by_name.items():
-        counts[_tool_label(name, tool_names)] += tokens
+        label = _tool_label(name, tool_names) if name in current_names else "历史工具结果"
+        counts[label] += tokens
     if counts:
         details = "    ".join(f"{label} {tokens}" for label, tokens in counts.most_common())
         console.print(f"峰值轮工具结果（估算 Token）  {details}")
@@ -183,30 +225,29 @@ def _show_context(console: Console, stats: ExecutionStats, tool_names: set[str])
         f"按轮累计估算输入 {stats.cumulative_estimated_input_tokens}"
         f"    实际输入峰值 {_token_count(stats.peak_reported_input_tokens)}（仅计服务端已报告值）"
     )
-    if stats.compression_enabled:
-        console.print(
-            f"工具结果压缩（本地估算）    按轮累计展示 {stats.compressed_result_count} 次"
-        )
-        console.print(
-            f"压缩前 {stats.cumulative_estimated_input_tokens_before_compression} Token"
-            f"    压缩后 {stats.cumulative_estimated_input_tokens} Token"
-            f"    节省 {stats.saved_tokens} Token（{stats.savings_ratio:.1%}）"
-        )
+    console.print(f"工具结果压缩（本地估算）    按轮累计展示 {stats.compressed_result_count} 次")
+    console.print(
+        f"压缩前 {stats.cumulative_estimated_input_tokens_before_compression} Token"
+        f"    压缩后 {stats.cumulative_estimated_input_tokens} Token"
+        f"    节省 {stats.saved_tokens} Token（{stats.savings_ratio:.1%}）"
+    )
 
 
-def show_trace(
-    result: AgentResult, tool_names: set[str], *, evidence_enabled: bool = False
-) -> None:
+def show_trace(result: AgentResult, tool_names: set[str]) -> None:
     """调查结束后将脱敏记录和执行循环的统计写入标准错误。"""
-    # 命令级注册器不包含仅在本次调查内注册的读取工具。
-    if evidence_enabled:
-        tool_names = tool_names | {ReadEvidence.name}
+    # 显式工具清单可能未列出调查时补入的读取工具。
+    tool_names = tool_names | {ReadEvidence.name}
     console = Console(stderr=True, markup=False, highlight=False)
     table = Table(box=box.SIMPLE, header_style="bold cyan", padding=(0, 1))
     for label in ("序号", "工具", "参数摘要", "状态"):
         table.add_column(label)
 
-    for index, message in enumerate(result.messages):
+    # 新输入之后才是本次调用，历史中的调用 ID 可能被重复使用。
+    start = next(
+        (i for i in reversed(range(len(result.messages))) if result.messages[i].role == "user"), 0
+    )
+    current_names = set()
+    for index, message in enumerate(result.messages[start:], start):
         if not message.tool_calls:
             continue
         # ID 只在同一轮内唯一。取该轮紧随其后的结果，按 ID 配对、按请求顺序展示。
@@ -218,20 +259,21 @@ def show_trace(
         }
         for call in message.tool_calls:
             name = _tool_label(call.name, tool_names)
+            current_names.add(name)
             table.add_row(
                 str(table.row_count + 1),
                 name,
                 _argument_summary(call),
                 _status(
                     results.get(call.tool_call_id),
-                    reading_evidence=evidence_enabled and name == ReadEvidence.name,
+                    reading_evidence=name == ReadEvidence.name,
                 ),
             )
     if table.row_count:
         console.print(table)
 
     stats = result.stats
-    _show_context(console, stats, tool_names)
+    _show_context(console, stats, tool_names, current_names)
     _show_budget(console, stats)
     model = "主模型" if stats.summary_request_count else "模型"
     console.print(

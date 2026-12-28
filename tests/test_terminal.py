@@ -45,7 +45,7 @@ def test_terminal_tools_expose_the_parameter_models_directly() -> None:
 
 
 def test_submit_report_checks_the_current_store_at_execution() -> None:
-    """装配后取得的证据可用于提交，其他调查和未开启证据的工具不可复用。"""
+    """装配后取得的证据可用于提交，其他会话和未绑定证据库的工具不可复用。"""
     store = EvidenceStore()
     submit = SubmitReport(store)
     store.save(tool_name="query_loki", tool_call_id="logs", round_number=1, result=[])
@@ -62,7 +62,7 @@ def test_submit_report_checks_the_current_store_at_execution() -> None:
 
 
 def test_submit_report_without_evidence_allows_pending_checks_but_no_references() -> None:
-    """未启用证据时可以说明信息不足，正文引用同样须通过编号校验。"""
+    """没有证据时可以说明信息不足，正文引用同样须通过编号校验。"""
     submit = SubmitReport(None)
     assert submit.execute(_report(summary="日志 token=private-marker")) == _report(
         summary="日志 token=[已隐藏]"

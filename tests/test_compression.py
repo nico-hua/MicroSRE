@@ -7,6 +7,7 @@ import pytest
 
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
+from microsre.config import AgentConfig
 from microsre.context.budget import ContextBudget
 from microsre.context.compression import ToolResultCompressor
 from microsre.context.manager import ContextManager
@@ -14,8 +15,8 @@ from microsre.context.stats import estimate_context, estimate_tool_tokens
 from microsre.context.tokens import HeuristicTokenEstimator
 from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.base import describe_tool
+from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.common.results import MAX_RESULT_BYTES, json_size
-from microsre.tools.evidence import ReadEvidence
 from microsre.tools.registry import ToolRegistry
 from tests.fakes import FakeLLM, FakeTool
 
@@ -109,11 +110,11 @@ def test_rejects_series_that_only_fits_without_pagination_metadata() -> None:
     assert result is original
 
 
-@pytest.mark.parametrize("invalid", [0, -1, True, 2.5])
+@pytest.mark.parametrize("invalid", [None, 0, -1, True, 2.5])
 def test_invalid_threshold(invalid: Any) -> None:
     """直接注入的阈值也必须为正整数。"""
-    with pytest.raises(ValueError, match="正整数"):
-        AgentLoop(FakeLLM(), tool_result_compression_threshold_tokens=invalid)
+    with pytest.raises(ValueError, match="tool_result_compression_threshold_tokens"):
+        AgentConfig(tool_result_compression_threshold_tokens=invalid)
     with pytest.raises(ValueError, match="正整数"):
         ToolResultCompressor(invalid, EvidenceStore())
 
@@ -214,8 +215,10 @@ def test_incremental_cache_and_budget_follow_sent_messages(monkeypatch: pytest.M
     before = estimate_context(history, definitions, Counter(), None).estimated_input_tokens
     manager = ContextManager(
         estimator,
-        ContextBudget(context_window=before - 1),
-        tool_result_compression_threshold_tokens=1,
+        config=AgentConfig(
+            context_budget=ContextBudget(context_window=before - 1),
+            tool_result_compression_threshold_tokens=1,
+        ),
         evidence_store=store,
     )
     history[1:] = manager.build_tool_messages([call], [original])
@@ -270,7 +273,7 @@ def test_parallel_results_and_repeated_call_ids_are_isolated_by_round() -> None:
             return _vector(arguments["service"])
 
     tool = ParallelQuery({}, "query_prometheus")
-    registry = ToolRegistry([tool], evidence_enabled=True)
+    registry = ToolRegistry([tool, ReadEvidence()])
     batch = Message(
         role="assistant",
         tool_calls=[
@@ -280,7 +283,10 @@ def test_parallel_results_and_repeated_call_ids_are_isolated_by_round() -> None:
     )
     model = FakeLLM(batch, batch, batch)
     result = AgentLoop(
-        model, registry=registry, max_steps=3, tool_result_compression_threshold_tokens=1
+        model,
+        registry=registry,
+        config=AgentConfig(max_steps=3, tool_result_compression_threshold_tokens=1),
+        context_manager=ContextManager(),
     ).run("检查服务")
     assert result.stop_reason == "max_steps" and len(result.evidence_index) == 6
     assert result.stats.tool_execution_count == result.stats.tool_call_count == 6

@@ -1,5 +1,6 @@
-"""按调查保存查询结果，索引与模型历史分开管理。"""
+"""按会话保存查询结果，索引与模型历史分开管理。"""
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -11,7 +12,7 @@ from microsre.tools.common.sanitize import redact
 EVIDENCE_ID_PATTERN = r"^E(?:00[1-9]|0[1-9][0-9]|[1-9][0-9]{2,})$"
 
 
-class Evidence(BaseModel, frozen=True):
+class Evidence(BaseModel, frozen=True, extra="forbid"):
     """一次成功查询的来源与结果快照，采集时间为整批回填时的 UTC 时间。"""
 
     evidence_id: str = Field(pattern=EVIDENCE_ID_PATTERN)
@@ -25,9 +26,17 @@ class Evidence(BaseModel, frozen=True):
 class EvidenceStore:
     """只在批次完成后写入，执行工具期间允许多个线程读取已完成批次。"""
 
-    def __init__(self) -> None:
-        """从空索引开始，编号在当前调查内唯一。"""
+    def __init__(self, snapshots: Sequence[Evidence] = ()) -> None:
+        """按原始顺序恢复独立快照，拒绝跳号和重复编号。"""
         self._entries: dict[str, Evidence] = {}
+        for index, entry in enumerate(snapshots, 1):
+            if entry.evidence_id != f"E{index:03d}":
+                raise ValueError("会话证据编号必须从 E001 连续递增")
+            self._entries[entry.evidence_id] = entry.model_copy(deep=True)
+
+    def export(self) -> list[Evidence]:
+        """按编号导出完整副本，保留来源、调用标识、采集时间及原始数据范围。"""
+        return [entry.model_copy(deep=True) for entry in self._entries.values()]
 
     def save(
         self, *, tool_name: str, tool_call_id: str, round_number: int, result: JsonValue

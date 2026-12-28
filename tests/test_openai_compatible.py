@@ -17,9 +17,12 @@ from typer.testing import CliRunner
 
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import AgentResult, Message, ToolCall, ToolResult
-from microsre.config import LLMSettings, load_llm_settings
+from microsre.agent.prompts import build_system_prompt
+from microsre.config import AgentConfig, LLMSettings, load_llm_settings, load_run_settings
 from microsre.context.budget import ContextBudget
+from microsre.context.manager import ContextManager
 from microsre.context.tokens import HeuristicTokenEstimator
+from microsre.diagnosis.evidence import EvidenceStore
 from microsre.diagnosis.report import DiagnosisReport
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
@@ -33,8 +36,11 @@ from microsre.llm.exceptions import (
     LLMUnsupportedToolError,
 )
 from microsre.llm.openai_compatible import OpenAICompatibleClient
-from microsre.tools.base import ToolDefinition
+from microsre.session import SessionManager
+from microsre.tools.base import ToolDefinition, describe_tool
+from microsre.tools.builtin import TERMINAL_TOOL_TYPES
 from microsre.tools.builtin.current_time import GetCurrentTime
+from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.prometheus.client import PrometheusClient
 from microsre.tools.prometheus.tools import ListMetrics
 from microsre.tools.registry import ToolRegistry
@@ -193,15 +199,21 @@ def test_agent_loop_reuses_client_without_leaking_history() -> None:
     """同一适配器可服务多次调查，Agent 只看到项目消息。"""
     api = MockAPI(completion({"role": "assistant", "content": "按业务边界拆分服务。"}))
     with OpenAICompatibleClient(transport=api.transport) as client:
-        agent = AgentLoop(llm=client, tools=[], system_prompt="回答架构问题")
+        agent = AgentLoop(
+            llm=client,
+            registry=ToolRegistry([ReadEvidence()]),
+            config=AgentConfig(),
+            context_manager=ContextManager(),
+        )
         result = agent.run("请简单介绍微服务架构。")
+        agent.clear_session()
         agent.run("什么是服务边界？")
 
     assert result.final_answer == "按业务边界拆分服务。"
     assert result.stop_reason == "final_answer"
     assert (result.model_call_count, result.tool_call_count) == (1, 0)
     assert result.messages == [
-        Message(role="system", content="回答架构问题"),
+        Message(role="system", content=build_system_prompt(10)),
         Message(role="user", content="请简单介绍微服务架构。"),
         Message(role="assistant", content="按业务边界拆分服务。"),
     ]
@@ -212,7 +224,7 @@ def test_agent_loop_reuses_client_without_leaking_history() -> None:
         payload = json.loads(request.content)
         assert payload["model"] == "test-model"
         assert payload["messages"] == [
-            {"role": "system", "content": "回答架构问题"},
+            {"role": "system", "content": build_system_prompt(10)},
             {"role": "user", "content": question},
         ]
 
@@ -387,9 +399,8 @@ def _estimate_sent(value: object) -> int:
     return HeuristicTokenEstimator().estimate(text)
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_evidence_in_http_request_and_estimate(enabled: bool) -> None:
-    """从实际 HTTP 正文核对读取定义与证据编号的估算，关闭时保留旧版空字段。"""
+def test_evidence_in_http_request_and_estimate() -> None:
+    """从实际 HTTP 正文核对读取定义与证据编号的估算。"""
     call = function_call(name="list_metrics", arguments='{"limit":1}')
     responses = iter(
         [
@@ -403,12 +414,14 @@ def test_evidence_in_http_request_and_estimate(enabled: bool) -> None:
         PrometheusClient("https://prom.invalid", transport=prom.transport) as source,
         OpenAICompatibleClient(transport=api.transport) as client,
     ):
-        registry = ToolRegistry([ListMetrics(source)], evidence_enabled=enabled)
-        result = AgentLoop(client, registry=registry).run("发现指标")
+        registry = ToolRegistry([ListMetrics(source), ReadEvidence()])
+        result = AgentLoop(
+            client, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+        ).run("发现指标")
     first, second = [json.loads(request.content) for request in api.requests]
     assert first["tools"] == second["tools"]
     names = [item["function"]["name"] for item in first["tools"]]
-    assert names == (["list_metrics", "read_evidence"] if enabled else ["list_metrics"])
+    assert names == ["list_metrics", "read_evidence"]
     assert "provides_evidence" not in str(first)
     reply = second["messages"][-1]
     payload = {
@@ -418,23 +431,19 @@ def test_evidence_in_http_request_and_estimate(enabled: bool) -> None:
         "error_code": None,
         "error": None,
     }
-    if enabled:
-        payload["evidence_id"] = "E001"
-        assert result.get_evidence("E001").result == payload["result"]
-    else:
-        assert result.evidence_index == []
+    payload["evidence_id"] = "E001"
+    assert result.get_evidence("E001").result == payload["result"]
     assert reply["content"] == json.dumps(payload, separators=(",", ":"))
     row = result.stats.context_rounds[-1]
     assert row.tool_result_tokens == _estimate_sent(reply)
     assert row.tool_definition_tokens == _estimate_sent(second["tools"])
 
 
-@pytest.mark.parametrize("evidence_enabled", [False, True])
-def test_compression_in_http_request_and_retry(evidence_enabled: bool) -> None:
+def test_compression_in_http_request_and_retry(tmp_path: Path) -> None:
     """对照两次调查，压缩回填与实际发送版本一致，不改完整证据和服务端用量。"""
     metrics = [f"service_{i}_request_duration_seconds_bucket" for i in range(51)]
 
-    def investigate(threshold: int | None) -> tuple[AgentResult, bytes]:
+    def investigate(threshold: int) -> tuple[AgentResult, bytes]:
         """第二轮模拟临时故障，要求重试逐字节复用输入且只查一次指标。"""
         call = function_call(name="list_metrics")
         replies = iter(
@@ -451,12 +460,13 @@ def test_compression_in_http_request_and_retry(evidence_enabled: bool) -> None:
             PrometheusClient("https://prom.invalid", transport=prom.transport) as source,
             OpenAICompatibleClient(transport=api.transport, sleep=clock.sleep) as client,
         ):
-            registry = ToolRegistry([ListMetrics(source)], evidence_enabled=evidence_enabled)
+            registry = ToolRegistry([ListMetrics(source), ReadEvidence()])
             result = AgentLoop(
                 client,
                 registry=registry,
-                tool_result_compression_threshold_tokens=threshold,
-                clock=clock,
+                session_manager=SessionManager(tmp_path / str(threshold)),
+                config=AgentConfig(tool_result_compression_threshold_tokens=threshold),
+                context_manager=ContextManager(),
             ).run("列出指标")
         first, attempt, retry = api.requests
         assert first.content != attempt.content == retry.content
@@ -473,25 +483,19 @@ def test_compression_in_http_request_and_retry(evidence_enabled: bool) -> None:
         assert row.tool_result_tokens == _estimate_sent(sent["messages"][-1])
         return result, retry.content
 
-    baseline, plain = investigate(None)
+    baseline, plain = investigate(16_384)
     result, actual = investigate(128)
-    assert result.messages[:2] == baseline.messages[:2]
-    assert result.messages[3:] == baseline.messages[3:]
-    original = baseline.messages[2].tool_result
+    assert result.messages[:3] == baseline.messages[:3]
+    assert result.messages[4:] == baseline.messages[4:]
+    original = baseline.messages[3].tool_result
     assert original and original.result["metrics"] == metrics[:50]
     assert json.loads(plain)["messages"][-1]["content"] == original.model_dump_json()
     row = result.stats.context_rounds[-1]
     before = baseline.stats.context_rounds[-1].estimated_input_tokens
     assert row.estimated_input_tokens_before_compression == before
-    if not evidence_enabled:
-        assert result.messages == baseline.messages
-        assert actual == plain and result.evidence_index == []
-        assert row.compressed_result_count == row.saved_tokens == 0
-        return
-
     assert result.get_evidence("E001").result == original.result
     reply = json.loads(actual)["messages"][-1]
-    assert reply["content"] == result.messages[2].tool_result.model_dump_json()
+    assert reply["content"] == result.messages[-2].tool_result.model_dump_json()
     payload = json.loads(reply["content"])
     assert reply["tool_call_id"] == payload["tool_call_id"] == "c1"
     assert payload["status"] == "success" and payload["evidence_id"] == "E001"
@@ -510,9 +514,12 @@ def test_compression_in_http_request_and_retry(evidence_enabled: bool) -> None:
 def test_summary_and_decision_retries_keep_separate_http_snapshots(terminals: bool) -> None:
     """摘要和主模型各重试一次，在 SDK 发送边界复核预算、工具定义和回填次数。"""
     clock = FakeClock()
-    # 为三份终止工具定义留出额外空间，让两组都在第一次取证后触发摘要。
+    # 计入完整系统提示词，保持两组测试在第一次取证后触发摘要。
+    system = {"role": "system", "content": build_system_prompt(2)}
     budget = ContextBudget(
-        context_window=6600 if terminals else 4600, reserved_output_tokens=512, safety_margin=88
+        context_window=_estimate_sent(system) + (6600 if terminals else 4600),
+        reserved_output_tokens=512,
+        safety_margin=88,
     )
     # 主请求携带大工具定义，加入结果后超限。无工具的摘要请求能够一次容纳整批。
     tool = FakeTool({"order": "无错误记录。" * 300})
@@ -546,14 +553,13 @@ def test_summary_and_decision_retries_keep_separate_http_snapshots(terminals: bo
     with OpenAICompatibleClient(transport=api.transport, sleep=clock.sleep) as client:
         result = AgentLoop(
             client,
-            [tool],
-            system_prompt="据实回答。",
-            terminal_tools_enabled=terminals,
-            max_steps=2,
-            context_budget=budget,
-            history_compaction_enabled=True,
-            summary_max_tokens=512,
-            clock=clock,
+            registry=ToolRegistry(
+                [tool, *(factory() for factory in TERMINAL_TOOL_TYPES), ReadEvidence()]
+                if terminals
+                else [tool, ReadEvidence()]
+            ),
+            config=AgentConfig(max_steps=2, context_budget=budget, summary_max_tokens=512),
+            context_manager=ContextManager(),
         ).run("调查订单日志。")
 
     initial, summarize, retry_summary, final, retry_final = api.requests
@@ -576,13 +582,13 @@ def test_summary_and_decision_retries_keep_separate_http_snapshots(terminals: bo
     assert first["tools"] == last["tools"] and first["tool_choice"] == last["tool_choice"] == "auto"
     assert (
         first["messages"]
-        == last["messages"][:2]
+        == last["messages"][::2]
         == [
-            {"role": "system", "content": "据实回答。"},
+            system,
             {"role": "user", "content": "调查订单日志。"},
         ]
     )
-    (sent_summary,) = last["messages"][2:]
+    (sent_summary,) = last["messages"][1:2]
     assert sent_summary["role"] == "assistant" and "tool_calls" not in sent_summary
     assert json.loads(sent_summary["content"].split("\n", 1)[1]) == summary
     stats = result.stats
@@ -601,6 +607,7 @@ def test_summary_and_decision_retries_keep_separate_http_snapshots(terminals: bo
             "submit_report",
             "ask_user",
             "reply_to_user",
+            "read_evidence",
         ]
         assert functions[1]["parameters"] == DiagnosisReport.model_json_schema()
         assert result.stop_reason == "reply_to_user" and len(result.messages) == 6
@@ -618,7 +625,9 @@ def test_summary_and_decision_retries_keep_separate_http_snapshots(terminals: bo
     assert not stats.summary_usage_complete and not stats.usage_complete
 
 
-def _run_retry_investigation(settings: LLMSettings) -> tuple[AgentResult, list[bytes]]:
+def _run_retry_investigation(
+    settings: LLMSettings, config: AgentConfig
+) -> tuple[AgentResult, list[bytes]]:
     """第二轮先限流再遇到服务故障，重发请求保留历史和相同的单次超时。"""
     clock = FakeClock()
     call = function_call("order-1", '{"service":"order"}')
@@ -644,10 +653,9 @@ def _run_retry_investigation(settings: LLMSettings) -> tuple[AgentResult, list[b
     ) as client:
         result = AgentLoop(
             client,
-            [tool],
-            max_steps=2,
-            context_budget=settings.context_budget,
-            clock=clock,
+            registry=ToolRegistry([tool, ReadEvidence()]),
+            config=config,
+            context_manager=ContextManager(),
         ).run("调查")
     first, second, third, fourth = api.requests
     assert first.content != second.content == third.content == fourth.content
@@ -663,7 +671,8 @@ def _run_retry_investigation(settings: LLMSettings) -> tuple[AgentResult, list[b
     sent = json.loads(fourth.content)
     expected_keys = {"model", "stream", "messages", "tool_choice", "tools"}
     assert set(json.loads(first.content)) == set(sent) == expected_keys
-    user, assistant, observation = sent["messages"]
+    system, user, assistant, observation = sent["messages"]
+    assert initial.system_tokens == followup.system_tokens == _estimate_sent(system)
     assert initial.user_tokens == followup.user_tokens == _estimate_sent(user)
     assert (
         initial.tool_definition_tokens
@@ -694,30 +703,31 @@ def test_client_retry_limit_comes_from_settings(tmp_path: Path, max_retries: int
 
 
 def test_agent_retry_keeps_http_history_and_configured_timeout(tmp_path: Path) -> None:
-    """开启预算后逐字节核对所有请求，超额和重试均不应改变模型输入或工具回填。"""
+    """调整窗口后逐字节核对所有请求，临界预算和重试均不应改变模型输入或工具回填。"""
     dotenv = tmp_path / ".env"
     with dotenv.open("a", encoding="utf-8") as file:
         file.write("LLM_TIMEOUT_SECONDS=0.5\nLLM_MAX_RETRIES=2\n")
-    baseline, original = _run_retry_investigation(load_llm_settings())
-    assert all(row.budget is None for row in baseline.stats.context_rounds)
+    baseline, original = _run_retry_investigation(*load_run_settings(2))
+    assert all(row.budget.input_budget_tokens == 131_072 for row in baseline.stats.context_rounds)
+    SessionManager().clear()
 
-    # 首轮留一个 Token，让工具回填触发超额，不依赖具体版本生成的 Schema 长度。
-    input_budget = baseline.stats.context_rounds[0].estimated_input_tokens + 1
+    # 让工具回填后恰好达到预算，不依赖具体版本生成的 Schema 长度。
+    input_budget = baseline.stats.context_rounds[-1].estimated_input_tokens
     with dotenv.open("a", encoding="utf-8") as file:
         file.write(
             f"LLM_CONTEXT_WINDOW={input_budget + 64 + 32}\n"
             "LLM_RESERVED_OUTPUT_TOKENS=64\nLLM_CONTEXT_SAFETY_MARGIN=32\n"
         )
-    result, requests = _run_retry_investigation(load_llm_settings())
+    result, requests = _run_retry_investigation(*load_run_settings(2))
     assert requests == original
     assert result.messages == baseline.messages
     initial, followup = result.stats.context_rounds
-    assert initial.budget is not None and initial.budget.status == "warning"
-    assert initial.budget.remaining_tokens == 1
-    assert followup.budget is not None and followup.budget.status == "exceeded"
+    assert initial.budget is not None and initial.budget.usage_ratio < 1
+    assert initial.budget.remaining_tokens == input_budget - initial.estimated_input_tokens
+    assert followup.budget is not None and followup.budget.status == "warning"
     assert followup.budget.input_budget_tokens == input_budget
-    assert followup.budget.exceeded_tokens == followup.estimated_input_tokens - input_budget
-    assert (result.stats.warning_rounds, result.stats.exceeded_rounds) == (1, 1)
+    assert followup.budget.exceeded_tokens == followup.budget.remaining_tokens == 0
+    assert result.stats.exceeded_rounds == 0
     assert result.stats.peak_budget_round == followup
 
 
@@ -742,10 +752,18 @@ def test_payment_investigation_with_function_calling() -> None:
 
     api = MockAPI(investigate)
     with OpenAICompatibleClient(transport=api.transport) as client:
-        result = AgentLoop(client, [tool], system_prompt="只读调查").run(question)
+        result = AgentLoop(
+            client,
+            registry=ToolRegistry([tool, ReadEvidence()]),
+            config=AgentConfig(),
+            context_manager=ContextManager(),
+        ).run(question)
 
     first, second = [json.loads(request.content) for request in api.requests]
-    initial = [{"role": "system", "content": "只读调查"}, {"role": "user", "content": question}]
+    initial = [
+        {"role": "system", "content": build_system_prompt(10)},
+        {"role": "user", "content": question},
+    ]
     assert first == {
         "model": "test-model",
         "stream": False,
@@ -760,7 +778,8 @@ def test_payment_investigation_with_function_calling() -> None:
                     "parameters": tool.parameters.model_json_schema()
                     | {"additionalProperties": False},
                 },
-            }
+            },
+            {"type": "function", "function": describe_tool(ReadEvidence(EvidenceStore()))},
         ],
     }
     feedback = ToolResult(tool_call_id="pay-7", status="success", result=evidence)
@@ -788,7 +807,7 @@ def test_cli_investigates_payment_via_sdk(monkeypatch: pytest.MonkeyPatch) -> No
     question = "支付服务为什么出现错误？"
     evidence = "Redis connection refused"
     tool = FakeTool({"payment": evidence})
-    registry = ToolRegistry([GetCurrentTime(), tool])
+    registry = ToolRegistry([GetCurrentTime(), tool, ReadEvidence()])
     call = function_call("log-7", '{"service":"payment"}')
     diagnosis = "支付服务连接 Redis 被拒绝，建议核查 Redis 实例状态。"
 
@@ -827,7 +846,11 @@ def test_cli_investigates_payment_via_sdk(monkeypatch: pytest.MonkeyPatch) -> No
     assert any("\u4e00" <= char <= "\u9fff" for char in system["content"])
     assert user == {"role": "user", "content": question}
     functions = [item["function"] for item in first["tools"]]
-    assert [function["name"] for function in functions] == ["get_current_time", "fake_logs"]
+    assert [function["name"] for function in functions] == [
+        "get_current_time",
+        "fake_logs",
+        "read_evidence",
+    ]
     assert functions[1]["description"] == tool.description
     assert tool.calls == [{"service": "payment", "limit": 10}]
     assert second["tools"] == first["tools"]
@@ -857,7 +880,12 @@ def test_multiple_calls_keep_text_and_send_each_error_to_model() -> None:
     payment = FakeTool({"payment": RuntimeError(MARKER)})
     order = FakeTool({"order": "正常"}, name="query_order_logs")
     with OpenAICompatibleClient(transport=api.transport) as client:
-        result = AgentLoop(client, [payment, order]).run("调查支付故障")
+        result = AgentLoop(
+            client,
+            registry=ToolRegistry([payment, order, ReadEvidence()]),
+            config=AgentConfig(),
+            context_manager=ContextManager(),
+        ).run("调查支付故障")
 
     assert result.tool_call_count == 4
     assert payment.calls == [{"service": "payment", "limit": 10}]
@@ -866,9 +894,11 @@ def test_multiple_calls_keep_text_and_send_each_error_to_model() -> None:
     assert [tool["function"]["name"] for tool in first["tools"]] == [
         "fake_logs",
         "query_order_logs",
+        "read_evidence",
     ]
     assert second["tools"] == first["tools"]
-    _, replay, *feedback = second["messages"]
+    assert second["messages"][:2] == first["messages"]
+    replay, *feedback = second["messages"][2:]
     assert replay == assistant
     ids = ["missing", "invalid", "failed", "ok"]
     assert [item["role"] for item in feedback] == ["tool"] * 4
@@ -1017,7 +1047,12 @@ def test_invalid_tool_calls_are_sanitized_before_execution(calls: object) -> Non
     tool = FakeTool({"payment": "OK"})
     with OpenAICompatibleClient(transport=api.transport) as client:
         with pytest.raises(LLMInvalidResponseError) as caught:
-            AgentLoop(client, [tool]).run("查询日志")
+            AgentLoop(
+                client,
+                registry=ToolRegistry([tool, ReadEvidence()]),
+                config=AgentConfig(),
+                context_manager=ContextManager(),
+            ).run("查询日志")
     assert tool.calls == []
     assert len(api.requests) == 1
     assert MARKER not in "".join(traceback.format_exception(caught.value))
@@ -1031,7 +1066,12 @@ def test_incomplete_tool_response_cannot_trigger_execution(reason: str) -> None:
     tool = FakeTool({"payment": "OK"})
     with OpenAICompatibleClient(transport=api.transport) as client:
         with pytest.raises(LLMInvalidResponseError):
-            AgentLoop(client, [tool], max_steps=1).run("查询支付日志")
+            AgentLoop(
+                client,
+                registry=ToolRegistry([tool, ReadEvidence()]),
+                config=AgentConfig(max_steps=1),
+                context_manager=ContextManager(),
+            ).run("查询支付日志")
     assert tool.calls == []
 
 

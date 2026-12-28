@@ -12,11 +12,14 @@ import pytest
 
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import AgentResult, Message, ToolCall
-from microsre.agent.prompts import SYSTEM_PROMPT
-from microsre.agent.stats import TokenUsage
+from microsre.agent.prompts import build_system_prompt
+from microsre.agent.stats import ExecutionStats, TokenUsage
+from microsre.config import AgentConfig
 from microsre.context.budget import ContextBudget
+from microsre.context.manager import ContextManager
 from microsre.llm.exceptions import LLMConnectionError
 from microsre.tools.builtin.current_time import GetCurrentTime
+from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.docker.client import DockerClient
 from microsre.tools.docker.tools import GetContainerEvents, GetContainers
 from microsre.tools.loki.client import LokiClient
@@ -70,8 +73,8 @@ def _run(
     docker = DockerClient(_PROJECT, runner=runner)
     now = datetime.fromisoformat(_END)
     question = f"请调查 {_START} 至 {_END} 的异常及影响范围。"
-    # 刻意让首轮就超额，后续跨源查询、并发回填和重试仍应照常完成。
-    budget = ContextBudget(context_window=1024, reserved_output_tokens=384, safety_margin=128)
+    # 预留输出空间，验证跨源查询、并发回填和重试的实际输入预算。
+    budget = ContextBudget(context_window=131_072, reserved_output_tokens=384, safety_margin=128)
     with (
         PrometheusClient("https://prom.invalid", transport=httpx.MockTransport(respond)) as prom,
         LokiClient("https://loki.invalid", transport=httpx.MockTransport(respond)) as loki,
@@ -87,24 +90,26 @@ def _run(
                 GetTrace(tempo),
                 GetContainers(docker, clock=lambda: now),
                 GetContainerEvents(docker, clock=lambda: now),
+                ReadEvidence(),
             ]
         )
-        definitions = registry.get_definitions()
+        definitions = registry.for_run(ExecutionStats()).get_definitions()
         agent = AgentLoop(
-            model,
+            model.with_retry_options(sleep=clock.sleep),
             registry=registry,
-            system_prompt=SYSTEM_PROMPT,
-            context_budget=budget,
-            clock=clock,
-            sleep=clock.sleep,
+            config=AgentConfig(context_budget=budget),
+            context_manager=ContextManager(),
         )
-        with patch("microsre.tools.builtin.current_time.datetime") as system_clock:
+        with (
+            patch("microsre.agent.loop.monotonic", clock),
+            patch("microsre.tools.builtin.current_time.datetime") as system_clock,
+        ):
             system_clock.now.return_value = now
             result = agent.run(question)
     assert result.stop_reason == "final_answer"
     assert result.stats.model_request_count == len(model.histories)
     assert model.histories[0] == [
-        Message(role="system", content=SYSTEM_PROMPT),
+        Message(role="system", content=build_system_prompt(10)),
         Message(role="user", content=question),
     ]
     assert model.tools == [definitions] * len(model.histories)
@@ -112,7 +117,7 @@ def _run(
     # 将每条逻辑轮次记录展开到真实请求，同轮重试必须沿用同一个历史长度。
     rounds = result.stats.context_rounds
     assert len(rounds) == result.stats.model_call_count
-    assert result.stats.exceeded_rounds == len(rounds)
+    assert result.stats.exceeded_rounds == 0
     assert result.stats.peak_budget_round == rounds[-1]
     assert [row.message_count for row in rounds for _ in range(row.model_request_count)] == [
         len(history) for history in model.histories
@@ -120,10 +125,12 @@ def _run(
     assert sum(row.retry_count for row in rounds) == result.stats.retry_count
     for row in rounds:
         sent = result.messages[: row.message_count]
-        assert row.budget is not None and row.budget.status == "exceeded"
-        assert row.budget.input_budget_tokens == 512
-        assert row.budget.usage_ratio == pytest.approx(row.estimated_input_tokens / 512)
-        assert row.tool_count == 8 and row.tool_definition_tokens > 0
+        assert row.budget is not None and row.budget.status == "normal"
+        assert row.budget.input_budget_tokens == budget.input_budget_tokens
+        assert row.budget.usage_ratio == pytest.approx(
+            row.estimated_input_tokens / budget.input_budget_tokens
+        )
+        assert row.tool_count == 9 and row.tool_definition_tokens > 0
         assert row.system_tokens > 0 and row.user_tokens > 0
         assert set(row.tool_result_tokens_by_name) == {
             call.name for message in sent for call in message.tool_calls

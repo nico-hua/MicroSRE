@@ -11,6 +11,8 @@ from pydantic import BaseModel, field_validator
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
 from microsre.agent.stats import ExecutionStats
+from microsre.config import AgentConfig
+from microsre.context.manager import ContextManager
 from microsre.llm.exceptions import LLMTimeoutError
 from microsre.tools import registry as registry_module
 from microsre.tools.builtin import builtin_factories
@@ -52,14 +54,16 @@ def test_invalid_registry_concurrency(bad: Any) -> None:
 
 
 def test_builtin_metadata_is_local() -> None:
-    """时钟可并发，终止工具须独占批次，两类执行元数据都不提供给模型。"""
+    """系统时钟和证据回读可并发，终止工具须独占批次，两类执行元数据都不提供给模型。"""
     registry = ToolRegistry(factory() for factory in builtin_factories().values())
     assert registry.max_concurrency == 4
     assert registry.execute_batch([]) == []
     for name in registry.list_names():
         registered = registry.get(name)
-        assert registered and registered.terminal == (name != "get_current_time")
-        assert registered.supports_concurrency == (name == "get_current_time")
+        assert registered and registered.terminal == (
+            name in {"submit_report", "ask_user", "reply_to_user"}
+        )
+        assert registered.supports_concurrency == (name in {"get_current_time", "read_evidence"})
         assert "concurrency" not in str(registered.definition)
         assert "terminal" not in registered.definition
 
@@ -144,8 +148,8 @@ def test_one_worker_preserves_order_even_across_resource_groups() -> None:
     assert order == ["first", "second", "third"]
 
 
-@pytest.mark.parametrize("evidence_enabled", [False, True])
-def test_out_of_order_completion_and_model_retry(evidence_enabled: bool) -> None:
+@pytest.mark.parametrize("provides_evidence", [False, True])
+def test_out_of_order_completion_and_model_retry(provides_evidence: bool) -> None:
     """首个查询必须等第三个查询进入，验证及时补位、下一轮历史和重试不重放。"""
     last_started = Event()
     first_started = Event()
@@ -167,8 +171,15 @@ def test_out_of_order_completion_and_model_retry(evidence_enabled: bool) -> None
 
     batch = Message(role="assistant", tool_calls=calls("first", "second", "third"))
     model = FakeLLM(batch, LLMTimeoutError(), Message(role="assistant", content="完成"))
-    registry = ToolRegistry([Probe(lookup)], max_concurrency=2, evidence_enabled=evidence_enabled)
-    result = AgentLoop(model, registry=registry, sleep=lambda _: None).run("调查")
+    probe = Probe(lookup)
+    probe.provides_evidence = provides_evidence
+    registry = ToolRegistry([probe], max_concurrency=2)
+    result = AgentLoop(
+        model.with_retry_options(sleep=lambda _: None),
+        registry=registry,
+        config=AgentConfig(),
+        context_manager=ContextManager(),
+    ).run("调查")
     assert finished[0] == "second" and sorted(finished) == ["first", "second", "third"]
     assert model.histories[1] == model.histories[2] == result.messages[:-1]
     replies = [m.tool_result for m in model.histories[1] if m.tool_result]
@@ -180,7 +191,7 @@ def test_out_of_order_completion_and_model_retry(evidence_enabled: bool) -> None
     assert result.stats.retry_count == 1 and result.stats.model_request_count == 3
     assert result.tool_call_count == result.stats.tool_execution_count == 3
     assert model.tools[0] == model.tools[1] == model.tools[2]
-    if evidence_enabled:
+    if provides_evidence:
         assert [r.evidence_id for r in replies] == ["E001", "E002", "E003"]
         assert [row["tool_call_id"] for row in result.evidence_index] == ["q0", "q1", "q2"]
         for reply in replies:
@@ -242,7 +253,12 @@ def test_parallel_duplicates_on_last_step_reset_next_run() -> None:
     last = Message(role="assistant", tool_calls=calls("order", "order", "order", "order"))
     last.tool_calls[0].arguments["limit"] = 10
     model = FakeLLM(first, last, first, last)
-    loop = AgentLoop(model, tools=[Probe(str.upper)], max_steps=2)
+    loop = AgentLoop(
+        model,
+        registry=ToolRegistry([Probe(str.upper)]),
+        config=AgentConfig(max_steps=2),
+        context_manager=ContextManager(),
+    )
     for question in ("调查一", "调查二"):
         result = loop.run(question)
         assert result.stop_reason == "max_steps"

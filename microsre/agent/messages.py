@@ -10,13 +10,17 @@ from microsre.diagnosis.report import DiagnosisReport
 from microsre.tools.builtin.ask_user import Clarification
 
 TerminalAction = Literal["submit_report", "ask_user", "reply_to_user"]
-StopReason = Literal["final_answer", "max_steps", "terminal_error", TerminalAction]
+StopReason = Literal["final_answer", "max_steps", TerminalAction]
+TERMINAL_RECEIPTS: dict[TerminalAction, str] = {
+    "ask_user": "等待用户回复",
+    "reply_to_user": "已成功回复用户",
+    "submit_report": "诊断报告已成功提交",
+}
 _OUTPUT_FIELDS: dict[StopReason, str | None] = {
     "final_answer": "final_answer",
     "reply_to_user": "final_answer",
     "submit_report": "report",
     "ask_user": "clarification",
-    "terminal_error": "terminal_error",
     "max_steps": None,
 }
 ToolErrorCode = Literal[
@@ -116,7 +120,6 @@ class AgentResult(BaseModel, extra="forbid", hide_input_in_errors=True):
     final_answer: str | None = None
     report: DiagnosisReport | None = None
     clarification: Clarification | None = None
-    terminal_error: str | None = None
     messages: list[Message]
     model_call_count: int
     tool_call_count: int
@@ -149,7 +152,7 @@ class AgentResult(BaseModel, extra="forbid", hide_input_in_errors=True):
     def validate_output(self) -> Self:
         """停止原因决定唯一允许的非空输出，轮数用尽时没有最终结果。"""
         expected = _OUTPUT_FIELDS[self.stop_reason]
-        for field in ("final_answer", "report", "clarification", "terminal_error"):
+        for field in ("final_answer", "report", "clarification"):
             value = getattr(self, field)
             if (value is not None) != (field == expected):
                 raise ValueError("调查输出与停止原因不一致")
@@ -158,10 +161,10 @@ class AgentResult(BaseModel, extra="forbid", hide_input_in_errors=True):
         return self
 
     def get_evidence(self, evidence_id: str) -> Evidence | None:
-        """按编号读取本次调查的快照副本，未知编号返回 None。"""
+        """读取本次返回时的会话证据副本，未知编号返回 None。"""
         return self._evidence_store.get(evidence_id) if self._evidence_store else None
 
     @property
     def evidence_index(self) -> list[dict[str, Any]]:
-        """返回本次调查的证据索引，不向调用方开放写入接口。"""
+        """返回本次结束时的会话证据索引，不向调用方开放写入接口。"""
         return self._evidence_store.index() if self._evidence_store else []

@@ -75,11 +75,10 @@ class MCPServerSettings(BaseModel, extra="forbid", strict=True, hide_input_in_er
 
 
 class _ToolsTable(BaseModel, extra="forbid", strict=True, hide_input_in_errors=True):
-    """[tools] 下的系统工具清单、调查级证据开关及并发上限。"""
+    """[tools] 下的系统工具清单及并发上限。"""
 
     builtin: list[str] | None = None
     max_concurrency: int = Field(default=DEFAULT_MAX_CONCURRENCY, ge=1)
-    evidence_enabled: bool = False
 
 
 class ToolSettings(_ToolsTable):
@@ -166,10 +165,6 @@ def load_tool_settings() -> ToolSettings:
     except ValidationError as exc:
         # 错误路径中可能含有用户输入的表名，不能直接转发校验异常。
         location = exc.errors(include_input=False)[0]["loc"]
-        if location == ("tools", "evidence_enabled"):
-            raise ToolConfigurationError(
-                "tools.toml 的 tools.evidence_enabled 必须是布尔值。"
-            ) from None
         if location == ("tools", "max_concurrency"):
             raise ToolConfigurationError(
                 "tools.toml 的 tools.max_concurrency 必须是正整数。"
@@ -208,7 +203,6 @@ def load_tool_settings() -> ToolSettings:
     return ToolSettings(
         builtin=settings.tools.builtin,
         max_concurrency=settings.tools.max_concurrency,
-        evidence_enabled=settings.tools.evidence_enabled,
         prometheus=settings.prometheus,
         loki=settings.loki,
         tempo=settings.tempo,

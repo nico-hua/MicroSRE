@@ -1,4 +1,4 @@
-"""在当前调查内复核已有结果，不访问原始数据源。"""
+"""在当前会话内复核已有结果，不访问原始数据源。"""
 
 from typing import Any
 
@@ -11,7 +11,7 @@ from microsre.tools.common.time import format_time
 
 
 class ReadEvidenceParams(BaseModel, extra="forbid", strict=True):
-    """只接受当前调查的证据编号和按记录计数的分页参数。"""
+    """只接受当前会话的证据编号和按记录计数的分页参数。"""
 
     evidence_id: str = Field(pattern=EVIDENCE_ID_PATTERN, description="已返回的证据编号，如 E001")
     offset: int = Field(default=0, ge=0, description="从第几条记录开始，首条为 0")
@@ -90,7 +90,7 @@ def evidence_page(entry: Evidence, offset: int, limit: int) -> dict[str, JsonVal
 
 
 class ReadEvidence(Tool):
-    """读取当前调查中此前批次已经保存的查询结果。"""
+    """读取当前会话中此前批次已经保存的查询结果。"""
 
     name = "read_evidence"
     description = (
@@ -101,14 +101,14 @@ class ReadEvidence(Tool):
     parameters: type[BaseModel] = ReadEvidenceParams
     supports_concurrency = True
 
-    def __init__(self, store: EvidenceStore) -> None:
-        """绑定本次调查的内存证据库。"""
+    def __init__(self, store: EvidenceStore | None = None) -> None:
+        """命令级注册只提供工具定义，开始调查时再绑定当前会话的证据库。"""
         self._store = store
 
     def execute(self, arguments: dict[str, Any]) -> JsonValue:
         """只允许读取已生成的编号，缺失时提示核对编号，不回显输入。"""
         params = ReadEvidenceParams.model_validate(arguments)
-        entry = self._store.get(params.evidence_id)
+        entry = self._store.get(params.evidence_id) if self._store is not None else None
         if entry is None:
-            raise ToolArgumentError(hint="本次调查中没有该证据，请核对已返回的 evidence_id。")
+            raise ToolArgumentError(hint="当前会话中没有该证据，请核对已返回的 evidence_id。")
         return evidence_page(entry, params.offset, params.limit)

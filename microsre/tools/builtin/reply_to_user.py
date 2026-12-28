@@ -18,7 +18,7 @@ class ReplyToUser(Tool):
     """返回无需诊断报告的普通回复。"""
 
     name = "reply_to_user"
-    description = "单独调用以回答非诊断问题并结束调查。"
+    description = "单独调用以回答问题或解释先前结果。成功后结束本次执行，用户可继续追问。"
     parameters: type[BaseModel] = ReplyParams
 
     def execute(self, arguments: dict[str, Any]) -> str:

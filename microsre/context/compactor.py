@@ -14,10 +14,10 @@ from pydantic import (
     model_validator,
 )
 
-from microsre.agent.messages import Message
+from microsre.agent.messages import TERMINAL_RECEIPTS, Message
 from microsre.agent.prompts import HISTORY_SUMMARY_PROMPT
 from microsre.agent.stats import ContextRound, ExecutionStats
-from microsre.context.budget import ContextBudget
+from microsre.config.agent import AgentConfig
 from microsre.context.stats import estimate_context, estimate_message_tokens
 from microsre.context.tokens import TokenEstimator
 from microsre.diagnosis.evidence import EVIDENCE_ID_PATTERN, EvidenceStore
@@ -29,8 +29,8 @@ from microsre.llm.exceptions import (
     LLMUnsupportedToolError,
 )
 from microsre.tools.base import ToolDefinition
+from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.common.sanitize import clean_text, redact
-from microsre.tools.evidence import ReadEvidence
 
 _Text = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1), BeforeValidator(redact)
@@ -72,12 +72,37 @@ class InvestigationSummary(BaseModel, extra="forbid", strict=True, hide_input_in
         )
 
 
-def validate_history_options(summary_max_tokens: int, recent_history_ratio: float) -> None:
-    """校验直接注入的摘要上限和近期历史保留比例，包括非有限值。"""
-    if type(summary_max_tokens) is not int or summary_max_tokens < 1:
-        raise ValueError("summary_max_tokens 必须是正整数")
-    if not isinstance(recent_history_ratio, float) or not 0 < recent_history_ratio < 1:
-        raise ValueError("recent_history_ratio 必须是 0 到 1 之间的有限浮点数")
+def _question_start(history: tuple[Message, ...], user: int) -> int:
+    """成功澄清的调用、回执和紧随的用户回答作为一组，不解释回答的含义。"""
+    if user >= 2:
+        request, receipt = history[user - 2 : user]
+        if (
+            len(request.tool_calls) == 1
+            and request.tool_calls[0].name == "ask_user"
+            and receipt.tool_result is not None
+            and receipt.tool_result.tool_call_id == request.tool_calls[0].tool_call_id
+            and receipt.tool_result.result == TERMINAL_RECEIPTS["ask_user"]
+        ):
+            return user - 2
+    return user
+
+
+def _current_question(history: tuple[Message, ...]) -> tuple[int, int]:
+    """定位最新用户输入及需要一并保护的澄清上下文。"""
+    for index in range(len(history) - 1, -1, -1):
+        if history[index].role == "user":
+            return _question_start(history, index), index
+    raise ContextWindowExceededError("缺少当前用户输入，无法安全裁剪")
+
+
+def summary_view(
+    history: tuple[Message, ...], summary: InvestigationSummary, offset: int, until: int
+) -> tuple[Message, ...]:
+    """按会话绝对下标替换前缀。即使已压缩本轮工具，也须显式保留当前问题。"""
+    pin, user = _current_question(history)
+    end = offset + until
+    protected = history[pin : user + 1] if end > user else ()
+    return (*history[:offset], summary.as_message(), *protected, *history[end:])
 
 
 def _batches(history: tuple[Message, ...], start: int) -> list[int]:
@@ -85,7 +110,8 @@ def _batches(history: tuple[Message, ...], start: int) -> list[int]:
     starts = []
     while start < len(history):
         head = history[start]
-        starts.append(start)
+        if head.role != "user" or _question_start(history, start) == start:
+            starts.append(start)
         start += 1
         pending = {call.tool_call_id for call in head.tool_calls}
         if head.role == "tool":
@@ -131,45 +157,36 @@ def _records(history: tuple[Message, ...], start: int, end: int) -> list[dict[st
 
 
 class HistoryCompactor:
-    """仅在一次调查内复用摘要，覆盖原历史的 [summary_index, summary_until) 区间。"""
+    """增量更新会话摘要，summary_until 始终排除运行时的系统提示词。"""
 
     def __init__(
         self,
         *,
         llm: LLMClient,
         token_estimator: TokenEstimator,
-        budget: ContextBudget,
+        config: AgentConfig,
         stats: ExecutionStats,
         evidence_store: EvidenceStore | None = None,
-        summary_max_tokens: int = 1024,
-        recent_history_ratio: float = 0.5,
     ) -> None:
         """复用调查客户端和估算器，摘要的请求、用量与主模型决策分别统计。"""
-        validate_history_options(summary_max_tokens, recent_history_ratio)
-        self.budget = budget
+        self.budget = config.context_budget
         self._llm = llm
         self.token_estimator = token_estimator
         self._stats = stats
         self._store = evidence_store
-        self._summary_max_tokens = summary_max_tokens
-        self._recent_ratio = recent_history_ratio
+        self._summary_max_tokens = config.summary_max_tokens
+        self._recent_ratio = config.recent_history_ratio
         self.reset()
 
     def reset(self) -> None:
         """已覆盖的历史被替换或缩短时，旧摘要不能再参与增量更新。"""
         self.summary: InvestigationSummary | None = None
-        self.summary_index: int | None = None
         self.summary_until = 0
 
-    def view(self, history: tuple[Message, ...]) -> tuple[Message, ...]:
-        """将已有摘要插入原问题之后，只保留尚未覆盖的连续后缀。"""
-        if self.summary is None:
-            return history
-        return (
-            *history[: self.summary_index],
-            self.summary.as_message(),
-            *history[self.summary_until :],
-        )
+    def restore(self, summary: InvestigationSummary, until: int) -> None:
+        """恢复已校验的摘要和会话中的绝对边界，插入位置由本次输入决定。"""
+        self.summary = summary
+        self.summary_until = until
 
     def compact(
         self,
@@ -181,14 +198,10 @@ class HistoryCompactor:
         compression_sizes: Mapping[str, tuple[int, int]] | None = None,
     ) -> tuple[tuple[Message, ...], ContextRound]:
         """按低水位选择完整后缀，只有实际输入满足硬上限才提交全部临时摘要。"""
-        fixed = 0
-        while fixed < len(history) and history[fixed].role == "system":
-            fixed += 1
-        if fixed == len(history) or history[fixed].role != "user":
-            raise ContextWindowExceededError("缺少原始调查问题，无法安全裁剪")
-        fixed += 1
-        prefix = history[:fixed]
-        fixed_tokens = sum(estimate_message_tokens(prefix, self.token_estimator))
+        offset = int(bool(history) and history[0].role == "system")
+        pin, user = _current_question(history)
+        fixed = history[:offset] + history[pin : user + 1]
+        fixed_tokens = sum(estimate_message_tokens(fixed, self.token_estimator))
         available = (
             self.budget.input_budget_tokens - fixed_tokens - candidate.tool_definition_tokens
         )
@@ -197,43 +210,50 @@ class HistoryCompactor:
             raise ContextWindowExceededError("固定输入占用过多，无法为历史摘要预留空间")
         recent_budget = int((available - summary_budget) * self._recent_ratio)
         summary = self.summary if reuse_summary else None
-        start = self.summary_until if summary else fixed
+        start = offset + (self.summary_until if summary else 0)
         starts = _batches(history, start)
-        if not starts:
+        # 只为可裁剪的完整批次分配低水位预算，固定问题不重复扣减。
+        batches = [
+            (left, right) for left, right in zip(starts, [*starts[1:], len(history)]) if left != pin
+        ]
+        if not batches:
             raise ContextWindowExceededError("没有可供继续裁剪的历史")
 
         sizes = estimate_message_tokens(history[start:], self.token_estimator)
-        end = len(history)
+        end = batches[-1][1]
         # 至少覆盖一批。最新批次可突破软目标，实际复算仍过大时再整体纳入摘要。
-        for index in reversed(starts[1:]):
-            size = sum(sizes[index - start : end - start])
-            if size > available or (end < len(history) and size > recent_budget):
+        for left, right in reversed(batches[1:]):
+            size = sum(sizes[left - start : right - start])
+            if size > available or (end < batches[-1][1] and size > recent_budget):
                 break
             recent_budget -= size
-            end = index
+            end = pin if left == user + 1 else left
 
-        question = prefix[-1].content
+        question = history[user].content
         while start < end:
+            # 单独的当前输入已经在摘要请求的 question 中；带选项的澄清则整组提供。
+            if start == pin == user:
+                start += 1
             records = _records(history, start, end)
             summary = self._summarize(question or "", summary, records, summary_budget)
-            inputs = (*prefix, summary.as_message(), *history[end:])
+            inputs = summary_view(history, summary, offset, end - offset)
             row = estimate_context(
                 inputs,
                 tools,
                 self.token_estimator,
                 None,
                 round_number=candidate.round_number,
-                summary_index=fixed,
+                summary_index=offset,
                 compression_sizes=compression_sizes,
             )
             if row.estimated_input_tokens <= self.budget.input_budget_tokens:
                 if row.estimated_input_tokens >= candidate.estimated_input_tokens:
                     raise ContextWindowExceededError("历史摘要未能减少输入")
-                self.summary, self.summary_index, self.summary_until = summary, fixed, end
+                self.restore(summary, end - offset)
                 self._stats.history_compaction_count += 1
                 return inputs, row
             # 仅在最新一批超出软目标时才可能走到这里，不重复发送刚总结的历史。
-            start, end = end, len(history)
+            start, end = end, batches[-1][1]
         raise ContextWindowExceededError("压缩后的模型输入仍然超过预算")
 
     def _summarize(

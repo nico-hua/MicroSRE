@@ -59,7 +59,10 @@ class AskUser(Tool):
     """返回需要用户确认的一个问题和备选答案。"""
 
     name = "ask_user"
-    description = "单独调用以询问一个关键问题并结束本次调查。提供 2 至 5 个选项，禁止索取敏感信息。"
+    description = (
+        "单独询问一个关键问题，提供 2 至 5 个不同选项，禁止索取敏感信息。"
+        "成功后等待下次输入编号或自由文本。"
+    )
     parameters: type[BaseModel] = Clarification
 
     def execute(self, arguments: dict[str, Any]) -> JsonValue:

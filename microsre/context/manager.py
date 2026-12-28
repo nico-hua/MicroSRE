@@ -7,13 +7,15 @@ from dataclasses import dataclass, field
 from pydantic import BaseModel
 
 from microsre.agent.messages import Message, ToolCall, ToolResult
-from microsre.agent.stats import ContextRound
-from microsre.context.budget import ContextBudget
-from microsre.context.compactor import HistoryCompactor
+from microsre.agent.prompts import build_system_prompt
+from microsre.agent.stats import ContextRound, ExecutionStats
+from microsre.config.agent import AgentConfig
+from microsre.context.compactor import HistoryCompactor, InvestigationSummary, summary_view
 from microsre.context.compression import ToolResultCompressor
 from microsre.context.stats import estimate_context, estimate_tool_tokens
 from microsre.context.tokens import HeuristicTokenEstimator, TokenEstimator
 from microsre.diagnosis.evidence import EvidenceStore
+from microsre.llm.base import LLMClient
 from microsre.tools.base import ToolDefinition
 
 
@@ -64,40 +66,77 @@ class ContextManager:
     def __init__(
         self,
         token_estimator: TokenEstimator | None = None,
-        budget: ContextBudget | None = None,
         *,
-        tool_result_compression_threshold_tokens: int | None = None,
+        config: AgentConfig | None = None,
         evidence_store: EvidenceStore | None = None,
-        history_compactor: HistoryCompactor | None = None,
     ) -> None:
-        """使用调用方提供的估算器，未指定预算时只统计输入组成。"""
-        if history_compactor is not None:
-            if budget is not None and budget != history_compactor.budget:
-                raise ValueError("历史压缩与上下文必须使用相同预算")
-            budget = history_compactor.budget
-            if token_estimator is None:
-                token_estimator = history_compactor.token_estimator
+        """未绑定调查时可单独估算输入，运行时由 for_run 绑定统一配置和会话证据。"""
         self._estimator = (
             token_estimator if token_estimator is not None else HeuristicTokenEstimator()
         )
-        self._budget = budget
+        self._budget = config.context_budget if config is not None else None
+        self._compactor: HistoryCompactor | None = None
         self._compressor = None
-        if evidence_store is not None and tool_result_compression_threshold_tokens is not None:
-            self._compressor = ToolResultCompressor(
-                tool_result_compression_threshold_tokens, evidence_store, self._estimator
-            )
-        self._compactor = history_compactor
+        if evidence_store is not None:
+            threshold = (config or AgentConfig()).tool_result_compression_threshold_tokens
+            self._compressor = ToolResultCompressor(threshold, evidence_store, self._estimator)
         self._compression_sizes: dict[str, tuple[int, int]] = {}
         self._history: tuple[Message, ...] = ()
         self._previous: ModelContext | None = None
         self._round_number = 0
 
-    @staticmethod
-    def build_initial_messages(question: str, system_prompt: str | None = None) -> list[Message]:
-        """组装本次调查的原始历史。首轮估算留到取得工具定义后统一进行。"""
-        messages = []
-        if system_prompt is not None:
-            messages.append(Message(role="system", content=system_prompt))
+    def for_run(
+        self,
+        *,
+        config: AgentConfig,
+        llm: LLMClient,
+        stats: ExecutionStats,
+        evidence_store: EvidenceStore,
+        can_read_evidence: bool,
+    ) -> "ContextManager":
+        """复用估算器，为本次输入单独创建压缩器、摘要状态和估算缓存。"""
+        # 历史摘要始终需要核对证据引用，单条精简还要求模型能读回省略的记录。
+        manager = type(self)(
+            token_estimator=self._estimator,
+            config=config,
+            evidence_store=evidence_store if can_read_evidence else None,
+        )
+        manager._compactor = HistoryCompactor(
+            llm=llm,
+            token_estimator=self._estimator,
+            config=config,
+            stats=stats,
+            evidence_store=evidence_store,
+        )
+        return manager
+
+    @property
+    def summary(self) -> InvestigationSummary | None:
+        """返回当前可持久化的历史摘要。"""
+        return self._compactor.summary if self._compactor else None
+
+    @property
+    def summary_until(self) -> int:
+        """返回摘要覆盖的会话消息边界，不含临时系统消息。"""
+        return self._compactor.summary_until if self._compactor else 0
+
+    def build_initial_messages(
+        self,
+        question: str,
+        *,
+        max_steps: int,
+        history: Sequence[Message] = (),
+        summary: InvestigationSummary | None = None,
+        summary_until: int = 0,
+    ) -> list[Message]:
+        """按本次轮数上限生成系统消息，再接入会话历史和当前输入。"""
+        # 系统提示词只在本次执行中生效，不占用会话摘要的历史下标。
+        messages = [Message(role="system", content=build_system_prompt(max_steps)), *history]
+        if summary is not None:
+            self._history = deepcopy(tuple(messages))
+            if self._compactor is None:
+                raise ValueError("恢复历史摘要需要历史压缩器")
+            self._compactor.restore(summary, summary_until)
         messages.append(Message(role="user", content=question))
         return messages
 
@@ -126,13 +165,15 @@ class ContextManager:
         self._previous = None
 
     def build(self, messages: Sequence[Message], tools: Sequence[ToolDefinition]) -> ModelContext:
-        """先估算已有摘要和近期历史，严格超预算且已启用时才更新摘要。"""
+        """先估算已有摘要和近期历史，仅在严格超预算时请求压缩器更新摘要。"""
         history = tuple(messages)
         definitions = tuple(tools)
         previous = self._previous
         offset = len(self._history)
         compactor = self._compactor
-        summary_index = compactor.summary_index if compactor else None
+        summary = self.summary
+        until = self.summary_until
+        summary_index = int(bool(history) and history[0].role == "system") if summary else None
         if (
             previous is not None
             and len(history) >= offset
@@ -149,13 +190,13 @@ class ContextManager:
             history = deepcopy(history)
             definitions = deepcopy(definitions)
             inputs = history
-            if compactor is not None and compactor.summary is not None:
-                until = compactor.summary_until
-                if not _same_input(history[:until], self._history[:until]):
+            if summary is not None and summary_index is not None:
+                end = summary_index + until
+                if not _same_input(history[:end], self._history[:end]):
                     # 新历史校验或摘要失败时，旧摘要必须仍与上次成功的快照一致。
                     summary_index = None
                 else:
-                    inputs = compactor.view(history)
+                    inputs = summary_view(history, summary, summary_index, until)
 
         row = estimate_context(
             inputs,

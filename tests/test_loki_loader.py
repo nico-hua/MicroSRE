@@ -14,7 +14,8 @@ from typer.testing import CliRunner
 from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
 from microsre.cli import app
-from microsre.config import LokiSettings, load_tool_settings
+from microsre.config import AgentConfig, LokiSettings, load_tool_settings
+from microsre.context.manager import ContextManager
 from microsre.tools.loader import ToolLoadError, load_tool_registry
 from tests.fakes import BUILTIN_NAMES, FakeLLM
 
@@ -133,7 +134,7 @@ def test_list_without_probing(
     assert isinstance(settings.loki, LokiSettings) and "logs.invalid" not in repr(settings)
     respond = Mock(side_effect=AssertionError)
     pools = _mock_pools(monkeypatch, respond)
-    with patch("microsre.cli.app.load_llm_settings", side_effect=AssertionError):
+    with patch("microsre.cli.app.load_run_settings", side_effect=AssertionError):
         result = CliRunner().invoke(app, ["tools", "list"])
     respond.assert_not_called()
     assert result.exit_code == 0 and ".invalid" not in result.output
@@ -286,7 +287,9 @@ def test_agent_follows_metric_to_logs(config_file: Path, monkeypatch: pytest.Mon
     )
     model = FakeLLM(Message(role="assistant", tool_calls=[first]), inspect_service, answer)
     with load_tool_registry() as registry:
-        result = AgentLoop(model, registry=registry).run("哪些服务出现 5xx？核对同一时段的日志。")
+        result = AgentLoop(
+            model, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+        ).run("哪些服务出现 5xx？核对同一时段的日志。")
     assert result.final_answer == "redis dependency_unavailable，trace_id=" + "1" * 32
     assert len(requests) == result.stats.tool_execution_count == result.tool_call_count == 2
     assert result.model_call_count == 3 and model.histories[-1] == result.messages[:-1]
