@@ -14,7 +14,7 @@ MicroSRE 默认依次注册五个内置工具，分别是 `get_current_time`、[
 | [`get_container_events`](#get_container_events) | 异常窗口内哪些容器停止、启动或改变了健康状态？ | 本机 Docker 事件历史 | 启用 Docker |
 | [`read_evidence`](#read_evidence) | 能否核对刚才查询里的一条记录，不重复访问数据源？ | 当前会话的证据快照 | 默认注册，执行时绑定会话 |
 
-还可以通过 [MCP 接入外部工具](#mcp-外部工具)。在当前工作目录运行 `python -m microsre tools list` 可查看命令级工具，默认包含 `read_evidence` 和三个终止工具。该命令无需模型配置，不请求 Prometheus、Loki 或 Tempo，不启动 Docker 子进程，但会连接已启用的 MCP 服务发现工具。
+还可以通过 [MCP 接入外部工具](#mcp-外部工具)。服务启动时只装配已选择的工具。系统提示词按实际能力组装，每条消息共享应用级连接，单独绑定会话证据和判重状态。
 
 下文的查询示例中，输入是模型提交的 `arguments`，输出是工具成功时的 `result`。
 
@@ -465,15 +465,15 @@ MicroSRE 默认依次注册五个内置工具，分别是 `get_current_time`、[
 
 两个工具只允许本机 Unix 套接字或 Windows 命名管道。每次调用核实并固定端点，按 Compose 项目和服务标签筛选、复核，排除一次性容器。模型不能指定项目、命令、端点或任意过滤表达式。固定模板只提取必要字段，不返回环境变量、挂载路径、完整标签、健康检查日志或原始错误信息。
 
-一次调用内所有子进程共用默认 30 秒时限，超时返回 `tool_timeout`。非法参数返回 `invalid_arguments`。Docker 不可用、权限不足、命令失败、输出超限或响应异常返回 `execution_error`。子进程输出上限为 1 MiB，工具结果按 16 KiB 紧凑 UTF-8 JSON 限制，仅保留完整记录。详见[直接查询示例](CLI.md#直接查询容器状态和事件)和[Redis 验证步骤](LAB.md#核对容器状态和历史事件)。
+一次调用内所有子进程共用默认 30 秒时限，超时返回 `tool_timeout`。非法参数返回 `invalid_arguments`。Docker 不可用、权限不足、命令失败、输出超限或响应异常返回 `execution_error`。子进程输出上限为 1 MiB，工具结果按 16 KiB 紧凑 UTF-8 JSON 限制，仅保留完整记录。详见[直接查询示例](#直接验证只读工具)和[Redis 验证步骤](LAB.md#核对容器状态和历史事件)。
 
 ## read_evidence
 
 **按编号复核当前会话中已返回的记录。** 例如，先从 Loki 取得一批日志，后续需要核对其中一笔请求的 `trace_id` 时，可以直接读快照。若原始消息已包含足够的信息，直接使用即可。要获取更新的数据或原查询未返回的记录，需要调整查询后访问数据源。
 
-默认注册 `read_evidence`，每次 `run()` 将其绑定到当前会话的证据库。若显式指定工具清单且未选中它，系统仍保存快照，但不会精简单条工具结果。系统提示词直接说明五个内置工具的用途，模型按本轮实际收到的工具定义调用。当前会话从 `E001` 连续编号，跨次 `ask` 共用，`clear` 后重新开始。历史证据只描述当时的状态。Prometheus、Loki、Tempo、Docker 和白名单 MCP 工具查询成功后，回填的 `ToolResult` 在 `result` 同级附上 `evidence_id`。空结果、未找到 Trace 的成功响应和已截断结果同样编号。系统时间、失败请求和读取本身不编号。
+默认注册 `read_evidence`，每次 `run()` 将其绑定到当前会话的证据库。若显式指定工具清单且未选中它，系统仍保存快照，但不会精简单条工具结果。当前会话从 `E001` 连续编号，同一会话跨请求共用，`DELETE /v1/session` 后重新开始。历史证据只描述当时的状态。Prometheus、Loki、Tempo、Docker 和白名单 MCP 工具查询成功后，回填的 `ToolResult` 在 `result` 同级附上 `evidence_id`。空结果、未找到 Trace 的成功响应和已截断结果同样编号。系统时间、失败请求和读取本身不编号。
 
-注册器先保存完整快照，随后 `ContextManager.build_tool_messages()` 在估算超过阈值（默认 2,048 Token）时尝试[压缩单条工具结果](CONTEXT.md#工具结果压缩)。`result.compressed=true` 表示调查历史中的这条消息只展示部分记录或样本。`count` 是快照记录数，`shown_count` 和 `omitted_count` 表示展示和省略的记录数。`offset` 指向记录在快照中的原始位置。矩阵按序列读取，`omitted_samples` 在每条序列内单独统计。需要核实时，用 `evidence_id`、`offset` 和 `limit=1` 读取完整记录。`truncated` 描述原查询，`page_truncated` 只描述当前页。
+注册器先保存完整快照，随后 `ContextManager.append_tool_batch()` 在估算超过阈值（默认 2,048 Token）时尝试[压缩单条工具结果](CONTEXT.md#工具结果压缩)。`result.compressed=true` 表示调查历史中的这条消息只展示部分记录或样本。`count` 是快照记录数，`shown_count` 和 `omitted_count` 表示展示和省略的记录数。`offset` 指向记录在快照中的原始位置。矩阵按序列读取，`omitted_samples` 在每条序列内单独统计。需要核实时，用 `evidence_id`、`offset` 和 `limit=1` 读取完整记录。`truncated` 描述原查询，`page_truncated` 只描述当前页。
 
 若触发[历史压缩](CONTEXT.md#历史压缩与增量摘要)，主模型可能只看到早期查询的摘要与证据编号。例如，摘要保留了日志查询 `E001`，但缺少某条日志的 `trace_id`。可按编号读取对应页，从日志取出标识，再调用 [get_trace](#get_trace)，无需重新查询 Loki。回读页不做单条压缩。该轮变成早期历史后，整批消息仍可能纳入摘要。摘要没有提及某条记录，不能证明它不存在。
 
@@ -518,27 +518,29 @@ MicroSRE 默认依次注册五个内置工具，分别是 `get_current_time`、[
 
 ### 在 Python 中核对证据
 
-使用 [AgentLoop 返回的 result](../README.md#工具调用) 即可读取。`result.messages` 保留交互顺序和写入时的工具消息。即使消息已经精简或在后续请求中由摘要代替，`get_evidence()` 仍返回工具实际交付的脱敏快照副本，原工具连接关闭后也可用。下一次 `run()` 从会话恢复独立的证据副本，新增记录不会改变先前的返回值。`round_number` 从每次用户输入的第一轮重新计数，跨输入引用请使用 `evidence_id`。
+HTTP 接口只返回业务结果。需要在本机核对快照时，可在受信的服务工作目录读取已成功保存的会话。下例只打印索引字段。
 
 ```python
-for item in result.evidence_index:
-    print(item["evidence_id"], item["tool_name"], item["round_number"])
+from microsre.diagnosis.evidence import EvidenceStore
+from microsre.session.manager import SessionManager
 
-entry = result.get_evidence("E001")
-if entry is not None:
-    snapshot = entry.result
+session = SessionManager().get_or_create()
+store = EvidenceStore(session.evidence)
+for item in store.index():
+    print(item["evidence_id"], item["tool_name"], item["round_number"])
+entry = store.get("E001")
 ```
 
 [离线联合用例](../tests/integration/test_evidence.py)从 Loki 快照第二条日志读取 `trace_id`，用 Tempo 核对同一 Span，检查整个调查只向 Loki 发起一次 HTTP 请求。
 
 ## 终止工具
 
-在创建 `AgentLoop` 前完成工具注册。`ToolRegistry()` 默认包含下表三个工具，`ToolRegistry([tool])` 只使用所列工具。通过 `load_tool_registry()` 加载时，可用 [`tools.builtin` 选择内置工具](CLI.md#查看和选择工具)。CLI 的 `ask` 按实际选择注册并展示对应结果。
+在创建 `AgentLoop` 前完成工具注册。`ToolRegistry()` 默认包含下表三个工具，`ToolRegistry([tool])` 只使用所列工具。服务使用 `load_tool_registry(config.tools)`。`[tools]` 中省略 `builtin` 默认全选，显式列表保持所列顺序，`builtin = []` 禁用所有内置工具。终止能力仅由可信本地实现提供。
 
 | 工具 | 模型提交的参数 | 成功时的 `AgentResult` |
 | --- | --- | --- |
 | [`submit_report`](../microsre/tools/builtin/submit_report.py) | 直接传入[诊断报告](ARCHITECTURE.md#结构化故障诊断报告)的全部字段，无需外层 `report`。引用列表和正文中的证据编号都必须来自当前会话。 | `result.report` 为校验后的报告。没有可引用的证据时，可提交不含引用的 `insufficient_evidence` 报告，在 `pending_checks` 中写明待核实项。 |
-| [`ask_user`](../microsre/tools/builtin/ask_user.py) | `question` 只问一个关键问题，`options` 提供 2 至 5 个清理后互不重复的非空文本选项。问题和选项均不得索取凭据。 | `result.clarification` 包含问题和选项。用户也可自由作答。工具直接返回。下一次 `ask` 把原始输入追加为用户消息，模型结合选项理解编号或自由回答。 |
+| [`ask_user`](../microsre/tools/builtin/ask_user.py) | `question` 只问一个关键问题，`options` 提供 2 至 5 个清理后互不重复的非空文本选项。问题和选项均不得索取凭据。 | `result.clarification` 包含问题和选项。用户也可自由作答。下一次 `POST /v1/messages` 把原始输入追加为用户消息，模型结合选项理解编号或自由回答。 |
 | [`reply_to_user`](../microsre/tools/builtin/reply_to_user.py) | `message` 为回复正文，清理后不能为空。 | `result.final_answer` 为清理后的文本。 |
 
 终止工具必须单独调用。若与普通工具混用或同时请求多个终止工具，整批都不执行，按每个 `tool_call_id` 回填错误。单独调用沿用参数校验和执行流程，不生成证据。参数、引用或执行失败时回填安全错误，模型可在剩余轮次修正或补查证据。失败的终止批次只留调用名、标识、空参数对象和逐项错误，不保存被拒绝的原始参数。
@@ -553,4 +555,35 @@ MCP（模型上下文协议）允许 Agent 调用外部服务提供的工具。*
 2. [`MCPTool`](../microsre/tools/mcp/adapter.py) 将服务名和工具名拼成注册名，使用远端 `inputSchema` 在本地校验参数。调用远端时仍发送 `list_pods` 这样的原始名称。
 3. 优先读取结构化结果，否则合并文本。返回值标明 `source="mcp"`、`server`、`tool` 和 `content`。内容经[脱敏](../microsre/tools/mcp/sanitize.py)后超过 8192 个字符时，只返回文本预览并标记截断。
 
-工具配置见 [tools.example.toml](../tools.example.toml)。要亲自运行，可参照 [PromQL 直接查询](CLI.md#直接执行-promql)、[LogQL 直接查询](CLI.md#直接执行-logql)、[Tempo 直接查询](CLI.md#直接查询调用链)、[Docker 直接查询](CLI.md#直接查询容器状态和事件)和 [MCP 配置示例](CLI.md#接入只读-mcp-工具)。工具注册、判重、并发和消息回填的通用机制见[架构设计](ARCHITECTURE.md#工具注册与调查状态)。
+工具配置见 [tools.example.toml](../tools.example.toml)。只启用已确认只读的服务和工具，白名单按远端原名匹配。更改配置后重启。注册、判重、并发和消息回填见[架构设计](ARCHITECTURE.md#工具注册与调查状态)。
+
+## 直接验证只读工具
+
+在独立工作目录准备 `tools.toml`，只启用要验证的数据源。下例绕过模型，直接调用注册器，不读取模型配置或默认会话。启用 MCP 时装配会建立连接并进行工具发现。示例需要启用 Prometheus，其他查询可参考上文的参数示例替换最后一行。
+
+```python
+from microsre.agent.messages import ToolCall
+from microsre.config.tools import load_tool_settings
+from microsre.tools.loader import load_tool_registry
+
+with load_tool_registry(load_tool_settings()) as registry:
+    print(registry.list_names())
+
+    def check(name, **arguments):
+        """仅输出状态，避免把查询正文写到终端。"""
+        call = ToolCall(tool_call_id="check", name=name, arguments=arguments)
+        result = registry.execute(call)
+        print(name, result.status, result.error_code)
+        return result.result
+
+    samples = check("query_prometheus", query="up")
+```
+
+| 目标 | 可替换的调用 |
+| --- | --- |
+| 指标发现 | `check("list_metrics", prefix="microsre_")` |
+| 日志 | `check("query_loki", query='{service_name="gateway"}', limit=5)` |
+| 调用链 | `check("search_traces", query='{ resource.service.name = "gateway" }')` 或 `check("get_trace", trace_id=trace_id)` |
+| 容器 | `check("get_containers", service="redis")` 和 `check("get_container_events", service="redis", window_minutes=10)` |
+
+Docker 需在 `[docker]` 设置 `enabled = true` 和所验证项目的 `project`。历史查询窗口要覆盖服务启停。直接执行工具不会自动持久化证据。

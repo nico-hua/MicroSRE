@@ -10,7 +10,7 @@ import openai
 from pydantic import ValidationError
 
 from microsre.agent.messages import Message
-from microsre.config import LLMSettings, load_llm_settings
+from microsre.config import LLMSettings
 from microsre.llm.base import LLMClient
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
@@ -63,26 +63,31 @@ class OpenAICompatibleClient(LLMClient):
     def __init__(
         self,
         *,
-        settings: LLMSettings | None = None,
+        settings: LLMSettings,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        """复用调用方传入的配置，未提供时读取当前目录的 .env。"""
-        if settings is None:
-            settings = load_llm_settings()
+        """复用启动时校验的配置，SDK 自动重试始终关闭。"""
         super().__init__(max_retries=settings.max_retries, sleep=sleep)
         self._model = settings.model
-        self._client = openai.OpenAI(
-            api_key=settings.api_key.get_secret_value(),
-            base_url=str(settings.base_url),
-            timeout=settings.timeout_seconds,
-            # 重试由 LLMClient 统一处理，避免 SDK 额外请求影响次数和用量统计。
-            max_retries=0,
-            http_client=httpx.Client(transport=transport, trust_env=False),
-        )
-        # SDK 默认会从进程环境补入组织和项目头，不能把这些信息发给兼容服务。
-        self._client.organization = None
-        self._client.project = None
+        http = httpx.Client(transport=transport, trust_env=False)
+        try:
+            self._client = openai.OpenAI(
+                api_key=settings.api_key.get_secret_value(),
+                base_url=str(settings.base_url),
+                timeout=settings.timeout_seconds,
+                # 重试由 LLMClient 统一处理，避免 SDK 重复请求。
+                max_retries=0,
+                http_client=http,
+            )
+            # SDK 默认会从进程环境补入组织和项目头，不能把这些信息发给兼容服务。
+            self._client.organization = None
+            self._client.project = None
+
+        except BaseException:
+            # 尚未进入外层上下文，构造中断也需要主动释放连接池。
+            http.close()
+            raise
 
     def __enter__(self) -> Self:
         """允许在同一个上下文中执行多次问答。"""
@@ -97,11 +102,11 @@ class OpenAICompatibleClient(LLMClient):
         self._client.close()
 
     def chat(self, messages: Sequence[Message], tools: Sequence[ToolDefinition] = ()) -> Message:
-        """按客户端配置的单次请求超时发送非流式请求，返回助手消息及用量。"""
+        """按客户端配置的单次请求超时发送非流式请求，返回助手消息。"""
         payload = message_parameters(messages)
         # SDK 异常可能包含请求和服务端原文，只向调用方提供脱敏后的错误分类。
         try:
-            raw = self._client.chat.completions.with_raw_response.create(
+            response = self._client.chat.completions.create(
                 model=self._model,
                 messages=payload,
                 stream=False,
@@ -109,11 +114,6 @@ class OpenAICompatibleClient(LLMClient):
                 tools=tool_parameters(tools) if tools else openai.omit,
                 tool_choice="auto" if tools else openai.omit,
             )
-            response = raw.parse()
-            # SDK 解析 usage 时会把 True、"7" 等转为整数。仅在带用量时复查同一响应的原值。
-            usage = None
-            if getattr(response, "usage", None) is not None:
-                usage = raw.http_response.json().get("usage")
         except openai.APITimeoutError:
             raise LLMTimeoutError("模型请求超时") from None
         except openai.APIConnectionError:
@@ -135,4 +135,4 @@ class OpenAICompatibleClient(LLMClient):
             ) from None
         except openai.OpenAIError:
             raise LLMServiceError("模型服务请求失败") from None
-        return assistant_message(response, raw_usage=usage)
+        return assistant_message(response)

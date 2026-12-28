@@ -26,7 +26,7 @@ def _decode(data: bytes) -> Session:
     if not isinstance(header, dict):
         raise ValueError("元数据无效")
     if type(header.get("version")) is not int or header["version"] != 1:
-        raise SessionError("不支持的会话格式版本，请备份后检查或使用 clear 清空。")
+        raise SessionError("不支持的会话格式版本，请备份后检查或调用 DELETE /v1/session 清空。")
     if set(header) != {
         "version",
         "created_at",
@@ -74,7 +74,7 @@ def _encode(session: Session) -> bytes:
     lines.extend(
         # 自定义客户端可能提交非有限参数。用 Pydantic 的 JSON 语义落盘为 null，
         # 不改变当轮模型收到的参数错误与原始调用。
-        line({"message": json.loads(message.model_dump_json(exclude={"usage"}))})
+        line({"message": json.loads(message.model_dump_json())})
         for message in session.messages
     )
     lines.extend(line({"evidence": entry.model_dump(mode="json")}) for entry in session.evidence)
@@ -106,7 +106,9 @@ class SessionManager:
         except OSError:
             raise SessionError("会话读取失败，请检查目录权限。") from None
         except (ValueError, TypeError, RecursionError):
-            raise SessionError("会话文件损坏，请备份后检查或使用 clear 清空。") from None
+            raise SessionError(
+                "会话文件损坏，请备份后检查或调用 DELETE /v1/session 清空。"
+            ) from None
         session._revision = hashlib.sha256(data).digest()
         return session
 

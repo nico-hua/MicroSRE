@@ -16,8 +16,7 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
-from microsre.config.agent import DEFAULT_MAX_RETRIES, parse_agent_config
-from microsre.config.loader import read_dotenv
+from microsre.config.agent import DEFAULT_MAX_RETRIES
 from microsre.llm.exceptions import LLMConfigurationError
 
 _MODEL_KEYS = {
@@ -26,7 +25,6 @@ _MODEL_KEYS = {
     "model": "LLM_MODEL",
     "timeout_seconds": "LLM_TIMEOUT_SECONDS",
 }
-LLM_CONFIG_KEYS = tuple(_MODEL_KEYS.values())
 
 
 class LLMSettings(BaseSettings):
@@ -88,11 +86,3 @@ def parse_llm_settings(values: dict[str, str | None], *, max_retries: int) -> LL
             if (loc := issue["loc"]) and loc[0] in _MODEL_KEYS
         ]
         raise LLMConfigurationError("请检查模型配置：" + "、".join(names)) from None
-
-
-def load_llm_settings() -> LLMSettings:
-    """独立使用模型客户端时按需加载当前目录的配置。"""
-    values = read_dotenv()
-    # 单独构建模型客户端时，只需解析运行配置中的重试策略。
-    retry = {key: value for key, value in values.items() if key == "LLM_MAX_RETRIES"}
-    return parse_llm_settings(values, max_retries=parse_agent_config(retry).max_retries)

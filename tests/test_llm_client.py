@@ -6,7 +6,6 @@ from copy import deepcopy
 import pytest
 
 from microsre.agent.messages import Message, ToolCall, ToolResult
-from microsre.llm.base import ChatResult
 from microsre.llm.exceptions import (
     LLMAuthenticationError,
     LLMConnectionError,
@@ -56,11 +55,11 @@ def test_retry_uses_independent_inputs_and_returns_one_decision() -> None:
     original = deepcopy((messages, tools))
     result = model.chat_with_retry(messages, tools)
 
-    assert result == ChatResult(message=answer, attempts=4)
+    assert result == answer
     assert clock.waits == [1, 2, 4]
     assert (messages, tools) == original
     assert model.histories == [messages] * 4 and model.tools == [tools] * 4
-    result.message.content = "调用方修改"
+    result.content = "调用方修改"
     assert answer.content == "恢复"
 
 
@@ -74,21 +73,8 @@ def test_permanent_error_after_transient_failure_stops_immediately(error: Except
     model = FakeLLM(LLMConnectionError(), error, sleep=clock.sleep)
     with pytest.raises(type(error)) as caught:
         model.chat_with_retry([Message(role="user", content="问题")])
-    assert caught.value is error and caught.value.attempts == 2
+    assert caught.value is error
     assert clock.waits == [1] and len(model.histories) == 2
-
-
-def test_override_does_not_change_shared_client_policy() -> None:
-    """临时关闭重试后，同一客户端的默认次数和等待函数保持不变。"""
-    clock = FakeClock()
-    first, second = LLMTimeoutError(), LLMTimeoutError()
-    model = FakeLLM(first, second, Message(role="assistant", content="完成"), sleep=clock.sleep)
-    question = [Message(role="user", content="问题")]
-    with pytest.raises(LLMTimeoutError) as caught:
-        model.with_retry_options(max_retries=0).chat_with_retry(question)
-    assert caught.value is first and caught.value.attempts == 1 and not clock.waits
-    assert model.chat_with_retry(question).attempts == 2
-    assert clock.waits == [1]
 
 
 def test_retry_exhaustion_raises_last_error_and_never_sleeps_after_it() -> None:
@@ -101,7 +87,7 @@ def test_retry_exhaustion_raises_last_error_and_never_sleeps_after_it() -> None:
     question = [Message(role="user", content="问题")]
     with pytest.raises(LLMTimeoutError) as caught:
         model.chat_with_retry(question)
-    assert caught.value is last and caught.value.attempts == 2
+    assert caught.value is last
     with pytest.raises(KeyboardInterrupt):
         model.chat_with_retry(question)
     assert clock.waits == [1] and len(model.histories) == 3

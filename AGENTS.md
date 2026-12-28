@@ -26,7 +26,7 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 - 实验应用通过 `create_service()` 接入[业务指标](lab/services/metrics.py)，各自使用独立的 `CollectorRegistry`。复用中间件计时，路由标签只用模板，排除探针、抓取和未匹配请求。禁止把请求标识、订单号、幂等键、原始 URL 或异常文本放入标签。仅捕获 `DependencyError` 的服务记录直接依赖错误。
 - [数据库监控](docs/LAB.md#数据库监控)通过独立 Exporter 接入 Prometheus。数据库和 Exporter 均不发布宿主机端口，业务服务不依赖监控组件启动。PostgreSQL 监控账号不得拥有超级用户或业务表写权限。禁止采集 SQL 正文、Redis 业务键值、客户端明细及含敏感错误文本的标签。
 - [分布式追踪](lab/services/tracing.py)由各应用的 `lifespan` 独立管理，不注册全局 Provider。只为业务入站请求和实际发生的 HTTP、存储调用手动创建 Span。跨服务用 `traceparent` 传播上下文，日志记录本跳 SERVER 的 `trace_id` 和 `span_id`，两者不得进入指标标签。Span 仅记录稳定的模板、操作名、目标和安全错误分类，禁止采集请求正文、凭据、幂等键、SQL 参数、Redis 键值和原始异常。
-- `microsre` 采用隐式命名空间包，根目录只放 `__main__.py`，子包保留 `__init__.py`。使用绝对导入，不修改 `sys.path`。调整目录时核对 wheel 文件清单、模块入口和 `microsre.cli:app` 控制台入口。
+- `microsre` 采用隐式命名空间包，根目录只放 `__main__.py`，子包保留 `__init__.py`。使用绝对导入，不修改 `sys.path`。调整目录时核对 wheel 文件清单、模块入口和 `microsre.cli.main:main` 控制台入口。
 - 按业务职责划分模块。新增代码先找现有归属，职责独立时再拆分。把相关的数据结构、校验和处理逻辑放在一起，避免把无关功能堆进通用工具模块。
 - 入口负责解析参数、组装依赖和输出结果。业务逻辑与网络请求、文件读写等外部操作分开，依赖通过参数或构造函数显式传入。
 - 保持导入方向清晰，避免循环依赖和导入时执行网络请求等副作用。不为尚未实现的功能预建目录、类或接口。
@@ -51,35 +51,35 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 
 | 模块 | 职责与约束 |
 | --- | --- |
-| `cli` | `app.py` 定义命令并组装依赖，`display.py` 负责展示和脱敏。测试替换依赖时定位到使用该依赖的模块。 |
-| `config` | `loader.py` 按需读取当前工作目录的 `.env`，禁止变量插值和系统环境回退。入口用 `load_run_settings()` 从同一份文件构建 `LLMSettings` 与 `AgentConfig`。轮数、重试、上下文预算、单条压缩阈值及摘要参数统一由 `AgentConfig` 管理，禁止传入凭据。工具和数据源只从当前目录的 `tools.toml` 加载，由 `tools.py` 严格校验。 |
-| `agent` | 创建 `AgentLoop` 前先装配模型、`ToolRegistry`、`AgentConfig` 和 `ContextManager`。`AgentLoop` 为一次调查创建独立状态、组装 `AgentRunSpec` 并用单调时钟计时。`AgentRunner` 推进模型决策与工具反馈循环，维护原始消息历史。`ExecutionStats.record_round()` 统一更新逐轮统计。 |
+| `cli` | `main.py` 用 argparse 解析唯一命令 `start`。`Application` 组装固定依赖，用上下文管理器持有并释放客户端及 MCP 连接。 |
+| `config` | `load_config()` 在启动时各读取一次当前目录的 `.env` 和 `tools.toml`，统一校验 `AppConfig`。禁止插值、系统环境回退和运行组件自行加载配置。 |
+| `agent` | `AgentLoop` 加载会话、创建请求上下文和注册器、运行一次 `AgentRunner` 并提交会话。`AgentRunner` 只负责 ReAct 循环和停止判断。两者不维护消息列表。 |
 | `llm` | 具体客户端继承 `LLMClient`，用 `chat()` 实现单次请求，复用 `chat_with_retry()`。隔离供应商 SDK，不依赖调查统计、证据库或上下文管理器。 |
-| `tools` | `builtin/` 只放无外部依赖的系统工具。按数据源分包，如 `prometheus/client.py` 负责 HTTP 请求与响应校验，`prometheus/tools.py` 定义参数并转换结果。`loader.py` 按命令装配工具和管理连接，`registry.py` 负责注册、校验、判重、批量调度及会话内的证据编号。MCP 异步通信留在 `tools/mcp/` 内。 |
-| `context` | `ContextManager.for_run()` 创建执行级上下文、内部 `HistoryCompactor` 和独立缓存。`build_initial_messages()` 根据本次 `max_steps` 组装系统提示词、会话历史和当前输入，`build_tool_messages()` 按需精简工具结果。`build()` 估算候选输入、协调 `HistoryCompactor` 并返回独立快照。 |
+| `tools` | `builtin/` 只放无外部依赖的系统工具。按数据源分包，如 `prometheus/client.py` 负责 HTTP 请求与响应校验，`prometheus/tools.py` 定义参数并转换结果。`loader.py` 按应用装配工具和管理连接，`registry.py` 负责注册、校验、判重、批量调度及会话内的证据编号。MCP 异步通信留在 `tools/mcp/` 内。 |
+| `context` | `ContextManager.for_run()` 恢复会话历史、摘要、证据并追加用户原文。`build()` 组装模型输入，`append_tool_batch()` 整批回填。仅通过 `to_session()` 导出完整会话。 |
 | `diagnosis` | 管理当前会话的证据快照、报告数据结构及证据引用校验。 |
-| `api` | 解析 HTTP 参数，调用核心服务，输出 SSE（服务端推送的事件流）。 |
+| `api` | `create_app(agent_loop)` 注入同步循环。单进程单 Worker，发送消息与清空会话共用非阻塞锁，冲突返回 409。工作线程结束前不得提前解锁。 |
 | `session` | [SessionManager](microsre/session/manager.py) 负责默认会话的 JSONL 校验、并发冲突检查、原子保存和清空。 |
 | `evals` | 管理评测数据、执行评测并统计指标，隔离故障真值和模型输入。 |
 
 ## Agent 执行约束
 
-- 调查按主模型决策轮数设限。`--max-steps` 优先于 `.env` 的 `AGENT_MAX_STEPS`，默认 10，必须为正整数。每次 `run()` 独立记录工具次数、累计 Token 和总耗时，这三项只用于统计。
-- 每次 `AgentLoop.run(question)` 只调用一次 [AgentRunner.run(spec)](microsre/agent/runner.py)。按从 1 开始的循环变量传递调查轮次，禁止用统计计数驱动循环或标记证据。配置加载和外部连接的创建与释放留在调用方。
-- 会话持久化、证据保存与回读、工具结果压缩、历史压缩始终启用，不设置开关。每个工作目录默认使用 `.microsre/session.jsonl`。`AgentLoop` 负责恢复历史、摘要和完整证据，并在执行器正常返回后只合并新增交互。每次输入原样追加一条用户消息，不解析选项、不重放历史工具。每次重新组装系统提示词、定义、统计和判重状态。
+- 每次输入的决策上限由 `.env` 的 `AGENT_MAX_STEPS` 设置，默认 10，必须为正整数。重试和历史摘要不增加逻辑轮次。
+- 每次 `AgentLoop.run(question)` 只调用一次 [AgentRunner.run(context)](microsre/agent/runner.py)。按从 1 开始的循环变量传递调查轮次。客户端、工具和定义缓存跨请求复用，判重和上下文缓存按请求隔离。
+- 每个工作目录只用 `.microsre/session.jsonl`。每次原样追加一条用户消息，不解析选项、不重放历史工具。保留 `_revision` 和创建时间，正常返回后原子保存完整历史、摘要边界和证据。禁止持久化系统提示词及临时摘要消息。
 - 保存前递归脱敏。文件损坏、并发冲突、模型异常、中断及不完整批次不得覆盖旧会话。只用 `SessionManager.clear()` 清除当前会话文件。测试必须使用临时工作目录或独立会话目录。
-- [上下文统计](docs/CONTEXT.md)按逻辑轮次在首次请求前取样。重试不重复累计估算，未再发送的末轮结果不计入。只按当批调用 ID 归属工具结果。估算值不能补齐服务端缺报，真实零值须保留。协议变化时用模拟 HTTP 请求核对统计范围。
+- [上下文估算](docs/CONTEXT.md)只用于预算和压缩。`AgentResult` 只含停止原因和对应业务输出。禁止返回内部历史、原始工具结果、推理、敏感配置及运行统计。HTTP 错误只用安全提示。
 - [单条工具结果压缩](docs/CONTEXT.md#工具结果压缩)在完整证据入库后、工具消息回填前检查一次，严格超过阈值（默认 2,048 Token）才尝试精简，末轮同样处理。保留配对、查询范围和完整性标志，省略记录必须能按零基偏移整条回读。不能安全回读或估算未减少时保留原结果。
 - [历史压缩](docs/CONTEXT.md#历史压缩与增量摘要)只在本轮候选输入严格超预算时触发。默认窗口为 128K（131,072 Token），输入预算须扣除输出预留和安全余量。固定系统提示词、当前输入及紧邻的成功澄清批次和工具定义，只按完整调用批次裁剪模型视图，禁止改写调查历史或证据。按原始下标校验摘要前缀，历史或工具定义变化时失效相关缓存。
-- 摘要复用同一客户端，独立检查输入与输出空间，禁止携带或执行工具。校验结构、证据来源及最终预算后再同时提交摘要与边界，无法安全压缩时抛出 `ContextWindowExceededError`。摘要请求和重试单独计数，用量计入调查总量。主模型重试复用最终 `ModelContext`，每次请求独立复制输入。
-- 模型每次请求使用 `LLM_TIMEOUT_SECONDS`。SDK 自动重试保持关闭，由 `LLMClient` 按 `LLM_MAX_RETRIES` 对可恢复的模型错误进行指数退避。重试计入实际请求数，不增加轮数，不重放工具。失败请求的用量保持未知。
-- 每轮将全部工具请求一次性交给 `ToolRegistry.execute_for_step(calls, round_number=...)`。内部复用 `execute_batch()` 按请求顺序校验、标准化和跨轮判重，按原始索引收齐结果并汇总统计。整批 `tool_call_id` 核对通过后，按请求顺序为可取证的成功结果编号。执行器必须完整回填所有结果，含最后一轮。
+- 摘要复用同一客户端，独立检查输入与输出空间，禁止携带或执行工具。校验结构、证据来源及最终预算后再同时提交摘要与边界，无法安全压缩时抛出 `ContextWindowExceededError`。主模型重试复用最终 `ModelContext`，每次请求独立复制输入。
+- 模型每次请求使用 `LLM_TIMEOUT_SECONDS`。SDK 自动重试保持关闭，由 `LLMClient` 按 `LLM_MAX_RETRIES` 对可恢复的模型错误进行指数退避。重试不重放工具。
+- 每轮将全部工具请求一次性交给 `ToolRegistry.execute_for_step(calls, round_number=...)`。内部复用 `execute_batch()` 按请求顺序校验、标准化和跨轮判重，按原始索引收齐结果。整批 `tool_call_id` 核对通过后，按请求顺序为可取证的成功结果编号。`ContextManager` 必须完整回填所有结果，含最后一轮。
 - 无工具请求时以 `final_answer` 停止。[终止工具](docs/TOOLS.md#终止工具)必须独占一轮，多项或混合调用在调度前整批拒绝。成功时保留已校验的业务输出，在历史中写入安全参数和短回执，立即以 `submit_report`、`ask_user` 或 `reply_to_user` 停止。失败逐项回填安全错误，由下一轮模型决定如何修正。末轮仍无成功输出时以 `max_steps` 停止，不额外请求修复。
-- 内置工具在 `tools/builtin/` 按职责分文件维护，通过 `builtin_factories()` 默认注册。`read_evidence` 与 `submit_report` 在 `for_run()` 绑定同一个会话证据库，保留清单顺序并复用定义。五个内置工具的使用规则直接写在 `SYSTEM_PROMPT`，仅动态补充轮数。终止能力仅授予已注册的受信本地实现。提交报告时校验正文及引用列表中的编号均属于当前会话。终止工具不取证、不压缩、不等待用户输入，澄清不得索取凭据。
+- 内置工具在 `tools/builtin/` 按职责分文件维护，通过 `builtin_factories()` 默认注册。`read_evidence` 与 `submit_report` 在 `for_run()` 绑定同一个会话证据库，保留清单顺序并复用定义。系统提示词按实际工具清单及轮数构建。终止能力仅授予已注册的受信本地实现。提交报告时校验正文及引用列表中的编号均属于当前会话。终止工具不取证、不压缩、不等待用户输入，澄清不得索取凭据。
 - `tools.toml` 中 `[tools]` 的 `max_concurrency` 为正整数，默认 4，设为 1 时严格按请求顺序串行。并发上限不限制请求总数。新工具默认独占执行，确认线程安全后才声明 `supports_concurrency = True`。共享同一 MCP 客户端的工具用 `concurrency_group` 标识该实例，每组只提交队首，排队不占用线程。
 - 工具可用类或实例属性 `timeout_seconds` 声明有限正秒数，默认 30 秒。从实际执行开始计时，不含校验和排队。并发和超时配置仅供本地使用，禁止暴露给模型或通过调用参数修改。将时限传给支持超时的底层 I/O，丢弃迟到结果并回填 `tool_timeout`。用户中断时停止调度、取消未开始的任务，等待已启动任务结束并回收线程池后再释放工具连接。
-- `tools.builtin` 只选择内置工具，省略时全部注册，空列表不注册内置工具。调查只绑定已注册工具，不追加工具。未选择 `read_evidence` 时保留完整的单条工具结果。数据源以独立顶层表显式启用。`tools list` 不请求 Prometheus、Loki 或 Tempo，不启动 Docker 子进程。HTTP 客户端只访问代码指定的只读 API，不跟随重定向、不继承环境代理，不允许模型修改地址和超时。错误不得回显完整地址、凭据或原始响应。
-- Prometheus 工具共用命令内的只读客户端。用 `list_metrics` 发现指标名，用 `query_prometheus` 获取即时或范围样本。PromQL 交给服务端解析，禁止在工具中硬编码业务指标或故障结论。按实际 `resultType` 校验结果，保留数值字符串。
+- `tools.builtin` 只选择内置工具，省略时全部注册，空列表不注册内置工具。调查只绑定已注册工具，不追加工具。未选择 `read_evidence` 时保留完整的单条工具结果。数据源以独立顶层表显式启用。装配工具不请求 Prometheus、Loki 或 Tempo，不启动 Docker 子进程。HTTP 客户端只访问代码指定的只读 API，不跟随重定向、不继承环境代理，不允许模型修改地址和超时。错误不得回显完整地址、凭据或原始响应。
+- Prometheus 工具共用应用级只读客户端。用 `list_metrics` 发现指标名，用 `query_prometheus` 获取即时或范围样本。PromQL 交给服务端解析，禁止在工具中硬编码业务指标或故障结论。按实际 `resultType` 校验结果，保留数值字符串。
 - 数据库指标复用 `list_metrics` 和 `query_prometheus`，不向 Agent 开放 SQL 或 Redis 命令。分别核对 Exporter 抓取结果、数据库可达性和业务依赖错误，禁止把抓取失败或缺少样本直接解释为数据库停机。
 - `query_loki` 仅用 LogQL 查询 `/loki/api/v1/query_range`，工具实现不预判表达式类型。按[日志工具约定](docs/TOOLS.md#query_loki)合并日志流或处理聚合序列。标签、元数据和正文先脱敏，保留纳秒精度。用 `request_id`、`trace_id` 核对传播路径，区分直接依赖失败与上游错误。
 - 已知 `trace_id` 时用 [get_trace](docs/TOOLS.md#get_trace) 核对调用树，否则按需用 `search_traces` 搜索候选。只保留脱敏的必要属性，区分缺失父节点、本地截断与暂未查到。父 Span 含子调用等待时间，禁止直接累加耗时。
@@ -122,6 +122,6 @@ Docker 工具用可注入的命令执行器和可控时钟验证隔离、超时�
 
 - 不配置 GitHub Actions、CI/CD、pre-commit 或 Git Hooks。
 - 不擅自切换分支、重新初始化仓库、暂存、提交或推送。禁止破坏性 Git 操作。不得提交 `.microsre/`、`.env`、密钥、本地数据库或运行日志。用户要求提交时用清晰的 Conventional Commits 信息，如 `test(cli): 覆盖非法参数`。
-- `docs/` 包含[架构设计](docs/ARCHITECTURE.md)、[Agent 工具设计](docs/TOOLS.md)、[上下文统计](docs/CONTEXT.md)、[开发进度](docs/PROGRESS.md)、[CLI 使用指南](docs/CLI.md)、[实验环境设计](docs/LAB.md)和[联合验收](docs/VALIDATION.md)。按变更范围更新文档。修改实验接口、服务拓扑或错误映射时，同步检查实验设计和 README 中的复现步骤。
+- `docs/` 包含[架构设计](docs/ARCHITECTURE.md)、[Agent 工具设计](docs/TOOLS.md)、[上下文管理](docs/CONTEXT.md)、[开发进度](docs/PROGRESS.md)、[HTTP API](docs/API.md)、[实验环境设计](docs/LAB.md)和[联合验收](docs/VALIDATION.md)。按变更范围更新文档。修改实验接口、服务拓扑或错误映射时，同步检查实验设计和 README 中的复现步骤。
 - 完成开发任务后，在开发进度中用 `## YYYY-MM-DD` 记录当天实际完成的工作。日期从新到旧排列，同一天合并在一个标题下，用几条短句概括主要改动和必要的验证结果。
 - 交付前运行 `git diff --check` 和 `git status --short`，另行核对新增未跟踪文件，确认变更范围。

@@ -2,7 +2,6 @@
 
 import json
 import re
-from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, Self
 
 from pydantic import (
@@ -16,19 +15,15 @@ from pydantic import (
 
 from microsre.agent.messages import TERMINAL_RECEIPTS, Message
 from microsre.agent.prompts import HISTORY_SUMMARY_PROMPT
-from microsre.agent.stats import ContextRound, ExecutionStats
 from microsre.config.agent import AgentConfig
-from microsre.context.stats import estimate_context, estimate_message_tokens
-from microsre.context.tokens import TokenEstimator
+from microsre.context.tokens import TokenEstimator, estimate_message_tokens
 from microsre.diagnosis.evidence import EVIDENCE_ID_PATTERN, EvidenceStore
 from microsre.llm.base import LLMClient
 from microsre.llm.exceptions import (
     ContextWindowExceededError,
-    LLMError,
     LLMInvalidResponseError,
     LLMUnsupportedToolError,
 )
-from microsre.tools.base import ToolDefinition
 from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.common.sanitize import clean_text, redact
 
@@ -165,21 +160,15 @@ class HistoryCompactor:
         llm: LLMClient,
         token_estimator: TokenEstimator,
         config: AgentConfig,
-        stats: ExecutionStats,
         evidence_store: EvidenceStore | None = None,
     ) -> None:
-        """复用调查客户端和估算器，摘要的请求、用量与主模型决策分别统计。"""
+        """复用调查客户端和估算器，摘要请求不占用主模型决策轮次。"""
         self.budget = config.context_budget
         self._llm = llm
         self.token_estimator = token_estimator
-        self._stats = stats
         self._store = evidence_store
         self._summary_max_tokens = config.summary_max_tokens
         self._recent_ratio = config.recent_history_ratio
-        self.reset()
-
-    def reset(self) -> None:
-        """已覆盖的历史被替换或缩短时，旧摘要不能再参与增量更新。"""
         self.summary: InvestigationSummary | None = None
         self.summary_until = 0
 
@@ -191,25 +180,19 @@ class HistoryCompactor:
     def compact(
         self,
         history: tuple[Message, ...],
-        tools: Sequence[ToolDefinition],
-        candidate: ContextRound,
-        *,
-        reuse_summary: bool = True,
-        compression_sizes: Mapping[str, tuple[int, int]] | None = None,
-    ) -> tuple[tuple[Message, ...], ContextRound]:
+        definition_tokens: int,
+    ) -> tuple[tuple[Message, ...], int]:
         """按低水位选择完整后缀，只有实际输入满足硬上限才提交全部临时摘要。"""
         offset = int(bool(history) and history[0].role == "system")
         pin, user = _current_question(history)
         fixed = history[:offset] + history[pin : user + 1]
         fixed_tokens = sum(estimate_message_tokens(fixed, self.token_estimator))
-        available = (
-            self.budget.input_budget_tokens - fixed_tokens - candidate.tool_definition_tokens
-        )
+        available = self.budget.input_budget_tokens - fixed_tokens - definition_tokens
         summary_budget = min(self._summary_max_tokens, available // 4)
         if summary_budget <= 0:
             raise ContextWindowExceededError("固定输入占用过多，无法为历史摘要预留空间")
         recent_budget = int((available - summary_budget) * self._recent_ratio)
-        summary = self.summary if reuse_summary else None
+        summary = self.summary
         start = offset + (self.summary_until if summary else 0)
         starts = _batches(history, start)
         # 只为可裁剪的完整批次分配低水位预算，固定问题不重复扣减。
@@ -237,21 +220,11 @@ class HistoryCompactor:
             records = _records(history, start, end)
             summary = self._summarize(question or "", summary, records, summary_budget)
             inputs = summary_view(history, summary, offset, end - offset)
-            row = estimate_context(
-                inputs,
-                tools,
-                self.token_estimator,
-                None,
-                round_number=candidate.round_number,
-                summary_index=offset,
-                compression_sizes=compression_sizes,
-            )
-            if row.estimated_input_tokens <= self.budget.input_budget_tokens:
-                if row.estimated_input_tokens >= candidate.estimated_input_tokens:
-                    raise ContextWindowExceededError("历史摘要未能减少输入")
+            size = sum(estimate_message_tokens(inputs, self.token_estimator))
+            # 仅在原输入严格超限时进入这里，回到预算内即保证实际减少。
+            if size + definition_tokens <= self.budget.input_budget_tokens:
                 self.restore(summary, end - offset)
-                self._stats.history_compaction_count += 1
-                return inputs, row
+                return inputs, size
             # 仅在最新一批超出软目标时才可能走到这里，不重复发送刚总结的历史。
             start, end = end, batches[-1][1]
         raise ContextWindowExceededError("压缩后的模型输入仍然超过预算")
@@ -374,16 +347,11 @@ class HistoryCompactor:
         batch: list[dict[str, Any]],
         summary_budget: int,
     ) -> InvestigationSummary:
-        """摘要不携带工具。按真实尝试数记账，独立校验结构、引用范围及封装后的大小。"""
+        """摘要不携带工具，独立校验结构、引用范围及封装后的大小。"""
         try:
-            result = self._llm.chat_with_retry(request, tools=())
-        except LLMError as exc:
-            self._stats.record_summary(attempts=exc.attempts, usage=None)
-            if isinstance(exc, (LLMInvalidResponseError, LLMUnsupportedToolError)):
-                raise ContextWindowExceededError("摘要模型响应格式无效") from None
-            raise
-        reply = result.message
-        self._stats.record_summary(attempts=result.attempts, usage=reply.usage)
+            reply = self._llm.chat_with_retry(request, tools=())
+        except (LLMInvalidResponseError, LLMUnsupportedToolError):
+            raise ContextWindowExceededError("摘要模型响应格式无效") from None
         if reply.role != "assistant" or reply.tool_calls or not reply.content:
             raise ContextWindowExceededError("摘要模型必须只返回结构化文本")
         try:

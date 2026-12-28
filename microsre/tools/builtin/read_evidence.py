@@ -102,7 +102,7 @@ class ReadEvidence(Tool):
     supports_concurrency = True
 
     def __init__(self, store: EvidenceStore | None = None) -> None:
-        """命令级注册只提供工具定义，开始调查时再绑定当前会话的证据库。"""
+        """应用级注册只提供工具定义，开始调查时再绑定当前会话的证据库。"""
         self._store = store
 
     def execute(self, arguments: dict[str, Any]) -> JsonValue:

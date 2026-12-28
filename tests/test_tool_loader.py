@@ -7,7 +7,6 @@ import pytest
 from mcp import types
 
 from microsre.agent.messages import ToolCall
-from microsre.agent.stats import ExecutionStats
 from microsre.config.tools import ToolConfigurationError, load_tool_settings
 from microsre.tools.builtin.current_time import GetCurrentTime
 from microsre.tools.loader import load_tool_registry
@@ -29,7 +28,7 @@ def test_missing_selection_registers_all_tools(config_file: Path, content: str |
     settings = load_tool_settings()
     assert settings.builtin is None
     assert settings.max_concurrency == 4
-    with load_tool_registry() as registry:
+    with load_tool_registry(load_tool_settings()) as registry:
         assert registry.evidence_store is None
         assert registry.max_concurrency == 4
         assert registry.list_names() == BUILTIN_NAMES
@@ -41,7 +40,7 @@ def test_example_matches_default_registration(config_file: Path) -> None:
     example = Path(__file__).resolve().parents[1] / "tools.example.toml"
     config_file.write_bytes(example.read_bytes())
     assert load_tool_settings().builtin == BUILTIN_NAMES
-    with load_tool_registry() as registry:
+    with load_tool_registry(load_tool_settings()) as registry:
         assert registry.evidence_store is None
         assert registry.max_concurrency == 4
         assert registry.list_names() == BUILTIN_NAMES
@@ -59,10 +58,10 @@ def test_obsolete_tool_option_is_rejected(config_file: Path, value: str) -> None
 def test_reader_is_bound_only_to_one_investigation(config_file: Path) -> None:
     """仅复制普通注册项，每次派生调查都绑定独立的读取入口。"""
     config_file.write_text('[tools]\nbuiltin=["read_evidence"]', encoding="utf-8")
-    with load_tool_registry() as registry:
+    with load_tool_registry(load_tool_settings()) as registry:
         assert registry.evidence_store is None
-        first = registry.for_run(ExecutionStats())
-        second = first.for_run(ExecutionStats())
+        first = registry.for_run()
+        second = first.for_run()
         assert registry.list_names() == ["read_evidence"]
         assert first.list_names() == second.list_names() == ["read_evidence"]
         assert first.get("read_evidence") is not second.get("read_evidence")
@@ -79,11 +78,11 @@ def test_serial_limit_does_not_change_selection(
     assert load_tool_settings().max_concurrency == 1
     with (
         patch("microsre.tools.loader.mcp_connections", side_effect=AssertionError),
-        load_tool_registry() as registry,
+        load_tool_registry(load_tool_settings()) as registry,
     ):
         assert registry.list_names() == names
         assert registry.max_concurrency == 1
-        current = registry.for_run(ExecutionStats())
+        current = registry.for_run()
         assert current.max_concurrency == 1
         assert current.list_names() == names
 
@@ -101,10 +100,10 @@ def test_mcp_registry_inherits_concurrency_limit(config_file: Path) -> None:
         connect.return_value.list_tools.return_value = [
             types.Tool(name="pods", inputSchema={"type": "object"})
         ]
-        with load_tool_registry() as registry:
+        with load_tool_registry(load_tool_settings()) as registry:
             assert registry.list_names() == ["cluster__pods"]
             assert registry.max_concurrency == 7
-            assert registry.for_run(ExecutionStats()).max_concurrency == 7
+            assert registry.for_run().max_concurrency == 7
 
 
 @pytest.mark.parametrize(
@@ -122,7 +121,7 @@ def test_invalid_concurrency_is_redacted_before_loading(config_file: Path, value
         patch("microsre.tools.loader.builtin_factories", side_effect=AssertionError),
         patch("microsre.tools.loader.mcp_connections", side_effect=AssertionError),
         pytest.raises(ToolConfigurationError) as caught,
-        load_tool_registry(),
+        load_tool_registry(load_tool_settings()),
     ):
         pytest.fail("非法并发上限不应生成注册器")
     message = str(caught.value)
@@ -135,7 +134,7 @@ def test_disabled_builtin_is_not_constructed(config_file: Path) -> None:
     config_file.write_text("[tools]\nbuiltin = []", encoding="utf-8")
     with (
         patch.object(GetCurrentTime, "__init__", side_effect=AssertionError),
-        load_tool_registry() as registry,
+        load_tool_registry(load_tool_settings()) as registry,
     ):
         assert registry.list_names() == []
         denied = registry.execute(ToolCall(tool_call_id="off", name="get_current_time"))
@@ -151,15 +150,16 @@ def test_selection_is_ordered_lazy_and_isolated(config_file: Path) -> None:
         "fake_b": lambda: FakeTool({}, name="fake_b"),
     }
     with (
+        patch("microsre.config.tools.builtin_factories", return_value=factories),
         patch("microsre.tools.loader.builtin_factories", return_value=factories),
         patch.object(GetCurrentTime, "__init__", side_effect=AssertionError),
-        load_tool_registry() as registry,
+        load_tool_registry(load_tool_settings()) as registry,
     ):
         assert registry.list_names() == ["fake_b", "fake_a"]
         assert registry.get("get_current_time") is None
         item = registry.get("fake_b")
         assert item and isinstance(item.tool, FakeTool)
-        with load_tool_registry() as second:
+        with load_tool_registry(load_tool_settings()) as second:
             other = second.get("fake_b")
         assert other and other.tool is not item.tool
 
@@ -186,7 +186,10 @@ def test_invalid_selection_fails_before_creating_tools(
     """拼写、类型和名称错误必须在调用任何已选工厂之前暴露。"""
     config_file.write_text(content, encoding="utf-8")
     with patch.object(GetCurrentTime, "__init__", side_effect=AssertionError):
-        with pytest.raises(ToolConfigurationError) as error, load_tool_registry():
+        with (
+            pytest.raises(ToolConfigurationError) as error,
+            load_tool_registry(load_tool_settings()),
+        ):
             pytest.fail("非法配置不应生成注册器")
     assert "tools.toml" in str(error.value) and hint in str(error.value)
 
@@ -197,7 +200,7 @@ def test_removed_tool_requires_config_change(config_file: Path, removed: str) ->
     config_file.write_text(
         f'[tools]\nbuiltin = ["get_current_time", "{removed}"]', encoding="utf-8"
     )
-    with pytest.raises(ToolConfigurationError) as caught, load_tool_registry():
+    with pytest.raises(ToolConfigurationError) as caught, load_tool_registry(load_tool_settings()):
         pytest.fail("已移除工具的配置不应被接受")
     message = str(caught.value)
     assert "tools.builtin" in message and removed in message and "get_current_time" in message
@@ -206,5 +209,8 @@ def test_removed_tool_requires_config_change(config_file: Path, removed: str) ->
 def test_unreadable_configuration_never_enables_tools(config_file: Path) -> None:
     """路径存在但不可读时不能退回全量启用。"""
     config_file.mkdir()
-    with pytest.raises(ToolConfigurationError, match="tools.toml"), load_tool_registry():
+    with (
+        pytest.raises(ToolConfigurationError, match="tools.toml"),
+        load_tool_registry(load_tool_settings()),
+    ):
         pytest.fail("无法读取配置时不应生成注册器")

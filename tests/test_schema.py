@@ -9,7 +9,6 @@ from jsonschema import Draft202012Validator
 from pydantic import JsonValue
 
 from microsre.agent.messages import ToolCall
-from microsre.agent.stats import ExecutionStats
 from microsre.tools.base import ToolArgumentError
 from microsre.tools.registry import ToolRegistry
 from tests.fakes import FakeTool
@@ -104,7 +103,7 @@ def test_schema_snapshot_and_local_references_are_reused() -> None:
         registry = ToolRegistry([tool])
         tool.parameters["$defs"]["limit"]["maximum"] = 100
         registry.get_definitions()[0]["parameters"]["$defs"].clear()
-        session = registry.for_run(ExecutionStats())
+        session = registry.for_run()
         assert session.get_definitions()[0]["parameters"] == original
         assert session.execute(request("bad", limit=11)).error_code == "invalid_arguments"
         assert session.execute(request("good", limit=10)).result == "ok"
@@ -131,11 +130,11 @@ def test_schema_failures_never_reach_tool_or_expose_values(arguments: dict[str, 
             "additionalProperties": False,
         }
     )
-    stats = ExecutionStats()
-    result = ToolRegistry([tool], stats=stats).execute(request("bad", **arguments))
+    result = ToolRegistry(
+        [tool],
+    ).execute(request("bad", **arguments))
     assert result.tool_call_id == "bad" and result.error_code == "invalid_arguments"
     assert result.error and "marker" not in result.error and "secret" not in result.error
-    assert stats.tool_call_count == 1 and stats.tool_execution_count == 0
     assert not tool.calls
 
 
@@ -157,13 +156,14 @@ def test_open_schema_preserves_arguments_but_forbids_timeout() -> None:
 def test_schema_duplicate_detection_ignores_nested_key_order() -> None:
     """规范化 JSON 后判重，调用 ID 和对象键顺序不影响连续次数。"""
     tool = SchemaTool({"type": "object"})
-    stats = ExecutionStats()
-    registry = ToolRegistry([tool], stats=stats)
+    registry = ToolRegistry(
+        [tool],
+    )
     for i in range(3):
         assert registry.execute(request(str(i), tags={"a": 1, "b": 2})).status == "success"
     fourth = registry.execute(request("4", tags={"b": 2, "a": 1}))
     assert fourth.error_code == "duplicate_call"
-    assert stats.tool_call_count == 4 and stats.tool_execution_count == len(tool.calls) == 3
+    assert len(tool.calls) == 3
 
 
 def test_tool_can_reject_arguments_after_local_validation() -> None:
@@ -176,9 +176,9 @@ def test_tool_can_reject_arguments_after_local_validation() -> None:
             """拒绝请求并附上不可信的错误信息。"""
             raise ToolArgumentError("private-marker")
 
-    stats = ExecutionStats()
-    registry = ToolRegistry([RejectingTool({"type": "object"})], stats=stats)
+    registry = ToolRegistry(
+        [RejectingTool({"type": "object"})],
+    )
     result = registry.execute(request("rejected"))
     assert result.tool_call_id == "rejected" and result.error_code == "invalid_arguments"
     assert result.error and "private-marker" not in result.error
-    assert stats.tool_call_count == stats.tool_execution_count == 1

@@ -2,12 +2,10 @@
 
 ## 2026-12-28
 
-- Phase 6.3 新增 [session 包](../microsre/session/)。默认会话以 JSONL 原子保存完整交互、增量摘要及连续编号的证据。`ask` 可跨进程追问，`clear` 仅清空当前目录的会话。
-- 终止工具成功后回填短回执，失败时交给剩余轮次修正。离线验证澄清编号原样传递、跨次取证与报告修正、摘要恢复、并发写入冲突及异常保护。
-- 会话自动保存证据并按需压缩工具结果和历史，默认窗口 128K，单条压缩阈值 2,048 Token。`read_evidence` 移入 `builtin/`，五个内置工具默认注册。
-- [调查与历史摘要提示词](../microsre/agent/prompts.py)改用 Markdown 分区，分别说明各数据源的取证方法、证据回读、终止规则和摘要输出要求。
-- 入口创建 [AgentConfig](../microsre/config/agent.py) 并装配注册器、客户端和上下文管理器。`ContextManager` 按本次轮数生成系统提示词，内部管理历史压缩器和缓存。显式工具清单与模型可用工具保持一致。
-- 离线测试 1,259 项通过，2 项在线测试跳过，覆盖率 98%。Ruff、mypy、依赖和差异检查通过。此前已验证 wheel 双入口。
+- Phase 6.3 实现[单会话持久化](../microsre/session/)，保存完整交互、增量摘要及连续编号的证据。澄清回复原样追加，终止工具失败后可在剩余轮次内修正。
+- Phase 6.3.1 仅保留 `start`。[Application](../microsre/cli/application.py) 按启动配置复用模型和工具连接，[HTTP API](API.md) 提供发消息和清空会话两个互斥操作。
+- `ContextManager` 管理历史、证据和预算内的模型输入。`AgentLoop` 负责会话提交，`AgentRunner` 推进 ReAct 循环。移除执行统计，保留重试、超时和压缩所需的估算。
+- 离线测试 1,174 项通过，2 项在线测试跳过，覆盖率 98%。Ruff、mypy、依赖和差异检查通过。已核对 wheel 清单，用本机模拟模型验证两种启动入口、收发消息、清空会话和正常关闭。
 
 ## 2026-12-27
 
@@ -38,9 +36,9 @@
 - Phase 4.3 新增 [query_loki](TOOLS.md#query_loki)，支持日志检索和聚合。用独立实验的历史副本从指标回查 Redis、PostgreSQL 超时，按请求和追踪标识核对了同一组跨服务日志。
 - 697 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
 - 补充 [Agent 工具设计](TOOLS.md)，逐项说明系统时间、指标发现、PromQL 查询的用途和实现，以及 MCP 外部工具的接入方式。
-- Phase 4.2 新增 [PromQL 即时与范围查询](CLI.md#直接执行-promql)。通过 `ToolRegistry` 回查历史指标副本，核对 Redis、PostgreSQL 和 Payment 停机及恢复窗口。
+- Phase 4.2 新增 [PromQL 即时与范围查询](TOOLS.md#query_prometheus)。通过 `ToolRegistry` 回查历史指标副本，核对 Redis、PostgreSQL 和 Payment 停机及恢复窗口。
 - 实测 16 KiB 截断保留完整样本。606 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
-- Phase 4.1 移除内置模拟查询，默认只启用系统时间。通过 `tools.toml` 独立启用 [Prometheus 指标发现](CLI.md#验证指标发现)，保留 MCP 和原有执行规则。
+- Phase 4.1 移除内置模拟查询，默认只启用系统时间。通过 `tools.toml` 独立启用 [Prometheus 指标发现](TOOLS.md#list_metrics)，保留 MCP 和原有执行规则。
 - 在独立实验项目的 `19090` 端口发现 7 个 `microsre_` 指标名，验证了前缀转义、空结果和截断。508 项离线测试通过，2 项在线测试跳过。Ruff、mypy、依赖和 wheel 检查通过。
 - Phase 3.1 用 Compose 搭建[微服务实验环境](LAB.md)，按 `X-Request-ID` 关联 Gateway、Order 和 Payment 日志。
 - Phase 3.2 接入 PostgreSQL 和 Redis。6 个同键并发请求只创建 1 笔订单，重建容器后仍可查。
@@ -55,7 +53,7 @@
 
 ## 2026-12-26
 
-- 完成工程初始化和 Phase 1，实现同步 Agent Loop、OpenAI 兼容客户端、Function Calling、模型重试、统计与 [CLI 问答](CLI.md)。拆分配置和命令入口，模型与工具独立控制超时。
+- 完成工程初始化和 Phase 1，实现同步 Agent Loop、OpenAI 兼容客户端、Function Calling、模型重试、统计与 CLI 问答。拆分配置和命令入口，模型与工具独立控制超时。
 - Phase 2.1 至 2.4 统一工具注册与执行，支持定义缓存、按调查判重计数和 `tools.toml` 筛选。三个模拟查询共享数据源，`get_current_time` 提供系统时间。
 - Phase 2.5 接入 MCP Streamable HTTP，按只读白名单发现工具，支持本地 JSON Schema 校验、连接复用和结果脱敏。
 - Phase 2.6 增加同轮有界并发和按序回填。默认并发上限为 4，同一 MCP 会话按序执行，中断时先回收线程再释放连接。

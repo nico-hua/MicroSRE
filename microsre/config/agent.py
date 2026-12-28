@@ -2,7 +2,6 @@
 
 from pydantic import BaseModel, Field, ValidationError
 
-from microsre.config.loader import read_dotenv
 from microsre.context.budget import (
     DEFAULT_CONTEXT_BUDGET,
     DEFAULT_TOOL_RESULT_THRESHOLD_TOKENS,
@@ -24,7 +23,6 @@ _BUDGET_KEYS = {
     "reserved_output_tokens": "LLM_RESERVED_OUTPUT_TOKENS",
     "safety_margin": "LLM_CONTEXT_SAFETY_MARGIN",
 }
-AGENT_CONFIG_KEYS = (*_AGENT_KEYS.values(), *_BUDGET_KEYS.values())
 
 
 class AgentConfig(BaseModel, frozen=True, strict=True, extra="forbid", hide_input_in_errors=True):
@@ -66,13 +64,11 @@ def _read_budget(values: dict[str, str | None]) -> ContextBudget:
         raise LLMConfigurationError("请检查模型配置：" + "、".join(keys)) from None
 
 
-def parse_agent_config(values: dict[str, str | None], max_steps: int | None = None) -> AgentConfig:
-    """从同一份文件快照提取运行参数，CLI 轮数优先于文件中的值。"""
+def parse_agent_config(values: dict[str, str | None]) -> AgentConfig:
+    """从同一份文件快照提取运行参数。"""
     fields: dict[str, object] = {"context_budget": _read_budget(values)}
     for name, key in _AGENT_KEYS.items():
-        if name == "max_steps" and max_steps is not None:
-            fields[name] = max_steps
-        elif key in values:
+        if key in values:
             value = (values[key] or "").strip()
             try:
                 if name == "recent_history_ratio":
@@ -88,20 +84,3 @@ def parse_agent_config(values: dict[str, str | None], max_steps: int | None = No
     except ValidationError as exc:
         names = [_AGENT_KEYS[str(issue["loc"][0])] for issue in exc.errors(include_input=False)]
         raise LLMConfigurationError("请检查配置：" + "、".join(names)) from None
-
-
-def load_agent_config(max_steps: int | None = None) -> AgentConfig:
-    """单独加载运行配置，无需模型凭据。"""
-    return parse_agent_config(read_dotenv(), max_steps)
-
-
-def resolve_max_steps(cli_value: int | None = None) -> int:
-    """单独解析轮数时不校验其余模型与上下文配置。"""
-    if cli_value is not None:
-        return parse_agent_config({}, cli_value).max_steps
-    try:
-        values = read_dotenv()
-    except LLMConfigurationError:
-        raise LLMConfigurationError("无法读取 AGENT_MAX_STEPS，请检查 .env 文件") from None
-    key = "AGENT_MAX_STEPS"
-    return parse_agent_config({key: values[key]} if key in values else {}).max_steps

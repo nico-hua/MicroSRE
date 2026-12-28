@@ -1,24 +1,19 @@
-"""检查单条工具消息的压缩边界、分页安全、逐轮缓存与统计口径。"""
+"""检查单条工具消息的压缩边界、分页安全、缓存失效与证据保留。"""
 
 from threading import Barrier
 from typing import Any
 
 import pytest
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
 from microsre.config import AgentConfig
-from microsre.context.budget import ContextBudget
 from microsre.context.compression import ToolResultCompressor
-from microsre.context.manager import ContextManager
-from microsre.context.stats import estimate_context, estimate_tool_tokens
-from microsre.context.tokens import HeuristicTokenEstimator
+from microsre.context.tokens import HeuristicTokenEstimator, estimate_tool_tokens
 from microsre.diagnosis.evidence import EvidenceStore
-from microsre.tools.base import describe_tool
 from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.common.results import MAX_RESULT_BYTES, json_size
 from microsre.tools.registry import ToolRegistry
-from tests.fakes import FakeLLM, FakeTool
+from tests.fakes import FakeLLM, FakeTool, make_agent, saved_evidence, saved_messages
 
 
 def _save(name: str, payload: dict[str, Any]) -> tuple[EvidenceStore, ToolResult]:
@@ -67,7 +62,7 @@ def test_matrix_preserves_series_extremes_and_non_finite_values(source: str) -> 
     }
     name = f"query_{source}"
     store, original = _save(name, payload)
-    compressed, _ = ToolResultCompressor(1, store).compress(name, original)
+    compressed = ToolResultCompressor(1, store).compress(name, original)
     view = compressed.result
     assert view["compressed"] and view["truncated"]
     assert (view["shown_count"], view["omitted_count"]) == (3, 0)
@@ -106,7 +101,7 @@ def test_rejects_series_that_only_fits_without_pagination_metadata() -> None:
     store, original = _save("query_prometheus", payload)
     page = ReadEvidence(store).execute({"evidence_id": "E001", "offset": 0, "limit": 1})
     assert page["page_truncated"] and page["count"] == 0
-    result, _ = ToolResultCompressor(1, store).compress("query_prometheus", original)
+    result = ToolResultCompressor(1, store).compress("query_prometheus", original)
     assert result is original
 
 
@@ -125,9 +120,9 @@ def test_threshold_uses_complete_message_and_requires_savings() -> None:
     store, original = _save(name, _vector())
     estimator = HeuristicTokenEstimator()
     tokens = estimate_tool_tokens(original, estimator)
-    assert ToolResultCompressor(tokens, store).compress(name, original) == (original, tokens)
-    compressed, after = ToolResultCompressor(tokens - 1, store).compress(name, original)
-    assert after == estimate_tool_tokens(compressed, estimator) < tokens
+    assert ToolResultCompressor(tokens, store).compress(name, original) is original
+    compressed = ToolResultCompressor(tokens - 1, store).compress(name, original)
+    assert estimate_tool_tokens(compressed, estimator) < tokens
     view = compressed.result
     assert view["time"] == original.result["time"]
     assert view["shown_count"] + view["omitted_count"] == view["count"] == 20
@@ -142,7 +137,7 @@ def test_threshold_uses_complete_message_and_requires_savings() -> None:
             """每个片段都计为 100 Token。"""
             return 100
 
-    assert ToolResultCompressor(1, store, Constant()).compress(name, original) == (original, 100)
+    assert ToolResultCompressor(1, store, Constant()).compress(name, original) is original
 
 
 @pytest.mark.parametrize(
@@ -170,7 +165,7 @@ def test_threshold_uses_complete_message_and_requires_savings() -> None:
 def test_no_summary_for_unsupported_results(name: str, changes: dict[str, Any]) -> None:
     """即使错误地分配了证据编号，未支持的来源和结构仍然原样发送。"""
     store, original = _save(name, _vector() | changes)
-    assert ToolResultCompressor(1, store).compress(name, original)[0] is original
+    assert ToolResultCompressor(1, store).compress(name, original) is original
 
 
 def test_failed_and_unverified_results_are_unchanged() -> None:
@@ -186,79 +181,12 @@ def test_failed_and_unverified_results_are_unchanged() -> None:
         original.model_copy(update={"tool_call_id": "other"}),
         original.model_copy(update={"result": _vector("payment")}),
     ):
-        assert compressor.compress(name, result)[0] is result
-    assert compressor.compress("query_loki", original)[0] is original
-
-
-def test_incremental_cache_and_budget_follow_sent_messages(monkeypatch: pytest.MonkeyPatch) -> None:
-    """回填时只压缩一次，重建缓存或工具定义变化时保留历史里的精简结果。"""
-    name = "query_prometheus"
-    store, original = _save(name, _vector())
-    definitions = [describe_tool(FakeTool({}, name)), describe_tool(ReadEvidence(store))]
-    call = ToolCall(tool_call_id="c", name=name)
-    history = [
-        Message(role="assistant", tool_calls=[call]),
-        Message(role="tool", tool_result=original),
-    ]
-
-    class Counter:
-        """用文本长度估算并记录实际估算次数。"""
-
-        calls = 0
-
-        def estimate(self, text: str) -> int:
-            """每次接收一个序列化片段。"""
-            self.calls += 1
-            return len(text)
-
-    estimator = Counter()
-    before = estimate_context(history, definitions, Counter(), None).estimated_input_tokens
-    manager = ContextManager(
-        estimator,
-        config=AgentConfig(
-            context_budget=ContextBudget(context_window=before - 1),
-            tool_result_compression_threshold_tokens=1,
-        ),
-        evidence_store=store,
-    )
-    history[1:] = manager.build_tool_messages([call], [original])
-    assert history[1].tool_result.result["compressed"] is True
-    assert original.result == store.get("E001").result == _vector()
-    monkeypatch.setattr(ToolResultCompressor, "compress", lambda *a, **kw: pytest.fail("重复压缩"))
-    first = manager.build(history, definitions)
-    sent = first.messages
-    after = estimate_context(sent, definitions, Counter(), None).estimated_input_tokens
-    assert first.stats.estimated_input_tokens_before_compression == before
-    assert first.stats.budget.estimated_input_tokens == after < before
-    assert first.stats.budget.status != "exceeded"
-    assert first.stats.saved_tokens == before - after
-    sent[-1].tool_result.result["data"].clear()
-    assert first.messages[-1].tool_result.result["data"]
-    calls = estimator.calls
-    history.append(Message(role="assistant", content="继续"))
-    second = manager.build(history, definitions)
-    assert second.messages[:-1] == first.messages and estimator.calls == calls + 1
-    assert second.stats.saved_tokens == first.stats.saved_tokens
-    assert second.stats.compressed_result_count == 1
-    manager.invalidate_cache()
-    assert manager.build(history, definitions).messages == second.messages
-    assert estimator.calls > calls + 1
-    assert manager.build(history, definitions[:1]).messages == history
-    assert manager.build(history, definitions).messages == second.messages
-    original.result["data"][0]["value"][1] = "99"
-    assert history[1].tool_result.result["data"][0]["value"][1] == "0"
-    history[1].tool_result.result["data"][0]["metric"]["service"] = "a" * 12000
-    replaced = manager.build(history, definitions)
-    assert replaced.stats.saved_tokens == replaced.stats.compressed_result_count == 0
-    assert replaced.stats.budget.status == "exceeded"
-    history[1] = Message(role="tool", tool_result=original)
-    rebuilt = manager.build(history, definitions)
-    assert rebuilt.messages == history and rebuilt.stats.round_number == 7
-    assert rebuilt.stats.compressed_result_count == rebuilt.stats.saved_tokens == 0
+        assert compressor.compress(name, result) is result
+    assert compressor.compress("query_loki", original) is original
 
 
 def test_parallel_results_and_repeated_call_ids_are_isolated_by_round() -> None:
-    """同批并发按请求顺序编号，跨轮同名 ID 和最后一批未发送结果不干扰统计。"""
+    """同批并发按请求顺序编号，跨轮同名 ID 和末轮回填不影响证据关联。"""
     barrier = Barrier(2, timeout=5)
 
     class ParallelQuery(FakeTool):
@@ -282,26 +210,19 @@ def test_parallel_results_and_repeated_call_ids_are_isolated_by_round() -> None:
         ],
     )
     model = FakeLLM(batch, batch, batch)
-    result = AgentLoop(
+    result = make_agent(
         model,
         registry=registry,
         config=AgentConfig(max_steps=3, tool_result_compression_threshold_tokens=1),
-        context_manager=ContextManager(),
     ).run("检查服务")
-    assert result.stop_reason == "max_steps" and len(result.evidence_index) == 6
-    assert result.stats.tool_execution_count == result.stats.tool_call_count == 6
-    assert [r.compressed_result_count for r in result.stats.context_rounds] == [0, 2, 4]
-    assert result.stats.compressed_result_count == 6
-    written = [m.tool_result for m in result.messages if m.tool_result]
+    assert result.stop_reason == "max_steps" and len(saved_evidence().index()) == 6
+    written = [m.tool_result for m in saved_messages() if m.tool_result]
     assert [r.evidence_id for r in written] == [f"E{i:03}" for i in range(1, 7)]
     assert all(r.result["compressed"] for r in written)
-    before = result.stats.cumulative_estimated_input_tokens_before_compression
-    assert result.stats.saved_tokens == before - result.stats.cumulative_estimated_input_tokens > 0
-    assert result.stats.savings_ratio == pytest.approx(result.stats.saved_tokens / before)
     sent = [m.tool_result for m in model.histories[-1] if m.role == "tool"]
     assert [r.evidence_id for r in sent] == ["E001", "E002", "E003", "E004"]
     for message in sent:
         assert message.result["compressed"]
         assert message.result["data"][0]["metric"]["service"] == message.tool_call_id
-    for entry in result.evidence_index:
-        assert "compressed" not in result.get_evidence(entry["evidence_id"]).result
+    for entry in saved_evidence().index():
+        assert "compressed" not in saved_evidence().get(entry["evidence_id"]).result

@@ -1,10 +1,9 @@
-"""根据当前目录的配置装配工具，按命令管理远端连接。"""
+"""根据启动配置装配工具，管理应用级远端连接。"""
 
-import re
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 
-from microsre.config.tools import MCPServerSettings, ToolConfigurationError, load_tool_settings
+from microsre.config.tools import MCPServerSettings, ToolSettings
 from microsre.tools.base import Tool
 from microsre.tools.builtin import builtin_factories
 from microsre.tools.docker.client import DockerClient
@@ -25,17 +24,9 @@ class ToolLoadError(RuntimeError):
 
 
 def _builtins(selected: list[str] | None) -> Iterator[Tool]:
-    """先检查全部名称，再按配置顺序构造选中的内置工具。"""
+    """按已校验的配置顺序构造选中的内置工具。"""
     factories = builtin_factories()
     names = list(factories) if selected is None else selected
-    for name in names:
-        if name not in factories:
-            # 仅回显普通内置名称的拼写，避免输出误填的地址或凭据。
-            hint = f" {name!r}" if re.fullmatch(r"[a-z][a-z_]{0,31}", name) else ""
-            raise ToolConfigurationError(
-                f"tools.toml 的 tools.builtin 包含未知工具{hint}。"
-                f"可选工具有 {'、'.join(factories)}。"
-            )
     for name in names:
         yield factories[name]()
 
@@ -81,9 +72,8 @@ def _register_server(
 
 
 @contextmanager
-def load_tool_registry() -> Iterator[ToolRegistry]:
-    """全部工具成功装配后才交给命令，未启用 MCP 时无需启动事件循环。"""
-    settings = load_tool_settings()
+def load_tool_registry(settings: ToolSettings) -> Iterator[ToolRegistry]:
+    """全部工具成功装配后才交给应用，未启用 MCP 时无需启动事件循环。"""
     registry = ToolRegistry(
         _builtins(settings.builtin),
         max_concurrency=settings.max_concurrency,

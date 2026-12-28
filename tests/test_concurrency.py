@@ -8,16 +8,21 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, field_validator
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
-from microsre.agent.stats import ExecutionStats
 from microsre.config import AgentConfig
-from microsre.context.manager import ContextManager
 from microsre.llm.exceptions import LLMTimeoutError
 from microsre.tools import registry as registry_module
 from microsre.tools.builtin import builtin_factories
 from microsre.tools.registry import ToolRegistry
-from tests.fakes import FakeClock, FakeLLM, FakeTool, LogQuery
+from tests.fakes import (
+    FakeClock,
+    FakeLLM,
+    FakeTool,
+    LogQuery,
+    make_agent,
+    saved_evidence,
+    saved_messages,
+)
 
 
 class Probe:
@@ -88,13 +93,11 @@ def test_limit_bounds_active_calls_but_not_batch_size(limit: int) -> None:
             with lock:
                 active -= 1
 
-    stats = ExecutionStats()
-    registry = ToolRegistry([Probe(measure)], max_concurrency=limit).for_run(stats)
+    registry = ToolRegistry([Probe(measure)], max_concurrency=limit).for_run()
     services = [str(i) for i in range(3 * limit)]
     results = registry.execute_batch(calls(*services))
     assert [item.result for item in results] == services
     assert peak == limit and active == 0
-    assert stats.tool_call_count == stats.tool_execution_count == len(services)
 
 
 def test_custom_tool_is_serial_by_default() -> None:
@@ -170,35 +173,34 @@ def test_out_of_order_completion_and_model_retry(provides_evidence: bool) -> Non
         return service
 
     batch = Message(role="assistant", tool_calls=calls("first", "second", "third"))
-    model = FakeLLM(batch, LLMTimeoutError(), Message(role="assistant", content="完成"))
+    model = FakeLLM(
+        batch, LLMTimeoutError(), Message(role="assistant", content="完成"), sleep=lambda _: None
+    )
     probe = Probe(lookup)
     probe.provides_evidence = provides_evidence
     registry = ToolRegistry([probe], max_concurrency=2)
-    result = AgentLoop(
-        model.with_retry_options(sleep=lambda _: None),
+    make_agent(
+        model,
         registry=registry,
         config=AgentConfig(),
-        context_manager=ContextManager(),
     ).run("调查")
     assert finished[0] == "second" and sorted(finished) == ["first", "second", "third"]
-    assert model.histories[1] == model.histories[2] == result.messages[:-1]
+    assert model.histories[1][1:] == model.histories[2][1:] == saved_messages()[:-1]
     replies = [m.tool_result for m in model.histories[1] if m.tool_result]
     assert [(r.tool_call_id, r.result) for r in replies] == [
         ("q0", "first"),
         ("q1", "second"),
         ("q2", "third"),
     ]
-    assert result.stats.retry_count == 1 and result.stats.model_request_count == 3
-    assert result.tool_call_count == result.stats.tool_execution_count == 3
     assert model.tools[0] == model.tools[1] == model.tools[2]
     if provides_evidence:
         assert [r.evidence_id for r in replies] == ["E001", "E002", "E003"]
-        assert [row["tool_call_id"] for row in result.evidence_index] == ["q0", "q1", "q2"]
+        assert [row["tool_call_id"] for row in saved_evidence().index()] == ["q0", "q1", "q2"]
         for reply in replies:
-            entry = result.get_evidence(reply.evidence_id)
+            entry = saved_evidence().get(reply.evidence_id)
             assert entry and entry.result == reply.result and entry.round_number == 1
     else:
-        assert result.evidence_index == []
+        assert saved_evidence().index() == []
         assert all("evidence_id" not in reply.model_dump() for reply in replies)
 
 
@@ -206,7 +208,6 @@ def test_validation_precedes_parallel_invoke_and_errors_remain_ordered() -> None
     """准备阶段只在调用线程中执行，校验失败与工具异常分别占据原始结果位置。"""
     owner = current_thread()
     validated = []
-    stats = ExecutionStats()
     started = Barrier(2, timeout=5)
 
     class Query(LogQuery):
@@ -222,8 +223,7 @@ def test_validation_precedes_parallel_invoke_and_errors_remain_ordered() -> None
 
     def read(service: str) -> str:
         """实际执行前所有请求已完成准备，工作线程不会写共享统计。"""
-        assert validated == ["broken", "works"] and stats.tool_call_count == 4
-        assert stats.tool_execution_count == 0
+        assert validated == ["broken", "works"]
         started.wait()
         if service == "broken":
             raise RuntimeError("private-marker")
@@ -234,7 +234,9 @@ def test_validation_precedes_parallel_invoke_and_errors_remain_ordered() -> None
     jobs = calls("missing", "broken", "bad", "works")
     jobs[0].name = "missing"
     jobs[2].arguments = {}
-    registry = ToolRegistry([tool], stats=stats)
+    registry = ToolRegistry(
+        [tool],
+    )
     results = registry.execute_batch(jobs)
     assert [r.tool_call_id for r in results] == [job.tool_call_id for job in jobs]
     assert [r.error_code for r in results] == [
@@ -244,7 +246,6 @@ def test_validation_precedes_parallel_invoke_and_errors_remain_ordered() -> None
         None,
     ]
     assert results[3].result == "ok" and "private-marker" not in str(results)
-    assert stats.tool_execution_count == 2
 
 
 def test_parallel_duplicates_on_last_step_reset_next_run() -> None:
@@ -253,17 +254,15 @@ def test_parallel_duplicates_on_last_step_reset_next_run() -> None:
     last = Message(role="assistant", tool_calls=calls("order", "order", "order", "order"))
     last.tool_calls[0].arguments["limit"] = 10
     model = FakeLLM(first, last, first, last)
-    loop = AgentLoop(
+    loop = make_agent(
         model,
         registry=ToolRegistry([Probe(str.upper)]),
         config=AgentConfig(max_steps=2),
-        context_manager=ContextManager(),
     )
     for question in ("调查一", "调查二"):
         result = loop.run(question)
         assert result.stop_reason == "max_steps"
-        assert result.stats.tool_call_count == 5 and result.stats.tool_execution_count == 3
-        replies = [msg.tool_result for msg in result.messages[-4:] if msg.tool_result]
+        replies = [msg.tool_result for msg in saved_messages()[-4:] if msg.tool_result]
         assert [r.tool_call_id for r in replies] == ["q0", "q1", "q2", "q3"]
         assert [r.error_code for r in replies] == [None, None, "duplicate_call", "duplicate_call"]
 
@@ -284,12 +283,10 @@ def test_queue_wait_is_excluded_from_timeout() -> None:
             assert advanced.wait(5)
         return service
 
-    stats = ExecutionStats()
-    registry = ToolRegistry([Probe(run)], max_concurrency=2, stats=stats, clock=clock)
+    registry = ToolRegistry([Probe(run)], max_concurrency=2, clock=clock)
     results = registry.execute_batch(calls("first", "second", "queued"))
     assert [r.error_code for r in results] == ["tool_timeout", "tool_timeout", None]
     assert [r.result for r in results] == [None, None, "queued"]
-    assert stats.tool_execution_count == stats.tool_call_count == 3
 
 
 def test_interrupt_in_coordinator_stops_dispatch_and_joins_workers(
@@ -316,13 +313,14 @@ def test_interrupt_in_coordinator_stops_dispatch_and_joins_workers(
         raise KeyboardInterrupt("stop")
 
     monkeypatch.setattr(registry_module, "wait", interrupt)
-    stats = ExecutionStats()
-    registry = ToolRegistry([Probe(block)], max_concurrency=2, stats=stats)
+    registry = ToolRegistry(
+        [Probe(block)],
+        max_concurrency=2,
+    )
     with pytest.raises(KeyboardInterrupt, match="stop"):
         registry.execute_batch(calls("first", "second", "queued", "never"))
     assert set(workers) == {"first", "second"}
     assert all(not thread.is_alive() for thread in workers.values())
-    assert stats.tool_call_count == 4 and stats.tool_execution_count == 2
 
 
 def test_worker_interrupt_during_submission(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -342,9 +340,9 @@ def test_worker_interrupt_during_submission(monkeypatch: pytest.MonkeyPatch) -> 
         raise KeyboardInterrupt("stop")
 
     monkeypatch.setattr(ThreadPoolExecutor, "submit", submit_and_wait)
-    stats = ExecutionStats()
-    registry = ToolRegistry([Probe(stop)], stats=stats)
+    registry = ToolRegistry(
+        [Probe(stop)],
+    )
     with pytest.raises(KeyboardInterrupt, match="stop"):
         registry.execute_batch(calls("first", "second", "third"))
     assert entered == ["first"]
-    assert stats.tool_call_count == 3 and stats.tool_execution_count == 1

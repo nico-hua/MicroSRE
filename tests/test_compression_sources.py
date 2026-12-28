@@ -22,8 +22,8 @@ def _selected(
     eid = store.save(tool_name=name, tool_call_id="call", round_number=1, result=payload)
     original = ToolResult(tool_call_id="call", status="success", evidence_id=eid, result=payload)
     compressor = ToolResultCompressor(threshold_tokens=1, evidence_store=store)
-    reply, tokens = compressor.compress(name, original)
-    assert tokens > 0 and (reply, tokens) == compressor.compress(name, original)
+    reply = compressor.compress(name, original)
+    assert reply == compressor.compress(name, original)
     assert (reply.tool_call_id, reply.status, reply.evidence_id) == ("call", "success", eid)
     result = reply.result
     assert isinstance(result, dict) and result["compressed"] is True

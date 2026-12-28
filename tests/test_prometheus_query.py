@@ -8,14 +8,12 @@ import httpx
 import pytest
 from pydantic import JsonValue, ValidationError
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
 from microsre.config import AgentConfig
-from microsre.context.manager import ContextManager
 from microsre.tools.prometheus.client import PrometheusClient
 from microsre.tools.prometheus.tools import QueryPrometheus, QueryPrometheusParams
 from microsre.tools.registry import ToolRegistry
-from tests.fakes import FakeLLM
+from tests.fakes import FakeLLM, make_agent
 
 _BASE = "https://metrics.invalid/private-marker/proxy"
 _NOW = datetime(2026, 12, 27, 1, 2, 3, tzinfo=timezone(timedelta(hours=8)))
@@ -317,13 +315,12 @@ def test_model_corrects_query_using_safe_hint() -> None:
         Message(role="assistant", content="结果为 2"),
     )
     with PrometheusClient(_BASE, transport=httpx.MockTransport(send)) as client:
-        result = AgentLoop(
+        make_agent(
             model,
             registry=ToolRegistry([QueryPrometheus(client)]),
             config=AgentConfig(),
-            context_manager=ContextManager(),
         ).run("计算表达式")
-    assert queries == ["1 +", "1 + 1"] and result.stats.retry_count == 0
+    assert queries == ["1 +", "1 + 1"]
     fixed = model.histories[2][-1].tool_result
     assert fixed and fixed.tool_call_id == "fix" and isinstance(fixed.result, dict)
-    assert fixed.result["data"] == [10, "2"] and result.stats.tool_execution_count == 2
+    assert fixed.result["data"] == [10, "2"]

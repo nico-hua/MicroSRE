@@ -16,7 +16,6 @@ from jsonschema.protocols import Validator
 from pydantic import BaseModel, JsonValue, ValidationError
 
 from microsre.agent.messages import TerminalAction, ToolCall, ToolErrorCode, ToolResult
-from microsre.agent.stats import ExecutionStats
 from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.base import (
     DEFAULT_MAX_CONCURRENCY,
@@ -55,13 +54,12 @@ class RegisteredTool:
 
 @dataclass(slots=True)
 class _PreparedCall:
-    """一项已通过校验和判重的请求，仅执行它的线程会设置 started。"""
+    """一项已通过校验和判重的请求，与原始请求位置绑定。"""
 
     index: int
     call: ToolCall
     entry: RegisteredTool
     arguments: dict[str, Any]
-    started: bool = False
 
 
 class ToolRegistry:
@@ -72,7 +70,6 @@ class ToolRegistry:
         tools: Iterable[Tool] | None = None,
         *,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
-        stats: ExecutionStats | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """默认注册全部内置工具。显式传入的工具序列作为完整清单，空序列保持为空。"""
@@ -81,7 +78,6 @@ class ToolRegistry:
         self.evidence_store: EvidenceStore | None = None
         self._max_concurrency = max_concurrency
         self._entries: dict[str, RegisteredTool] = {}
-        self._stats = stats if stats is not None else ExecutionStats()
         self._clock = clock
         self._last_signature: tuple[str, str] | None = None
         self._consecutive_count = 0
@@ -97,7 +93,6 @@ class ToolRegistry:
 
     def for_run(
         self,
-        stats: ExecutionStats,
         *,
         clock: Callable[[], float] | None = None,
         evidence_store: EvidenceStore | None = None,
@@ -106,7 +101,6 @@ class ToolRegistry:
         registry = ToolRegistry(
             (),
             max_concurrency=self.max_concurrency,
-            stats=stats,
             clock=self._clock if clock is None else clock,
         )
         registry._entries = self._entries.copy()
@@ -119,11 +113,6 @@ class ToolRegistry:
                     registered, tool=tool_type(registry.evidence_store)
                 )
         return registry
-
-    @property
-    def can_read_evidence(self) -> bool:
-        """检查当前清单能否回读证据，避免省略无法恢复的记录。"""
-        return ReadEvidence.name in self._entries
 
     def register(self, tool: Tool) -> None:
         """校验名称、超时和参数定义，全部成功后才写入记录。"""
@@ -170,13 +159,6 @@ class ToolRegistry:
         """按注册顺序返回工具名称列表。"""
         return list(self._entries)
 
-    @property
-    def terminal_actions(self) -> tuple[TerminalAction, ...]:
-        """按注册顺序返回受信的终止动作，不含同名普通工具。"""
-        return tuple(
-            cast(TerminalAction, name) for name, entry in self._entries.items() if entry.terminal
-        )
-
     def terminal_action(self, calls: Sequence[ToolCall]) -> TerminalAction | None:
         """检测批次中任一受信终止请求，包括需要整批拒绝的混合调用。"""
         for call in calls:
@@ -219,7 +201,6 @@ class ToolRegistry:
         """先按请求顺序准备整批，再有界执行，最终按原始索引汇总。"""
         results: dict[int, ToolResult] = {}
         pending: list[_PreparedCall] = []
-        self._stats.tool_call_count += len(calls)
         # 先检查整批，避免拒绝终止动作前已经执行了查询或改变了连续判重状态。
         if len(calls) > 1 and self.terminal_action(calls) is not None:
             return [
@@ -238,18 +219,14 @@ class ToolRegistry:
             else:
                 pending.append(item)
 
-        try:
-            # 未声明并发能力的工具独占执行，前后两个并发区间不能越过它。
-            for parallel, group in groupby(pending, key=lambda job: job.entry.supports_concurrency):
-                jobs = list(group)
-                if parallel and self.max_concurrency > 1 and len(jobs) > 1:
-                    self._execute_parallel(jobs, results)
-                else:
-                    for job in jobs:
-                        results[job.index] = self._execute_prepared(job)
-        finally:
-            # 工作线程全部结束后才读标记，中断时也只计实际进入工具的请求。
-            self._stats.tool_execution_count += sum(job.started for job in pending)
+        # 未声明并发能力的工具独占执行，前后两个并发区间不能越过它。
+        for parallel, group in groupby(pending, key=lambda job: job.entry.supports_concurrency):
+            jobs = list(group)
+            if parallel and self.max_concurrency > 1 and len(jobs) > 1:
+                self._execute_parallel(jobs, results)
+            else:
+                for job in jobs:
+                    results[job.index] = self._execute_prepared(job)
         return [results[index] for index in range(len(calls))]
 
     def _prepare(self, index: int, call: ToolCall) -> _PreparedCall | ToolResult:
@@ -349,7 +326,7 @@ class ToolRegistry:
             pool.shutdown(wait=True, cancel_futures=True)
 
     def _execute_prepared(self, job: _PreparedCall) -> ToolResult:
-        """只执行本项任务，异常脱敏后按原标识返回，不触碰判重状态和调查统计。"""
+        """只执行本项任务，异常脱敏后按原标识返回，不触碰判重状态。"""
         call = job.call
         try:
             output = self._invoke(job)
@@ -372,7 +349,6 @@ class ToolRegistry:
             invoke = tool.execute
 
         started = self._clock()
-        job.started = True
         try:
             output = invoke(job.arguments)
         except Exception as exc:

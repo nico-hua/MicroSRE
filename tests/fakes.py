@@ -7,9 +7,16 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message
+from microsre.config import AgentConfig
+from microsre.context.manager import ContextManager
+from microsre.context.tokens import TokenEstimator
+from microsre.diagnosis.evidence import EvidenceStore
 from microsre.llm.base import LLMClient
+from microsre.session.manager import SessionManager
 from microsre.tools.base import ToolDefinition
+from microsre.tools.registry import ToolRegistry
 
 # 独立记录命令级注册顺序，避免被测工厂漏注册工具时同步改变预期。
 BUILTIN_NAMES = ["get_current_time", "submit_report", "ask_user", "reply_to_user", "read_evidence"]
@@ -90,3 +97,32 @@ class FakeTool:
         if isinstance(response, Exception):
             raise response
         return response
+
+
+def make_agent(
+    llm: LLMClient,
+    *,
+    registry: ToolRegistry,
+    config: AgentConfig | None = None,
+    token_estimator: TokenEstimator | None = None,
+    session_manager: SessionManager | None = None,
+) -> AgentLoop:
+    """使用与服务相同的接口，在测试工作目录内组装独立的调查入口。"""
+    return AgentLoop(
+        llm=llm,
+        registry=registry,
+        context_manager=ContextManager(
+            config=config or AgentConfig(), llm=llm, token_estimator=token_estimator
+        ),
+        session_manager=session_manager or SessionManager(),
+    )
+
+
+def saved_messages() -> list[Message]:
+    """读取测试会话中的完整交互，不含临时系统提示词。"""
+    return SessionManager().get_or_create().messages
+
+
+def saved_evidence() -> EvidenceStore:
+    """从测试目录的已提交快照恢复证据。"""
+    return EvidenceStore(SessionManager().get_or_create().evidence)

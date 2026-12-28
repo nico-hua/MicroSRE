@@ -10,13 +10,10 @@ from unittest.mock import Mock, patch
 import httpx
 import pytest
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import AgentResult, Message, ToolCall
 from microsre.agent.prompts import build_system_prompt
-from microsre.agent.stats import ExecutionStats, TokenUsage
 from microsre.config import AgentConfig
 from microsre.context.budget import ContextBudget
-from microsre.context.manager import ContextManager
 from microsre.llm.exceptions import LLMConnectionError
 from microsre.tools.builtin.current_time import GetCurrentTime
 from microsre.tools.builtin.read_evidence import ReadEvidence
@@ -29,7 +26,7 @@ from microsre.tools.prometheus.tools import ListMetrics, QueryPrometheus
 from microsre.tools.registry import ToolRegistry
 from microsre.tools.tempo.client import TempoClient
 from microsre.tools.tempo.tools import GetTrace, SearchTraces
-from tests.fakes import FakeClock, FakeLLM
+from tests.fakes import FakeClock, FakeLLM, make_agent, saved_messages
 
 _START, _END = "2026-01-01T00:00:00Z", "2026-01-01T00:02:00Z"
 _WINDOW = {"start": _START, "end": _END}
@@ -69,7 +66,7 @@ def _run(
     runner: Callable[[list[str], float], str],
 ) -> AgentResult:
     """仅替换网络与子进程边界，检查模型每次实际收到的历史及调用配对。"""
-    clock = FakeClock()
+    FakeClock()
     docker = DockerClient(_PROJECT, runner=runner)
     now = datetime.fromisoformat(_END)
     question = f"请调查 {_START} 至 {_END} 的异常及影响范围。"
@@ -93,54 +90,29 @@ def _run(
                 ReadEvidence(),
             ]
         )
-        definitions = registry.for_run(ExecutionStats()).get_definitions()
-        agent = AgentLoop(
-            model.with_retry_options(sleep=clock.sleep),
+        definitions = registry.for_run().get_definitions()
+        agent = make_agent(
+            model,
             registry=registry,
             config=AgentConfig(context_budget=budget),
-            context_manager=ContextManager(),
         )
         with (
-            patch("microsre.agent.loop.monotonic", clock),
             patch("microsre.tools.builtin.current_time.datetime") as system_clock,
         ):
             system_clock.now.return_value = now
             result = agent.run(question)
     assert result.stop_reason == "final_answer"
-    assert result.stats.model_request_count == len(model.histories)
     assert model.histories[0] == [
-        Message(role="system", content=build_system_prompt(10)),
+        Message(role="system", content=build_system_prompt(10, registry.list_names())),
         Message(role="user", content=question),
     ]
     assert model.tools == [definitions] * len(model.histories)
-    assert model.histories[-1] == result.messages[:-1]
-    # 将每条逻辑轮次记录展开到真实请求，同轮重试必须沿用同一个历史长度。
-    rounds = result.stats.context_rounds
-    assert len(rounds) == result.stats.model_call_count
-    assert result.stats.exceeded_rounds == 0
-    assert result.stats.peak_budget_round == rounds[-1]
-    assert [row.message_count for row in rounds for _ in range(row.model_request_count)] == [
-        len(history) for history in model.histories
-    ]
-    assert sum(row.retry_count for row in rounds) == result.stats.retry_count
-    for row in rounds:
-        sent = result.messages[: row.message_count]
-        assert row.budget is not None and row.budget.status == "normal"
-        assert row.budget.input_budget_tokens == budget.input_budget_tokens
-        assert row.budget.usage_ratio == pytest.approx(
-            row.estimated_input_tokens / budget.input_budget_tokens
-        )
-        assert row.tool_count == 9 and row.tool_definition_tokens > 0
-        assert row.system_tokens > 0 and row.user_tokens > 0
-        assert set(row.tool_result_tokens_by_name) == {
-            call.name for message in sent for call in message.tool_calls
-        }
-        assert row.usage == TokenUsage()
+    assert model.histories[-1][1:] == saved_messages()[:-1]
     for history in model.histories:
-        assert history == result.messages[: len(history)]
+        assert history[1:] == saved_messages()[: len(history) - 1]
         ids = [call.tool_call_id for m in history for call in m.tool_calls]
         assert ids == [m.tool_result.tool_call_id for m in history if m.tool_result]
-    assert "private-marker" not in str(result.messages)
+    assert "private-marker" not in str(saved_messages())
     return result
 
 
@@ -430,9 +402,6 @@ def test_joint_investigation(
     service = "postgres" if target == "postgresql" else target
     result = _run(model, respond, _docker(service, running))
     assert result.final_answer == expected
-    assert result.stats.model_call_count == result.stats.model_request_count == 6
-    assert result.stats.tool_call_count == result.stats.tool_execution_count == 9
-    assert not result.stats.usage_complete and result.stats.usage == TokenUsage()
 
 
 def test_exporter_down_with_successful_payments() -> None:
@@ -493,7 +462,6 @@ def test_exporter_down_with_successful_payments() -> None:
     )
     result = _run(model, respond, _docker("redis", True))
     assert result.final_answer == "采集失败，payment 存在成功请求，数据库停机证据不足。"
-    assert result.stats.tool_call_count == result.stats.tool_execution_count == 4
 
 
 def test_incomplete_evidence_and_retry() -> None:
@@ -563,13 +531,10 @@ def test_incomplete_evidence_and_retry() -> None:
         LLMConnectionError(),
         correct,
         answer,
+        sleep=lambda _: None,
     )
     transport = Mock(side_effect=respond)
     result = _run(model, transport, _docker("order", True))
     assert result.final_answer == "order:8000 抓取失败，业务影响未知。"
     assert model.histories[2] == model.histories[3]
-    stats = result.stats
-    assert (stats.model_call_count, stats.model_request_count, stats.retry_count) == (4, 5, 1)
-    assert (stats.tool_call_count, stats.tool_execution_count) == (5, 4)
-    assert transport.call_count == stats.tool_execution_count
-    assert stats.elapsed_seconds == 1 and not stats.usage_complete
+    assert transport.call_count == 4

@@ -1,50 +1,76 @@
-"""模型、Agent 运行参数和工具配置的公共接口。"""
+"""从同一份启动快照校验应用配置，不读取进程环境。"""
 
-from microsre.config.agent import (
-    AGENT_CONFIG_KEYS,
-    AgentConfig,
-    load_agent_config,
-    parse_agent_config,
-    resolve_max_steps,
-)
-from microsre.config.llm import LLM_CONFIG_KEYS, LLMSettings, load_llm_settings, parse_llm_settings
+import re
+from ipaddress import ip_address
+
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+from microsre.config.agent import AgentConfig, parse_agent_config
+from microsre.config.llm import LLMSettings, parse_llm_settings
 from microsre.config.loader import read_dotenv
-from microsre.config.tools import (
-    DockerSettings,
-    LokiSettings,
-    MCPServerSettings,
-    PrometheusSettings,
-    TempoSettings,
-    ToolConfigurationError,
-    ToolSettings,
-    load_tool_settings,
-)
-
-# CLI 只展示已知配置名，避免把异常原文中的配置值写入终端。
-CONFIG_KEYS = (*LLM_CONFIG_KEYS, *AGENT_CONFIG_KEYS)
+from microsre.config.tools import ToolConfigurationError, ToolSettings, load_tool_settings
+from microsre.llm.exceptions import LLMConfigurationError
 
 
-def load_run_settings(max_steps: int | None = None) -> tuple[LLMSettings, AgentConfig]:
-    """从同一份 .env 快照构造客户端配置与不含凭据的 Agent 运行配置。"""
+class APISettings(BaseModel, frozen=True, strict=True, extra="forbid", hide_input_in_errors=True):
+    """服务监听地址，默认仅接受本机连接。"""
+
+    host: str = "127.0.0.1"
+    port: int = Field(default=8000, ge=1, le=65535)
+
+    @field_validator("host")
+    @classmethod
+    def validate_host(cls, host: str) -> str:
+        """只接受 IP 地址或主机名，不允许 URL、端口和凭据。"""
+        try:
+            if "%" not in host:
+                return str(ip_address(host))
+        except ValueError:
+            pass
+        if (
+            len(host) > 253
+            or re.fullmatch(r"[0-9.]+", host)
+            or not all(
+                re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                for label in host.split(".")
+            )
+        ):
+            raise ValueError("API_HOST 无效")
+        return host
+
+
+class AppConfig(BaseModel, frozen=True, strict=True, extra="forbid", hide_input_in_errors=True):
+    """服务启动前完成校验的配置，运行期间不再重读文件。"""
+
+    agent: AgentConfig
+    llm: LLMSettings = Field(repr=False)
+    tools: ToolSettings
+    api: APISettings
+
+
+def load_config() -> AppConfig:
+    """各读取一次当前目录的 .env 和 tools.toml，在任何网络连接前拒绝错误配置。"""
     values = read_dotenv()
-    config = parse_agent_config(values, max_steps)
-    return parse_llm_settings(values, max_retries=config.max_retries), config
+    agent = parse_agent_config(values)
+    llm = parse_llm_settings(values, max_retries=agent.max_retries)
+    port = values.get("API_PORT", "8000") or ""
+    try:
+        api = APISettings(
+            host=values.get("API_HOST", "127.0.0.1") or "",
+            port=int(port) if port.isdecimal() and len(port) <= 5 else 0,
+        )
+    except ValidationError as exc:
+        names = ["API_" + str(error["loc"][0]).upper() for error in exc.errors(include_input=False)]
+        raise LLMConfigurationError("请检查配置：" + "、".join(names)) from None
+    return AppConfig(agent=agent, llm=llm, tools=load_tool_settings(), api=api)
 
 
 __all__ = [
-    "CONFIG_KEYS",
+    "APISettings",
     "AgentConfig",
-    "DockerSettings",
+    "AppConfig",
     "LLMSettings",
-    "LokiSettings",
-    "MCPServerSettings",
-    "PrometheusSettings",
-    "TempoSettings",
     "ToolConfigurationError",
     "ToolSettings",
-    "load_agent_config",
-    "load_llm_settings",
-    "load_run_settings",
-    "load_tool_settings",
-    "resolve_max_steps",
+    "load_config",
 ]

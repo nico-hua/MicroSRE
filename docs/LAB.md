@@ -295,7 +295,7 @@ Get-LabTrace $traceId | Format-Table -AutoSize -Wrap
 
 ### 使用工具核对调用链
 
-在宿主机通过 `ToolRegistry` 直接执行[日志查询](CLI.md#直接执行-logql)和[调用链查询](CLI.md#直接查询调用链)，无需模型。将 `tools.toml` 的 `[loki]` 和 `[tempo]` 指向同一个项目。默认地址分别为 `http://127.0.0.1:3100` 和 `http://127.0.0.1:3200`。[独立演练项目](#启动独立演练项目)对应端口为 `13100` 和 `13200`，若要同时[查询指标](CLI.md#直接执行-promql)，Prometheus 端口为 `19090`。
+在宿主机通过 `ToolRegistry` 直接执行[日志查询](TOOLS.md#直接验证只读工具)和[调用链查询](TOOLS.md#直接验证只读工具)，无需模型。将 `tools.toml` 的 `[loki]` 和 `[tempo]` 指向同一个项目。默认地址分别为 `http://127.0.0.1:3100` 和 `http://127.0.0.1:3200`。[独立演练项目](#启动独立演练项目)对应端口为 `13100` 和 `13200`，若要同时[查询指标](TOOLS.md#直接验证只读工具)，Prometheus 端口为 `19090`。
 
 1. 用 [LogQL](#logql-示例) 选择目标时间段内一笔请求的日志，复制 `line.trace_id`，直接交给 `get_trace`。若没有 ID，先用 `search_traces` 搜索，例如 `{ status = error }`，再按候选 ID 取详情并反查同一时间段的日志。搜索摘要不保证全局排序。
 2. 对照 `get_trace` 返回的 `trace_id` 和各跳日志。按 `line.service` 和 `line.span_id` 在 `data` 中找同服务、同标识且 `kind=SERVER` 的节点。核对 `line.route`、`line.status_code` 与节点属性 `http.route`、`http.response.status_code`。出站 CLIENT 有自己的标识，下游 SERVER 的 `parent_span_id` 应指向这个 CLIENT。
@@ -356,9 +356,9 @@ Compose 默认开启日志导出。启动前设置 `$env:LAB_LOGS_ENABLED = 'fal
 
 ### 从指标回查日志
 
-可直接用 [ToolRegistry 查询示例](CLI.md#直接执行-logql)验证，无需模型。在宿主机当前目录的 `tools.toml` 中启用 `[prometheus]` 和 `[loki]`，两者必须指向同一实验项目。默认分别使用 `http://127.0.0.1:9090` 和 `http://127.0.0.1:3100`，[独立演练示例](#启动独立演练项目)分别使用 `19090` 和 `13100`。
+可直接用 [ToolRegistry 查询示例](TOOLS.md#直接验证只读工具)验证，无需模型。在宿主机当前目录的 `tools.toml` 中启用 `[prometheus]` 和 `[loki]`，两者必须指向同一实验项目。默认分别使用 `http://127.0.0.1:9090` 和 `http://127.0.0.1:3100`，[独立演练示例](#启动独立演练项目)分别使用 `19090` 和 `13100`。
 
-1. 先用 [`query_prometheus`](CLI.md#直接执行-promql) 执行[接口 5xx 错误率和依赖错误频率查询](#近-30-秒的-promql)，从返回标签和样本找出异常服务及时间段。将该区间的 UTC 起止时间传给 `query_loki` 的 `start`、`end`，两端留出请求传播时间。
+1. 先用 [`query_prometheus`](TOOLS.md#直接验证只读工具) 执行[接口 5xx 错误率和依赖错误频率查询](#近-30-秒的-promql)，从返回标签和样本找出异常服务及时间段。将该区间的 UTC 起止时间传给 `query_loki` 的 `start`、`end`，两端留出请求传播时间。
 2. 用上面的结账查询选一笔成功请求，再用下式寻找同一窗口中的失败请求。若没有 5xx，先核对窗口与指标，不要把没有错误样本当作已验证故障。
 
    ```logql
@@ -402,7 +402,7 @@ up{job="microsre"}
 
 也可在宿主机通过 `ToolRegistry` 查询，无需模型。在 Agent 当前工作目录的 `tools.toml` 中，将 `[prometheus]` 下的 `enabled` 设为 `true`，`url` 填写 `http://127.0.0.1:9090` 或[独立演练示例](#启动独立演练项目)的 `http://127.0.0.1:19090`。`LAB_PROMETHEUS_PORT` 只控制 Compose 端口映射。
 
-1. 用 [`list_metrics`](CLI.md#验证指标发现) 发现 `microsre_` 开头的指标。用 [`query_prometheus`](CLI.md#直接执行-promql) 查询上面的 `up`，再将下文的任一表达式填入 `query`。
+1. 用 [`list_metrics`](TOOLS.md#直接验证只读工具) 发现 `microsre_` 开头的指标。用 [`query_prometheus`](TOOLS.md#直接验证只读工具) 查询上面的 `up`，再将下文的任一表达式填入 `query`。
 2. 有持续流量时，设置 `window_minutes=5`、`step_seconds=15`，对照各接口 QPS、5xx 错误率、P95 延迟与依赖错误频率。每隔 15 秒计算一次，`rate(...[30s])` 在每个计算点独立回看 30 秒。
 3. 复查历史事件时，在 Grafana 选定包含异常前后的时段，用带时区的 `start`、`end` 替代 `window_minutes`。对照相同时段、步长和标签，检查 `truncated` 及样本缺口。只向工具传入时间和表达式，不提供故障目标或演练报告。
 
@@ -675,13 +675,13 @@ Invoke-RestMethod -Uri "http://127.0.0.1:$env:LAB_GRAFANA_PORT/api/health"
 
 下面用独立项目的 Redis 演示。启停只在实验侧进行，Agent 不调用演练程序，不读取演练报告。**停止 Redis 会丢失临时支付回执。** 先确认 `$project` 指向本次新建的独立项目。
 
-在启动项目的窗口 A 中运行以下命令，复制输出的项目名，填入当前目录 `tools.toml` 的 [Docker 配置](CLI.md#启用-docker)中，保持 `enabled = true`。若同时查询指标、日志和调用链，请核对三个端口均属于同一项目。
+在启动项目的窗口 A 中运行以下命令，复制输出的项目名，填入当前目录 `tools.toml` 的 [Docker 配置](TOOLS.md#直接验证只读工具)中，保持 `enabled = true`。若同时查询指标、日志和调用链，请核对三个端口均属于同一项目。
 
 ```powershell
 Write-Output $project
 ```
 
-沿用[持续流量下停止和恢复 Redis](#持续流量下停止和恢复-redis)的启停步骤。另开窗口，在同一目录按下表时机分别运行[只读查询示例](CLI.md#直接查询容器状态和事件)。示例只执行两个 Docker 工具，无需调用模型。
+沿用[持续流量下停止和恢复 Redis](#持续流量下停止和恢复-redis)的启停步骤。另开窗口，在同一目录按下表时机分别运行[只读查询示例](TOOLS.md#直接验证只读工具)。示例只执行两个 Docker 工具，无需调用模型。
 
 | 查询时机 | 核对容器证据 | 对照业务证据 |
 | --- | --- | --- |

@@ -2,20 +2,13 @@
 
 import os
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 from pydantic import AnyHttpUrl, SecretStr
 
-from microsre.config import (
-    CONFIG_KEYS,
-    AgentConfig,
-    LLMSettings,
-    load_agent_config,
-    load_llm_settings,
-    load_run_settings,
-    resolve_max_steps,
-)
+from microsre.config import LLMSettings, load_config
+from microsre.config.agent import parse_agent_config
+from microsre.config.loader import read_dotenv
 from microsre.context.budget import ContextBudget
 from microsre.llm.exceptions import LLMConfigurationError
 
@@ -51,24 +44,10 @@ def test_removed_budget_keys_are_ignored(tmp_path: Path) -> None:
         encoding="utf-8-sig",
     )
 
-    settings = load_llm_settings()
+    settings = load_config().llm
     assert settings.timeout_seconds == 8
     assert settings.max_retries == 0
-    assert resolve_max_steps() == 4
-    assert set(CONFIG_KEYS) == {
-        "LLM_API_KEY",
-        "LLM_BASE_URL",
-        "LLM_MODEL",
-        "LLM_TIMEOUT_SECONDS",
-        "LLM_MAX_RETRIES",
-        "LLM_CONTEXT_WINDOW",
-        "LLM_RESERVED_OUTPUT_TOKENS",
-        "LLM_CONTEXT_SAFETY_MARGIN",
-        "LLM_TOOL_RESULT_COMPRESSION_THRESHOLD_TOKENS",
-        "DEFAULT_SUMMARY_MAX_TOKENS",
-        "DEFAULT_RECENT_HISTORY_RATIO",
-        "AGENT_MAX_STEPS",
-    }
+    assert parse_agent_config(read_dotenv()).max_steps == 4
 
 
 @pytest.mark.parametrize(
@@ -84,24 +63,22 @@ def test_invalid_retry_count_is_sanitized(tmp_path: Path, value: str) -> None:
         encoding="utf-8",
     )
     with pytest.raises(LLMConfigurationError, match="LLM_MAX_RETRIES") as caught:
-        load_llm_settings()
+        load_config().llm
     assert "private-marker" not in str(caught.value)
     assert "offline-marker" not in str(caught.value)
-    assert resolve_max_steps() == 10
 
 
 def test_max_steps_defaults_without_system_fallback(tmp_path: Path) -> None:
     """文件或字段缺失时均使用默认轮数，忽略系统变量。"""
-    assert resolve_max_steps() == 10
+    assert parse_agent_config(read_dotenv()).max_steps == 10
     (tmp_path / ".env").write_text("LOG_LEVEL=INFO\n", encoding="utf-8")
-    assert resolve_max_steps() == 10
+    assert parse_agent_config(read_dotenv()).max_steps == 10
 
 
 def test_max_steps_are_independent_of_model_settings(tmp_path: Path) -> None:
-    """无需配置模型，命令行可覆盖文件中的轮数。"""
+    """轮数在解析执行配置时校验。"""
     (tmp_path / ".env").write_text("AGENT_MAX_STEPS=3\n", encoding="utf-8-sig")
-    assert resolve_max_steps() == 3
-    assert resolve_max_steps(cli_value=1) == 1
+    assert parse_agent_config(read_dotenv()).max_steps == 3
 
 
 def test_integer_options_keep_quoted_whitespace_compatibility(tmp_path: Path) -> None:
@@ -114,26 +91,17 @@ def test_integer_options_keep_quoted_whitespace_compatibility(tmp_path: Path) ->
         'LLM_MAX_RETRIES=" 0 "\n',
         encoding="utf-8",
     )
-    assert resolve_max_steps() == 4
-    assert load_llm_settings().max_retries == 0
-
-
-@pytest.mark.parametrize("cli_value", [0, -1, True])
-def test_invalid_cli_max_steps_do_not_fall_back(cli_value: int, tmp_path: Path) -> None:
-    """命令行已指定无效值时，不能悄悄使用文件配置。"""
-    (tmp_path / ".env").write_text("AGENT_MAX_STEPS=3\n", encoding="utf-8")
-    with pytest.raises(LLMConfigurationError, match="AGENT_MAX_STEPS"):
-        resolve_max_steps(cli_value)
+    assert parse_agent_config(read_dotenv()).max_steps == 4
+    assert load_config().llm.max_retries == 0
 
 
 @pytest.mark.parametrize("value", ["", "0", "-1", "2.5", "private-marker", "${AGENT_MAX_STEPS}"])
-def test_invalid_dotenv_max_steps_can_be_overridden(tmp_path: Path, value: str) -> None:
-    """不展开变量或回显配置值，显式命令行参数可绕过文件中的错误。"""
+def test_invalid_dotenv_max_steps_are_rejected(tmp_path: Path, value: str) -> None:
+    """不展开变量或回显配置值，启动时拒绝无效轮数。"""
     (tmp_path / ".env").write_text(f"AGENT_MAX_STEPS={value}\n", encoding="utf-8")
     with pytest.raises(LLMConfigurationError, match="AGENT_MAX_STEPS") as caught:
-        resolve_max_steps()
+        parse_agent_config(read_dotenv()).max_steps
     assert "private-marker" not in str(caught.value)
-    assert resolve_max_steps(2) == 2
 
 
 def test_only_current_dotenv_supplies_settings(tmp_path: Path) -> None:
@@ -144,12 +112,12 @@ def test_only_current_dotenv_supplies_settings(tmp_path: Path) -> None:
         "LLM_MODEL=file-model\n"
         "LLM_TIMEOUT_SECONDS=4\n"
         "LLM_MAX_RETRIES=5\n"
-        "AGENT_MAX_STEPS=invalid\n"
+        "AGENT_MAX_STEPS=6\n"
         "LOG_LEVEL=INFO\n",
         encoding="utf-8",
     )
 
-    settings = load_llm_settings()
+    settings = load_config().llm
 
     assert isinstance(settings, LLMSettings)
     assert settings.api_key.get_secret_value() == "file-only-value"
@@ -168,14 +136,14 @@ def test_dotenv_defaults_and_key_redaction(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    settings = load_llm_settings()
+    settings = load_config().llm
 
     assert isinstance(settings.api_key, SecretStr)
     assert settings.api_key.get_secret_value() == marker
     assert settings.model == "test-model"
     assert settings.timeout_seconds == 30
     assert settings.max_retries == 2
-    config = load_agent_config()
+    config = parse_agent_config(read_dotenv())
     assert config.context_budget == ContextBudget(context_window=131_072)
     assert config.tool_result_compression_threshold_tokens == 2048
     assert config.summary_max_tokens == 1024
@@ -198,14 +166,14 @@ def test_history_compaction_uses_exact_file_keys(
         "LLM_DEFAULT_SUMMARY_MAX_TOKENS=2\nLLM_DEFAULT_RECENT_HISTORY_RATIO=0.2\n"
     )
     path.write_text(base, encoding="utf-8")
-    defaults = load_agent_config()
+    defaults = parse_agent_config(read_dotenv())
     assert defaults.summary_max_tokens == 1024 and defaults.recent_history_ratio == 0.5
     path.write_text(
         base + "LLM_CONTEXT_WINDOW=8192\n"
         "DEFAULT_SUMMARY_MAX_TOKENS=512\nDEFAULT_RECENT_HISTORY_RATIO=0.75\n",
         encoding="utf-8-sig",
     )
-    settings = load_agent_config()
+    settings = parse_agent_config(read_dotenv())
     assert settings.summary_max_tokens == 512 and settings.recent_history_ratio == 0.75
     assert settings.tool_result_compression_threshold_tokens == 2048
 
@@ -238,7 +206,7 @@ def test_invalid_history_options_are_sanitized(tmp_path: Path, key: str, value: 
         encoding="utf-8",
     )
     with pytest.raises(LLMConfigurationError, match=key) as error:
-        load_agent_config()
+        parse_agent_config(read_dotenv())
     assert "marker" not in str(error.value) and "LLM_API_KEY" not in str(error.value)
 
 
@@ -251,9 +219,9 @@ def test_compression_threshold_uses_only_file_without_requiring_budget(
     path = tmp_path / ".env"
     base = "LLM_API_KEY=offline-marker\nLLM_BASE_URL=https://example.invalid\nLLM_MODEL=test\n"
     path.write_text(base, encoding="utf-8")
-    assert load_agent_config().tool_result_compression_threshold_tokens == 2048
+    assert parse_agent_config(read_dotenv()).tool_result_compression_threshold_tokens == 2048
     path.write_text(base + f'{key}=" 512 "\n', encoding="utf-8-sig")
-    settings = load_agent_config()
+    settings = parse_agent_config(read_dotenv())
     assert settings.tool_result_compression_threshold_tokens == 512
     assert settings.context_budget == ContextBudget(context_window=131_072)
 
@@ -270,7 +238,7 @@ def test_invalid_compression_threshold_is_sanitized(tmp_path: Path, suffix: str)
         encoding="utf-8",
     )
     with pytest.raises(LLMConfigurationError, match=key) as error:
-        load_agent_config()
+        parse_agent_config(read_dotenv())
     assert "marker" not in str(error.value) and "LLM_API_KEY" not in str(error.value)
 
 
@@ -285,7 +253,7 @@ def test_example_budget_reserves_space_from_128k(tmp_path: Path) -> None:
     ]:
         content = content.replace(f"{name}=\n", f"{name}={value}\n")
     (tmp_path / ".env").write_text(content, encoding="utf-8")
-    budget = load_agent_config().context_budget
+    budget = parse_agent_config(read_dotenv()).context_budget
     assert budget.context_window == 131_072
     assert budget.input_budget_tokens == 118_784
 
@@ -303,15 +271,15 @@ def test_context_budget_uses_only_explicit_file_settings(
         "LLM_MODEL=test-64k\nLLM_CONTEXT_BUDGET=invalid\n"
     )
     path.write_text(base, encoding="utf-8")
-    assert load_agent_config().context_budget == ContextBudget(context_window=131_072)
+    assert parse_agent_config(read_dotenv()).context_budget == ContextBudget(context_window=131_072)
     window = base + 'LLM_CONTEXT_WINDOW=" 65536 "\n'
     path.write_text(window, encoding="utf-8-sig")
-    assert load_agent_config().context_budget == ContextBudget(context_window=65536)
+    assert parse_agent_config(read_dotenv()).context_budget == ContextBudget(context_window=65536)
     path.write_text(
         window + "LLM_RESERVED_OUTPUT_TOKENS=8192\nLLM_CONTEXT_SAFETY_MARGIN=4096\n",
         encoding="utf-8",
     )
-    assert load_agent_config().context_budget == ContextBudget(
+    assert parse_agent_config(read_dotenv()).context_budget == ContextBudget(
         context_window=65536, reserved_output_tokens=8192, safety_margin=4096
     )
 
@@ -352,14 +320,14 @@ def test_invalid_budget_reports_only_related_keys(
         encoding="utf-8",
     )
     with pytest.raises(LLMConfigurationError) as error:
-        load_agent_config()
+        parse_agent_config(read_dotenv())
     assert str(error.value) == "请检查模型配置：" + "、".join("LLM_" + name for name in affected)
 
 
 def test_missing_dotenv_rejects_system_settings() -> None:
     """即使所有系统变量均有效，缺少 .env 也必须报告配置错误。"""
     with pytest.raises(LLMConfigurationError):
-        load_llm_settings()
+        load_config().llm
 
 
 def test_dotenv_cannot_expand_a_system_secret(tmp_path: Path) -> None:
@@ -369,19 +337,18 @@ def test_dotenv_cannot_expand_a_system_secret(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     with pytest.raises(LLMConfigurationError, match="LLM_API_KEY"):
-        load_llm_settings()
+        load_config().llm
 
 
 def test_invalid_dotenv_encoding_is_sanitized(tmp_path: Path) -> None:
     """读取失败时不应在异常中回显文件内容。"""
     (tmp_path / ".env").write_bytes(b"LLM_API_KEY=offline-marker\xff")
     with pytest.raises(LLMConfigurationError) as caught:
-        load_llm_settings()
+        load_config().llm
     assert "offline-marker" not in str(caught.value)
-    with pytest.raises(LLMConfigurationError, match="AGENT_MAX_STEPS") as caught:
-        resolve_max_steps()
+    with pytest.raises(LLMConfigurationError, match=".env") as caught:
+        parse_agent_config(read_dotenv())
     assert "offline-marker" not in str(caught.value)
-    assert resolve_max_steps(1) == 1
 
 
 @pytest.mark.parametrize(
@@ -417,40 +384,7 @@ def test_missing_or_invalid_settings(tmp_path: Path, field: str, value: str | No
     (tmp_path / ".env").write_text("".join(lines), encoding="utf-8")
 
     with pytest.raises(LLMConfigurationError) as error:
-        load_llm_settings()
+        load_config().llm
 
     assert "offline-marker" not in str(error.value)
     assert "offline-marker" not in repr(error.value)
-
-
-def test_run_settings_use_one_snapshot_and_isolate_credentials(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """装配前仅读一次文件，显式轮数覆盖文件值，Agent 配置不携带连接凭据。"""
-
-    read = Mock(
-        return_value={
-            "LLM_API_KEY": "offline-marker",
-            "LLM_MODEL": "offline",
-            "LLM_BASE_URL": "https://example.invalid",
-            "AGENT_MAX_STEPS": "invalid",
-            "LLM_MAX_RETRIES": "0",
-            "DEFAULT_SUMMARY_MAX_TOKENS": "320",
-            "DEFAULT_RECENT_HISTORY_RATIO": "0.3",
-        }
-    )
-    monkeypatch.setattr("microsre.config.read_dotenv", read)
-    settings, config = load_run_settings(max_steps=3)
-    read.assert_called_once_with()
-    assert settings.max_retries == 0
-    assert config == AgentConfig(
-        max_steps=3, max_retries=0, summary_max_tokens=320, recent_history_ratio=0.3
-    )
-    assert "offline" not in config.model_dump_json()
-
-
-def test_agent_config_needs_no_model_credentials(tmp_path: Path) -> None:
-    """只组装执行配置时可直接配合离线模型。"""
-    assert load_agent_config() == AgentConfig()
-    (tmp_path / ".env").write_text("AGENT_MAX_STEPS=5", encoding="utf-8")
-    assert load_agent_config() == AgentConfig(max_steps=5)

@@ -14,9 +14,8 @@ python -m pytest -v tests/integration/test_diagnosis.py
 
 - Redis、PostgreSQL、Payment 以及恢复后的 Redis 四类场景逐跳核对日志和 Span。Payment 另覆盖连接失败和超时两种表现。两个不同数据源的传输用同步屏障验证实际并发，回填顺序仍须匹配模型的请求顺序。
 - Exporter 用例用成功支付样本反驳数据库停机假设。证据不全用例覆盖截断、日志超时、空搜索、非法参数、修正查询和模型重试。重试前后模型收到相同历史，已执行工具不会重放。
-- FakeClock 测到的退避时间和未报告的 Token 不进入在线基线。默认 pytest 不访问模型或实验服务。
-- Phase 5.1 起，同一组回归还对照每次请求的消息数、8 个查询工具与 `read_evidence` 的定义和已回填的工具名称，验证重试复用一条[上下文记录](CONTEXT.md)。下文的历史调查仅保留了累计用量，无法从中还原逐轮峰值。
-- 七个离线用例使用 128K 窗口，输出与安全预留共 512 Token，逐轮核对实际输入的估算占比。[模拟 HTTP 测试](../tests/test_openai_compatible.py)另行核对恰好达到预算时的请求正文和重试。此设置仅用于回归，未重跑下文的在线调查。
+- 默认离线测试不访问真实模型或实验服务。[模型协议测试](../tests/test_openai_compatible.py)核对请求内容、重试快照与预算边界。[应用测试](../tests/test_application.py)用模拟传输联通两次查询、澄清、报告纠错、追问和会话清空。
+- 当前版本移除了运行计数和服务端 Token 解析。下文的模型基线保留原测量日期与条件，只用于历史对照。
 
 ### 真实实验与隔离
 
@@ -29,7 +28,7 @@ docker compose --env-file lab/.env -f lab/compose.yaml -p $project ps
 [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
 ```
 
-在独立目录准备这次调查的工具配置。下例假定已按 [README](../README.md#安装) 安装 MicroSRE。只在加载工具期间进入临时目录，模型配置仍由仓库根目录的 `.env` 提供。
+在独立目录准备这次调查的工具配置。下例假定已按 [README](../README.md#安装) 安装 MicroSRE。在独立目录中核对工具地址。真实模型验收需要在同一目录单独准备 `.env`，仅验证工具无需模型配置。
 
 ```powershell
 $work = Join-Path ([IO.Path]::GetTempPath()) ("microsre-check-" + [guid]::NewGuid().ToString("N"))
@@ -49,7 +48,9 @@ enabled = true
 project = "$project"
 "@ | Set-Content -Encoding ascii -LiteralPath (Join-Path $work 'tools.toml')
 Push-Location $work
-try { python -m microsre tools list } finally { Pop-Location }
+try {
+    python -c "from microsre.config.tools import load_tool_settings; load_tool_settings(); print('OK')"
+} finally { Pop-Location }
 ```
 
 确认只有 8 个自带工具。没有启用 MCP，项目名和端口均由操作者指定。不要把演练命令、报告、场景名、预期影响或已知故障目标放进提示词、工具结果或调查会话。实验侧单独负责写订单及停启服务。Agent 不能访问演练报告或执行恢复操作。
@@ -90,7 +91,7 @@ try {
 
 ### 先验证工具
 
-在临时工具目录按 [CLI 指南](CLI.md#直接执行-promql)创建 `ToolCall`，通过 `load_tool_registry()` 和 `registry.execute()` 或 `execute_batch()` 查询。只保留汇总，不把这里选出的查询、标识或结果预填给模型。每个场景先完成下面的人工核查，再启动新的 AgentLoop。
+在临时工具目录按 [直接验证只读工具](TOOLS.md#直接验证只读工具)创建 `ToolCall`，通过 `load_tool_registry(load_tool_settings())` 和 `registry.execute()` 或 `execute_batch()` 查询。只保留汇总，不把这里选出的查询、标识或结果预填给模型。每个场景先完成下面的人工核查，再启动新的 AgentLoop。
 
 1. 通过 `get_current_time` 核对 UTC 时间，取整秒的 `start` 和 `end`。用 `list_metrics` 分别检查 `microsre_`、`pg_`、`redis_`。每个前缀在本次实验中各发现 9 个指标名。名称不代表该时段一定有样本。
 2. 将下列表达式分别传入 `query_prometheus`，使用同一窗口、`step_seconds=5`、`limit=25`。按 `instance` 关联抓取与可达性。看请求速率是否有流量，再看哪些路由出现 5xx。计数器可能保留此前的错误，不能仅看累计值。`rate` 每个点向前看 30 秒，入口切换附近的点混有前一阶段的流量。
@@ -122,43 +123,14 @@ $question = @"
 "@
 ```
 
-如果工作目录已有匹配的工具和模型配置，可以直接使用 `python -m microsre ask "$question" -v`。使用上面的临时工具目录时，改用以下方式。二者只选一种，避免重复计费。示例复用 CLI 的模型、提示词、轮数及统计，统计项由 `AgentResult.stats` 提供。
+只有明确允许在线调用时才执行以下操作。在独立工作目录准备模型配置并启动 `python -m microsre start`，另一个终端提交上面的中性问题。每个场景使用独立会话，防止先前证据进入后续调查。若要清空，只对已核实的独立测试服务调用 [DELETE /v1/session](API.md#delete-v1session)。
 
 ```powershell
-@'
-import sys
-from contextlib import ExitStack, chdir
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from microsre.session import SessionManager
-from microsre.agent.loop import AgentLoop
-from microsre.cli.display import format_result, show_trace
-from microsre.config import load_run_settings
-from microsre.context.manager import ContextManager
-from microsre.llm.openai_compatible import OpenAICompatibleClient
-from microsre.tools.loader import load_tool_registry
-
-if len(sys.argv) != 4 or sys.argv[1] != "--run-llm-live":
-    raise SystemExit("Live investigation disabled")
-settings, config = load_run_settings()
-with ExitStack() as stack:
-    with chdir(sys.argv[2]):
-        registry = stack.enter_context(load_tool_registry())
-    client = stack.enter_context(OpenAICompatibleClient(settings=settings))
-    # 每个场景独立，禁止读写默认会话或复用其他场景的证据。
-    directory = Path(stack.enter_context(TemporaryDirectory()))
-    agent = AgentLoop(
-        llm=client, registry=registry, config=config, context_manager=ContextManager(),
-        session_manager=SessionManager(directory),
-    )
-    result = agent.run(sys.argv[3])
-    show_trace(result, set(registry.list_names()))
-    print(settings.model, config.max_steps, result.stats.usage_complete)
-    print(format_result(result) or result.stop_reason)
-'@ | python - --run-llm-live "$work" "$question"
+$body = [Text.Encoding]::UTF8.GetBytes((@{message=$question} | ConvertTo-Json -Compress))
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/v1/messages' -ContentType 'application/json' -Body $body
 ```
 
-`--run-llm-live` 在这个独立片段中是显式开关，和 pytest 中的在线测试开关同名。`ask` 命令本身即表示请求模型。不要把参数或结果原文重定向到版本库。检查截断和关联时，在内存中逐轮比对助手请求与紧随其后的 `tool_call_id`、`error_code`、`truncated` 和返回窗口，同一个 ID 在不同轮次可能复用。CLI 的参数摘要会隐藏原始查询。
+按实际 `stop_reason` 和业务输出验收。对照独立实验数据，按每批 `tool_call_id` 核实查询窗口、失败和截断。禁止提交会话文件、工具原文或凭据。
 
 ## 真实数据源证据与人工验收
 
@@ -191,7 +163,7 @@ S1 首次使用原提示词。S2 首次加入窗口、反证与及时回答提�
 
 ### 统计口径
 
-使用 [ExecutionStats](../microsre/agent/stats.py) 原值，耗时取 `run()` 的单调时钟差，含模型与工具，不含客户端初始化。输入为多轮累计，包含再次发送的历史。下表 **每次** `usage_complete=true`，合计 63 次模型请求、190 次工具请求、996,902 Token（输入 914,362，输出 82,540）。未报告的 Token 字段应写「未知」，部分报告只能列已知部分并注明不完整。达到 `max_steps` 时末轮工具仍执行并回填，但模型未再读取这些结果，不能把工具证据当作最终回答。
+下表采用 Phase 4.7 验收时的原始统计值，耗时取 `run()` 的单调时钟差，含模型与工具，不含客户端初始化。输入为多轮累计，包含再次发送的历史。下表 **每次** `usage_complete=true`，合计 63 次模型请求、190 次工具请求、996,902 Token（输入 914,362，输出 82,540）。未报告的 Token 字段应写「未知」，部分报告只能列已知部分并注明不完整。达到 `max_steps` 时末轮工具仍执行并回填，但模型未再读取这些结果，不能把工具证据当作最终回答。
 
 | 调查 | 停止原因 | 轮数/请求/重试 | 工具请求/执行 | 输入 Token | 输出 Token | 总 Token | 耗时（秒） |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -8,19 +8,16 @@ from pathlib import Path
 
 import pytest
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
-from microsre.agent.stats import TokenUsage
 from microsre.config import AgentConfig
 from microsre.context.budget import ContextBudget
 from microsre.context.compactor import InvestigationSummary
-from microsre.context.manager import ContextManager
 from microsre.diagnosis.evidence import EvidenceStore
 from microsre.llm.exceptions import ContextWindowExceededError, LLMAuthenticationError
 from microsre.session.manager import SessionError, SessionManager
 from microsre.session.session import Session
 from microsre.tools.registry import ToolRegistry
-from tests.fakes import FakeLLM, FakeTool
+from tests.fakes import FakeLLM, FakeTool, make_agent, saved_evidence, saved_messages
 
 
 def _snapshot() -> Session:
@@ -56,7 +53,6 @@ def _snapshot() -> Session:
             Message(
                 role="assistant",
                 content="Bearer marker6 密码：marker7",
-                usage=TokenUsage(total_tokens=12),
             ),
         ],
         evidence=store.export(),
@@ -139,8 +135,10 @@ def test_corruption_is_never_silently_overwritten(failure: str) -> None:
     manager.path.write_bytes(data)
     model = FakeLLM()
     with pytest.raises(SessionError) as error:
-        AgentLoop(
-            model, registry=ToolRegistry(), config=AgentConfig(), context_manager=ContextManager()
+        make_agent(
+            model,
+            registry=ToolRegistry(),
+            config=AgentConfig(),
         ).run("新问题")
     assert "private-marker" not in str(error.value)
     assert manager.path.read_bytes() == data and not model.histories
@@ -191,11 +189,10 @@ def test_atomic_replace_failure_never_replays_tools(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(os, "replace", fail)
     with pytest.raises(SessionError, match="保存失败") as error:
-        AgentLoop(
+        make_agent(
             model,
             registry=ToolRegistry([tool]),
             config=AgentConfig(max_steps=1),
-            context_manager=ContextManager(),
         ).run("查询")
     assert "private-marker" not in str(error.value)
     assert len(tool.calls) == len(model.histories) == 1
@@ -214,38 +211,38 @@ def test_unfinished_run_never_commits(exception: BaseException) -> None:
         exception,
     )
     with pytest.raises(type(exception)):
-        AgentLoop(
-            model, registry=ToolRegistry(), config=AgentConfig(), context_manager=ContextManager()
+        make_agent(
+            model,
+            registry=ToolRegistry(),
+            config=AgentConfig(),
         ).run("时间")
     assert len(model.histories) == 2 and manager.path.read_bytes() == saved
     with pytest.raises(ContextWindowExceededError):
-        AgentLoop(
+        make_agent(
             FakeLLM(),
             registry=ToolRegistry(),
             config=AgentConfig(context_budget=ContextBudget(context_window=1)),
-            context_manager=ContextManager(),
         ).run("没有空间")
     assert manager.path.read_bytes() == saved
 
 
 def test_default_session_across_processes_and_isolated_directory(tmp_path: Path) -> None:
     """新解释器从同一工作目录恢复，其他目录的执行与清空不触碰默认文件。"""
-    original = AgentLoop(
+    original = make_agent(
         FakeLLM(Message(role="assistant", content="收到")),
         registry=ToolRegistry(),
         config=AgentConfig(max_steps=2),
-        context_manager=ContextManager(),
     )
     original.run("  原始输入  ")
     isolated = SessionManager(tmp_path / "other")
-    ephemeral = AgentLoop(
+    ephemeral = make_agent(
         FakeLLM(Message(role="assistant", content="临时")),
         registry=ToolRegistry(),
         session_manager=isolated,
         config=AgentConfig(),
-        context_manager=ContextManager(),
     )
-    assert len(ephemeral.run("另一问题").messages) == 3
+    ephemeral.run("另一问题")
+    assert len(isolated.get_or_create().messages) == 2
     assert isolated.path.is_file()
     ephemeral.clear_session()
     assert not isolated.path.exists()
@@ -261,12 +258,14 @@ from microsre.llm.base import LLMClient
 from microsre.tools.registry import ToolRegistry
 class Client(LLMClient):
     def chat(self, messages, tools):
-        assert messages[0] == Message(role="system", content=build_system_prompt(7))
+        prompt=build_system_prompt(7,ToolRegistry().list_names())
+        assert messages[0] == Message(role="system", content=prompt)
         assert [m.content for m in messages[1:]] == ["  原始输入  ", "收到", "3"]
         return Message(role="assistant", content="已恢复")
-AgentLoop(
-    Client(), registry=ToolRegistry(), config=AgentConfig(max_steps=7),
-    context_manager=ContextManager(),
+from microsre.session.manager import SessionManager
+llm=Client()
+AgentLoop(llm=llm,registry=ToolRegistry(),session_manager=SessionManager(),
+    context_manager=ContextManager(config=AgentConfig(max_steps=7),llm=llm)
 ).run("3")
 """
     subprocess.run([sys.executable, "-c", program], cwd=tmp_path, check=True, timeout=30)
@@ -309,10 +308,10 @@ def test_incremental_summary_across_inputs_preserves_clarification() -> None:
 
     def ask(model: FakeLLM, question: str) -> None:
         """每次输入重新装配，依赖磁盘上的摘要和绝对位置。"""
-        AgentLoop(
+        make_agent(
             model,
             registry=ToolRegistry(),
-            context_manager=ContextManager(token_estimator=Cost()),
+            token_estimator=Cost(),
             config=AgentConfig(context_budget=ContextBudget(context_window=20)),
         ).run(question)
 
@@ -329,11 +328,15 @@ def test_incremental_summary_across_inputs_preserves_clarification() -> None:
     )
     # 先准备尚未压缩的完整交互。
     model = FakeLLM(Message(role="assistant", content="大回复一"), question)
-    AgentLoop(
-        model, registry=ToolRegistry(), config=AgentConfig(), context_manager=ContextManager()
+    make_agent(
+        model,
+        registry=ToolRegistry(),
+        config=AgentConfig(),
     ).run("问题一")
-    AgentLoop(
-        model, registry=ToolRegistry(), config=AgentConfig(), context_manager=ContextManager()
+    make_agent(
+        model,
+        registry=ToolRegistry(),
+        config=AgentConfig(),
     ).run("确认范围")
     model = FakeLLM(summary("范围待核实"), Message(role="assistant", content="收到"))
     ask(model, "3")
@@ -392,22 +395,20 @@ def test_repeated_clarifications_preserve_unparsed_answers() -> None:
         clarify("时间呢？", ["今天", "昨天"]),
         Message(role="assistant", content="已记录"),
     )
-    loop = AgentLoop(
+    loop = make_agent(
         model,
         registry=ToolRegistry(),
         config=AgentConfig(max_steps=1),
-        context_manager=ContextManager(),
     )
     assert loop.run("排查").clarification
     assert loop.run("99").clarification
-    answer = loop.run("  上周三  ")
-    assert answer.tool_call_count == 0 and answer.model_call_count == 1
+    loop.run("  上周三  ")
     assert [m.content for m in model.histories[-1] if m.role == "user"] == [
         "排查",
         "99",
         "  上周三  ",
     ]
-    assert [m.tool_result.result for m in answer.messages if m.tool_result] == ["等待用户回复"] * 2
+    assert [m.tool_result.result for m in saved_messages() if m.tool_result] == ["等待用户回复"] * 2
 
 
 def test_incomplete_result_never_replaces_session() -> None:
@@ -439,12 +440,11 @@ def test_reader_always_restores_previous_snapshot() -> None:
             ToolCall(tool_call_id="read", name="read_evidence", arguments={"evidence_id": "E001"})
         ],
     )
-    result = AgentLoop(
+    make_agent(
         FakeLLM(read),
         registry=ToolRegistry(),
         config=AgentConfig(max_steps=1),
-        context_manager=ContextManager(),
     ).run("读取")
-    assert result.messages[-1].tool_result.status == "success"
-    assert result.get_evidence("E001") == manager.get_or_create().evidence[0]
+    assert saved_messages()[-1].tool_result.status == "success"
+    assert saved_evidence().get("E001") == manager.get_or_create().evidence[0]
     assert manager.get_or_create().evidence[0].result["partial"]

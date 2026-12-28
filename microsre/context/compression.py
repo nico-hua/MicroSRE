@@ -6,8 +6,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from microsre.agent.messages import ToolResult
-from microsre.context.stats import estimate_tool_tokens
-from microsre.context.tokens import HeuristicTokenEstimator, TokenEstimator
+from microsre.context.tokens import HeuristicTokenEstimator, TokenEstimator, estimate_tool_tokens
 from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.builtin.read_evidence import evidence_page
 from microsre.tools.common.results import (
@@ -177,15 +176,11 @@ class ToolResultCompressor:
             token_estimator if token_estimator is not None else HeuristicTokenEstimator()
         )
 
-    def compress(
-        self, tool_name: str, result: ToolResult, *, original_tokens: int | None = None
-    ) -> tuple[ToolResult, int]:
-        """返回发送版本及其估算量。允许调用方复用按相同协议得到的原始计数。"""
-        before = original_tokens
-        if before is None:
-            before = estimate_tool_tokens(result, self._estimator)
+    def compress(self, tool_name: str, result: ToolResult) -> ToolResult:
+        """只返回回填版本。预算检查由上下文管理器针对实际模型输入执行。"""
+        before = estimate_tool_tokens(result, self._estimator)
         if before <= self.threshold_tokens or result.status != "success" or not result.evidence_id:
-            return result, before
+            return result
         entry = self._store.get(result.evidence_id)
         if (
             entry is None
@@ -194,7 +189,7 @@ class ToolResultCompressor:
             or not isinstance(entry.result, dict)
             or entry.result != result.result
         ):
-            return result, before
+            return result
 
         payload = entry.result
         key = "metrics" if tool_name == "list_metrics" else "data"
@@ -206,11 +201,11 @@ class ToolResultCompressor:
             or payload["count"] != len(rows)
             or "compressed" in payload
         ):
-            return result, before
+            return result
         try:
             shown = _summarize(tool_name, payload, rows)
             if not shown:
-                return result, before
+                return result
             summary = payload | {
                 key: shown,
                 "compressed": True,
@@ -218,15 +213,15 @@ class ToolResultCompressor:
                 "omitted_count": len(rows) - len(shown),
             }
             if json_size(summary) > MAX_RESULT_BYTES:
-                return result, before
+                return result
             candidate = result.model_copy(update={"result": summary})
             after = estimate_tool_tokens(candidate, self._estimator)
             if after >= before:
-                return result, before
+                return result
             # 使用读取工具相同的分页封装，单条记录连同来源、页码等元数据必须放得下。
             if any(evidence_page(entry, i, 1)["data"] != [row] for i, row in enumerate(rows)):
-                return result, before
+                return result
         except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
             # 外部返回结构不受支持时保留原消息，压缩失败不应中断调查。
-            return result, before
-        return candidate, after
+            return result
+        return candidate

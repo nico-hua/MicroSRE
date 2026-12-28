@@ -9,17 +9,12 @@ from unittest.mock import patch
 import httpx
 import pytest
 from mcp import types
-from typer.testing import CliRunner
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
-from microsre.agent.stats import ExecutionStats
-from microsre.cli import app
 from microsre.config import AgentConfig
 from microsre.config.tools import ToolConfigurationError, load_tool_settings
-from microsre.context.manager import ContextManager
 from microsre.tools.loader import ToolLoadError, load_tool_registry
-from tests.fakes import BUILTIN_NAMES, FakeLLM
+from tests.fakes import BUILTIN_NAMES, FakeLLM, make_agent, saved_messages
 
 PROMETHEUS = """
 [prometheus]
@@ -57,7 +52,7 @@ def test_disabled_by_default(config_file: Path, content: str | None) -> None:
     assert not load_tool_settings().prometheus.enabled
     with (
         patch("microsre.tools.loader.PrometheusClient", side_effect=AssertionError),
-        load_tool_registry() as registry,
+        load_tool_registry(load_tool_settings()) as registry,
     ):
         assert registry.list_names() == BUILTIN_NAMES
 
@@ -97,7 +92,7 @@ def test_invalid_group_rejected_before_loading(config_file: Path, content: str) 
     with (
         patch("microsre.tools.loader.PrometheusClient", side_effect=AssertionError),
         pytest.raises(ToolConfigurationError, match="tools.toml"),
-        load_tool_registry(),
+        load_tool_registry(load_tool_settings()),
     ):
         pytest.fail("无效配置不应产生注册器")
 
@@ -129,10 +124,11 @@ def test_unsafe_url_is_redacted(config_file: Path, url: str) -> None:
     """CLI 拒绝无效地址，不泄露凭据或完整端点。"""
     config_file.write_text(f'[prometheus]\nenabled = true\nurl = "{url}"', encoding="utf-8")
     with patch("microsre.tools.loader.PrometheusClient", side_effect=AssertionError):
-        result = CliRunner().invoke(app, ["tools", "list"])
-    assert result.exit_code == 2
-    assert "prometheus" in result.stderr.lower() and "url" in result.stderr.lower()
-    assert "private-marker" not in result.output and "metrics.invalid" not in result.output
+        with pytest.raises(ToolConfigurationError) as caught:
+            load_tool_settings()
+    error = str(caught.value)
+    assert "prometheus" in error.lower() and "url" in error.lower()
+    assert "private-marker" not in error and "metrics.invalid" not in error
 
 
 def _reply(request: httpx.Request) -> httpx.Response:
@@ -174,9 +170,9 @@ def test_list_closes_without_probing(config_file: Path, clients: list[httpx.Clie
     """列出指标工具后关闭连接池，不能发送任何 HTTP 请求或向终端输出端点。"""
     config_file.write_text(PROMETHEUS, encoding="utf-8-sig")
     with patch.object(httpx.MockTransport, "handle_request", side_effect=AssertionError) as send:
-        result = CliRunner().invoke(app, ["tools", "list"])
+        with load_tool_registry(load_tool_settings()) as registry:
+            assert "metrics.invalid" not in str(registry.get_definitions())
     send.assert_not_called()
-    assert result.exit_code == 0 and "metrics.invalid" not in result.output
     assert len(clients) == 1 and clients[0].is_closed
 
 
@@ -184,10 +180,10 @@ def test_clients_are_scoped_to_loading(config_file: Path, clients: list[httpx.Cl
     """同次加载中的多次执行共享连接池，下次加载重新建立。"""
     config_file.write_text(PROMETHEUS, encoding="utf-8")
     for count in (1, 2):
-        with load_tool_registry() as registry:
+        with load_tool_registry(load_tool_settings()) as registry:
             for index in range(2):
                 call = ToolCall(tool_call_id=str(index), name="list_metrics")
-                result = registry.for_run(ExecutionStats()).execute(call)
+                result = registry.for_run().execute(call)
                 assert result.status == "success"
                 assert isinstance(result.result, dict) and result.result["metrics"] == ["up"]
             assert len(clients) == count and not clients[-1].is_closed
@@ -225,9 +221,11 @@ def test_discovery_and_query_run_concurrently_in_order(
     model = FakeLLM(
         Message(role="assistant", tool_calls=calls), Message(role="assistant", content="完成")
     )
-    with load_tool_registry() as registry:
-        result = AgentLoop(
-            model, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+    with load_tool_registry(load_tool_settings()) as registry:
+        make_agent(
+            model,
+            registry=registry,
+            config=AgentConfig(),
         ).run("列出指标并检查抓取状态")
     assert len(clients) == 1 and clients[0].is_closed
     names, values = (item.tool_result for item in model.histories[1][-2:])
@@ -235,7 +233,6 @@ def test_discovery_and_query_run_concurrently_in_order(
     assert names.result["metrics"] == ["up"]
     assert values and values.tool_call_id == "values" and isinstance(values.result, dict)
     assert values.result["result_type"] == "vector"
-    assert result.stats.tool_execution_count == result.stats.tool_call_count == 2
 
 
 def test_model_discovers_and_queries_metric(config_file: Path, clients: list[httpx.Client]) -> None:
@@ -270,13 +267,14 @@ def test_model_discovers_and_queries_metric(config_file: Path, clients: list[htt
         return Message(role="assistant", content=f"{metric['instance']} 的抓取状态为 {sample[1]}")
 
     llm = FakeLLM(Message(role="assistant", tool_calls=[discover]), query, answer)
-    with load_tool_registry() as registry:
-        result = AgentLoop(
-            llm, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+    with load_tool_registry(load_tool_settings()) as registry:
+        result = make_agent(
+            llm,
+            registry=registry,
+            config=AgentConfig(),
         ).run("请先确认指标名，再检查 node-a 的抓取状态")
     assert result.final_answer == "node-a 的抓取状态为 0"
-    assert result.model_call_count == 3 and result.stats.tool_execution_count == 2
-    assert llm.histories[2] == result.messages[:-1]
+    assert llm.histories[2][1:] == saved_messages()[:-1]
     assert len(clients) == 1 and clients[0].is_closed
 
 
@@ -291,7 +289,7 @@ def test_mixed_tools_release_on_abort(
         connect.return_value.list_tools.return_value = [
             types.Tool(name="pods", inputSchema={"type": "object"})
         ]
-        with pytest.raises(error), load_tool_registry() as registry:
+        with pytest.raises(error), load_tool_registry(load_tool_settings()) as registry:
             assert registry.list_names() == [
                 *BUILTIN_NAMES,
                 "list_metrics",
@@ -311,7 +309,7 @@ def test_discovery_failure_closes_pool(config_file: Path, clients: list[httpx.Cl
     with patch("microsre.tools.loader.mcp_connections") as connections:
         connect = connections.return_value.__enter__.return_value
         connect.return_value.list_tools.side_effect = OSError
-        with pytest.raises(ToolLoadError), load_tool_registry():
+        with pytest.raises(ToolLoadError), load_tool_registry(load_tool_settings()):
             pytest.fail("发现失败后不能交付部分工具")
         connections.return_value.__exit__.assert_called_once()
     assert len(clients) == 1 and clients[0].is_closed
@@ -327,7 +325,9 @@ def test_registration_failure_is_safe(
         patch(f"microsre.tools.loader.{tool}", side_effect=ValueError("private-marker")),
         patch("microsre.tools.loader.mcp_connections", side_effect=AssertionError),
     ):
-        result = CliRunner().invoke(app, ["tools", "list"])
-    assert result.exit_code == 1 and "Prometheus" in result.stderr
-    assert "private-marker" not in result.output and "metrics.invalid" not in result.output
+        with pytest.raises(ToolLoadError) as caught, load_tool_registry(load_tool_settings()):
+            pytest.fail("应在构造时失败")
+    error = str(caught.value)
+    assert "Prometheus" in error
+    assert "private-marker" not in error and "metrics.invalid" not in error
     assert len(clients) == 1 and clients[0].is_closed

@@ -9,17 +9,14 @@ from unittest.mock import patch
 import httpx
 import pytest
 from mcp import types
-from typer.testing import CliRunner
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
-from microsre.cli import app
-from microsre.config import AgentConfig, DockerSettings, load_tool_settings
-from microsre.context.manager import ContextManager
+from microsre.config import AgentConfig
+from microsre.config.tools import DockerSettings, ToolConfigurationError, load_tool_settings
 from microsre.tools.docker.client import DockerClient
 from microsre.tools.loader import ToolLoadError, load_tool_registry
 from microsre.tools.loki.client import LokiClient
-from tests.fakes import BUILTIN_NAMES, FakeLLM
+from tests.fakes import BUILTIN_NAMES, FakeLLM, make_agent, saved_evidence, saved_messages
 
 PROJECT = "4-lab_demo"
 DOCKER = f'[docker]\nenabled=true\nproject="{PROJECT}"\n'
@@ -46,7 +43,10 @@ def test_disabled_by_default(config_file: Path, config: str | None) -> None:
         config_file.write_text(config, encoding="utf-8")
     settings = load_tool_settings()
     assert isinstance(settings.docker, DockerSettings) and not settings.docker.enabled
-    with patch("microsre.tools.loader.DockerClient") as create, load_tool_registry() as registry:
+    with (
+        patch("microsre.tools.loader.DockerClient") as create,
+        load_tool_registry(load_tool_settings()) as registry,
+    ):
         assert registry.list_names() == BUILTIN_NAMES
         create.assert_not_called()
 
@@ -76,9 +76,11 @@ def test_invalid_docker_configuration(config_file: Path, config: str) -> None:
     """非法配置在初始化前被拒绝，终端不回显项目名或任意用户输入。"""
     config_file.write_text(config, encoding="utf-8")
     with patch("microsre.tools.loader.DockerClient") as create:
-        result = CliRunner().invoke(app, ["tools", "list"])
-    assert result.exit_code == 2 and "tools.toml" in result.stderr
-    assert "private-marker" not in result.output.lower()
+        with pytest.raises(ToolConfigurationError) as caught:
+            load_tool_settings()
+    error = str(caught.value)
+    assert "tools.toml" in error
+    assert "private-marker" not in error.lower()
     create.assert_not_called()
 
 
@@ -99,12 +101,13 @@ def test_list_without_docker(config_file: Path, config: str, expected: list[str]
     assert load_tool_settings().docker.project == PROJECT
     with (
         patch("microsre.tools.loader.DockerClient", wraps=DockerClient) as create,
-        patch("microsre.cli.app.load_run_settings", side_effect=AssertionError),
+        load_tool_registry(load_tool_settings()) as registry,
     ):
-        result = CliRunner().invoke(app, ["tools", "list"])
+        listed = registry.list_names()
+        definitions = registry.get_definitions()
     create.assert_called_once_with(PROJECT)
-    assert result.exit_code == 0 and PROJECT not in result.output
-    assert [line.split()[0] for line in result.stdout.splitlines()] == expected
+    assert PROJECT not in str(definitions)
+    assert listed == expected
 
 
 def test_register_before_mcp(config_file: Path) -> None:
@@ -119,7 +122,7 @@ def test_register_before_mcp(config_file: Path) -> None:
         connect.return_value.list_tools.return_value = [
             types.Tool(name="pods", inputSchema={"type": "object"})
         ]
-        with load_tool_registry() as registry:
+        with load_tool_registry(load_tool_settings()) as registry:
             assert registry.list_names() == [*BUILTIN_NAMES, *TOOLS, "cluster__pods"]
             definitions = {item["name"]: item for item in registry.get_definitions()}
             for name in TOOLS:
@@ -134,7 +137,7 @@ def test_registration_failure(config_file: Path) -> None:
     with (
         patch("microsre.tools.loader.GetContainerEvents", side_effect=ValueError("private-marker")),
         pytest.raises(ToolLoadError, match="Docker") as captured,
-        load_tool_registry(),
+        load_tool_registry(load_tool_settings()),
     ):
         pytest.fail("工具注册失败时不应进入调用方上下文")
     assert "private-marker" not in str(captured.value)
@@ -171,26 +174,25 @@ def test_docker_evidence_keeps_empty_snapshots_and_event_window(config_file: Pat
         patch(
             "microsre.tools.loader.DockerClient", return_value=DockerClient(PROJECT, runner=docker)
         ),
-        load_tool_registry() as registry,
+        load_tool_registry(load_tool_settings()) as registry,
     ):
-        result = AgentLoop(
+        make_agent(
             model,
             registry=registry,
             config=AgentConfig(max_steps=1),
-            context_manager=ContextManager(),
         ).run("核对容器和历史")
 
-    failed = result.messages[-3].tool_result
+    failed = saved_messages()[-3].tool_result
     assert failed and failed.error_code == "execution_error" and failed.evidence_id is None
     assert "private-marker" not in failed.model_dump_json()
-    current = _feedback(result.messages[-2], "now")
-    past = _feedback(result.messages[-1], "past")
+    current = _feedback(saved_messages()[-2], "now")
+    past = _feedback(saved_messages()[-1], "past")
     assert past["history_limited"] and {key: past[key] for key in window} == window
     for key, call, payload in [("E001", calls[1], current), ("E002", calls[2], past)]:
-        record = result.get_evidence(key)
+        record = saved_evidence().get(key)
         assert record and record.tool_name == call.name and record.tool_call_id == call.tool_call_id
         assert record.result == payload and payload["count"] == 0 and payload["data"] == []
-    assert result.get_evidence("E003") is None
+    assert saved_evidence().get("E003") is None
 
 
 def test_agent_follows_loki_dependency(config_file: Path) -> None:
@@ -271,11 +273,12 @@ def test_agent_follows_loki_dependency(config_file: Path) -> None:
         patch(
             "microsre.tools.loader.DockerClient", return_value=DockerClient(PROJECT, runner=docker)
         ),
-        load_tool_registry() as registry,
+        load_tool_registry(load_tool_settings()) as registry,
     ):
-        result = AgentLoop(
-            model, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+        result = make_agent(
+            model,
+            registry=registry,
+            config=AgentConfig(),
         ).run("核对依赖超时前后的容器状态。")
     assert result.final_answer == "redis 当前运行，故障窗口内曾停止。"
-    assert result.tool_call_count == result.stats.tool_execution_count == 3
-    assert result.model_call_count == 3 and model.histories[-1] == result.messages[:-1]
+    assert model.histories[-1][1:] == saved_messages()[:-1]

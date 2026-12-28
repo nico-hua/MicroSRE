@@ -71,7 +71,7 @@ class SearchTraces(Tool):
     provides_evidence = True
 
     def __init__(self, client: TempoClient, *, clock: Callable[[], datetime] = utc_now) -> None:
-        """注入命令级客户端和 UTC 时钟。"""
+        """注入应用级客户端和 UTC 时钟。"""
         self._client = client
         self._clock = clock
 

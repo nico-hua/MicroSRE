@@ -31,7 +31,11 @@ def clean_text(text: str) -> str:
 
 def clean_string_input(value: object) -> object:
     """清理面向用户的文本，保留非字符串原类型供 Pydantic 严格校验。"""
-    return clean_text(value).strip() if isinstance(value, str) else value
+    if not isinstance(value, str):
+        return value
+    # 只过滤面向用户的模型输出，日志与证据正文保留原有语义。
+    text = re.sub(r"(?is)<(think|analysis)\b[^>]*>.*?(?:</\1\s*>|\Z)", "", value)
+    return clean_text(text).strip()
 
 
 CleanText = Annotated[str, Field(min_length=1), BeforeValidator(clean_string_input)]

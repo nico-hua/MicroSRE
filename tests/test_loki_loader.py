@@ -9,15 +9,12 @@ from unittest.mock import Mock, patch
 import httpx
 import pytest
 from mcp import types
-from typer.testing import CliRunner
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
-from microsre.cli import app
-from microsre.config import AgentConfig, LokiSettings, load_tool_settings
-from microsre.context.manager import ContextManager
+from microsre.config import AgentConfig
+from microsre.config.tools import LokiSettings, ToolConfigurationError, load_tool_settings
 from microsre.tools.loader import ToolLoadError, load_tool_registry
-from tests.fakes import BUILTIN_NAMES, FakeLLM
+from tests.fakes import BUILTIN_NAMES, FakeLLM, make_agent, saved_messages
 
 LOKI = """
 [loki]
@@ -73,7 +70,7 @@ def test_disabled_by_default(
     assert not load_tool_settings().loki.enabled
     with (
         patch("microsre.tools.loader.LokiClient", side_effect=AssertionError),
-        load_tool_registry() as registry,
+        load_tool_registry(load_tool_settings()) as registry,
     ):
         assert registry.list_names() == BUILTIN_NAMES
 
@@ -99,9 +96,11 @@ def test_invalid_configuration(config_file: Path, content: str) -> None:
     """在装配前拒绝非法配置，隐藏不安全的端点信息。"""
     config_file.write_text(content, encoding="utf-8")
     with patch("microsre.tools.loader.LokiClient", side_effect=AssertionError):
-        result = CliRunner().invoke(app, ["tools", "list"])
-    assert result.exit_code == 2 and "loki" in result.stderr.lower()
-    assert "private-marker" not in result.output and "logs.invalid" not in result.output
+        with pytest.raises(ToolConfigurationError) as caught:
+            load_tool_settings()
+    error = str(caught.value)
+    assert "loki" in error.lower()
+    assert "private-marker" not in error and "logs.invalid" not in error
 
 
 @pytest.mark.parametrize(
@@ -134,11 +133,12 @@ def test_list_without_probing(
     assert isinstance(settings.loki, LokiSettings) and "logs.invalid" not in repr(settings)
     respond = Mock(side_effect=AssertionError)
     pools = _mock_pools(monkeypatch, respond)
-    with patch("microsre.cli.app.load_run_settings", side_effect=AssertionError):
-        result = CliRunner().invoke(app, ["tools", "list"])
+    with load_tool_registry(load_tool_settings()) as registry:
+        listed = registry.list_names()
+        definitions = registry.get_definitions()
     respond.assert_not_called()
-    assert result.exit_code == 0 and ".invalid" not in result.output
-    assert [line.split()[0] for line in result.stdout.splitlines()] == expected
+    assert ".invalid" not in str(definitions)
+    assert listed == expected
     assert len(pools) == pool_count and all(client.is_closed for client in pools)
 
 
@@ -154,7 +154,10 @@ def test_release_on_abort(
         connect.return_value.list_tools.return_value = [
             types.Tool(name="pods", inputSchema={"type": "object"})
         ]
-        with pytest.raises(error, match="abort"), load_tool_registry() as registry:
+        with (
+            pytest.raises(error, match="abort"),
+            load_tool_registry(load_tool_settings()) as registry,
+        ):
             assert registry.list_names()[-2:] == ["query_loki", "cluster__pods"]
             assert len(pools) == 2 and not any(c.is_closed for c in pools)
             raise error("abort")
@@ -171,7 +174,7 @@ def test_rollback_on_loki_registration_failure(
     with (
         patch("microsre.tools.loader.QueryLoki", side_effect=ValueError("private-marker")),
         pytest.raises(ToolLoadError, match="Loki") as captured,
-        load_tool_registry(),
+        load_tool_registry(load_tool_settings()),
     ):
         pytest.fail("不能返回部分注册的工具")
     assert "private-marker" not in str(captured.value)
@@ -195,7 +198,7 @@ def test_concurrent_queries_share_pool(config_file: Path, monkeypatch: pytest.Mo
         ToolCall(tool_call_id=name, name="query_loki", arguments={"query": f'{{app="{name}"}}'})
         for name in ("first", "second")
     ]
-    with load_tool_registry() as registry:
+    with load_tool_registry(load_tool_settings()) as registry:
         replies = registry.execute_batch(calls)
         assert len(pools) == 1 and not pools[0].is_closed
         assert not pools[0].trust_env and not pools[0].follow_redirects
@@ -286,11 +289,13 @@ def test_agent_follows_metric_to_logs(config_file: Path, monkeypatch: pytest.Mon
         arguments={"query": promql, "start": start, "end": end},
     )
     model = FakeLLM(Message(role="assistant", tool_calls=[first]), inspect_service, answer)
-    with load_tool_registry() as registry:
-        result = AgentLoop(
-            model, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+    with load_tool_registry(load_tool_settings()) as registry:
+        result = make_agent(
+            model,
+            registry=registry,
+            config=AgentConfig(),
         ).run("哪些服务出现 5xx？核对同一时段的日志。")
     assert result.final_answer == "redis dependency_unavailable，trace_id=" + "1" * 32
-    assert len(requests) == result.stats.tool_execution_count == result.tool_call_count == 2
-    assert result.model_call_count == 3 and model.histories[-1] == result.messages[:-1]
+    assert len(requests) == 2
+    assert model.histories[-1][1:] == saved_messages()[:-1]
     assert len(pools) == 2 and all(client.is_closed for client in pools)

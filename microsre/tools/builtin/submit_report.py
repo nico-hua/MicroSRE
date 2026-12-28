@@ -20,7 +20,7 @@ class SubmitReport(Tool):
     parameters: type[BaseModel] = DiagnosisReport
 
     def __init__(self, store: EvidenceStore | None = None) -> None:
-        """命令级工具仅提供定义，进入调查时绑定当前会话证据库。"""
+        """应用级工具仅提供定义，进入调查时绑定当前会话证据库。"""
         self._store = store
 
     def execute(self, arguments: dict[str, Any]) -> JsonValue:

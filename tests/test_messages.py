@@ -31,9 +31,6 @@ def test_agent_result_requires_one_matching_response(
         AgentResult.model_validate(
             {
                 "stop_reason": reason,
-                "messages": [],
-                "model_call_count": 1,
-                "tool_call_count": 0,
                 **fields,
             }
         )

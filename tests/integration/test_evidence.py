@@ -7,21 +7,18 @@ from typing import Any
 import httpx
 import pytest
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
 from microsre.agent.prompts import build_system_prompt
 from microsre.config import AgentConfig
 from microsre.context.budget import ContextBudget
-from microsre.context.manager import ContextManager
-from microsre.context.stats import estimate_message_tokens
-from microsre.context.tokens import HeuristicTokenEstimator
+from microsre.context.tokens import HeuristicTokenEstimator, estimate_message_tokens
 from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.loki.client import LokiClient
 from microsre.tools.loki.tools import QueryLoki
 from microsre.tools.registry import ToolRegistry
 from microsre.tools.tempo.client import TempoClient
 from microsre.tools.tempo.tools import GetTrace
-from tests.fakes import FakeLLM
+from tests.fakes import FakeLLM, make_agent, saved_evidence, saved_messages
 
 TRACE_ID = "0123456789abcdef" * 2
 
@@ -137,46 +134,38 @@ def test_agent_reads_loki_evidence_before_fetching_trace(
         Message(role="assistant", content="本次调查尚无对应证据。"),
     )
     registry = evidence_registry
-    agent = AgentLoop(
+    agent = make_agent(
         model,
         registry=registry,
         config=AgentConfig(tool_result_compression_threshold_tokens=threshold),
-        context_manager=ContextManager(),
     )
     result = agent.run("核对支付请求的第二条日志和对应调用链。")
+    history = saved_messages()
+    evidence_store = saved_evidence()
     agent.clear_session()
-    following = agent.run("查看 E001。")
+    agent.run("查看 E001。")
 
     assert registry.list_names() == ["query_loki", "get_trace", "read_evidence"]
     assert [tool["name"] for tool in model.tools[0]] == registry.list_names()
     assert model.tools == [model.tools[0]] * 6
     assert result.final_answer == "POST /payments 的状态为 ERROR"
-    assert result.model_call_count == result.stats.model_request_count == 4
-    assert result.tool_call_count == result.stats.tool_execution_count == 3
-    original = result.get_evidence("E001")
+    original = evidence_store.get("E001")
     page = model.histories[2][-1].tool_result
     assert original and page and "compressed" not in original.result
     assert len(original.result["data"]) == 12
     assert page.result["data"] == [original.result["data"][1]]
-    assert model.histories[3] == result.messages[:-1]
-    assert model.histories[1][-1] == result.messages[3]
+    assert model.histories[3][1:] == history[:-1]
+    assert model.histories[1][-1] == history[2]
     if compressed:
-        assert result.messages[3].tool_result.result["compressed"]
-        assert [row.compressed_result_count for row in result.stats.context_rounds] == [0, 1, 1, 1]
-    assert following.stats.compressed_result_count == 0
-    assert set(result.stats.context_rounds[-1].tool_result_tokens_by_name) == {
-        "query_loki",
-        "read_evidence",
-        "get_trace",
-    }
-    for number, message in [("E001", result.messages[3]), ("E002", result.messages[7])]:
-        evidence = result.get_evidence(number)
+        assert history[2].tool_result.result["compressed"]
+    for number, message in [("E001", history[2]), ("E002", history[6])]:
+        evidence = evidence_store.get(number)
         assert evidence and message.tool_result and number == message.tool_result.evidence_id
         if number == "E002" or not compressed:
             assert evidence.result == message.tool_result.result
         assert "private-marker" not in str(evidence.result)
-    assert result.get_evidence("E003") is None
-    assert following.get_evidence("E001") is None
+    assert evidence_store.get("E003") is None
+    assert saved_evidence().get("E001") is None
     missing = model.histories[-1][-1].tool_result
     assert missing and missing.error_code == "invalid_arguments" and missing.evidence_id is None
 
@@ -187,7 +176,7 @@ def test_compacted_loki_history_guides_evidence_read_and_tempo(
     """前几页日志触发历史裁剪，模型再从摘要定位证据并核对被省略的调用链。"""
     question = "核对支付日志中的错误，再检查第二条日志的调用链。"
 
-    system = Message(role="system", content=build_system_prompt(6))
+    system = Message(role="system", content=build_system_prompt(6, evidence_registry.list_names()))
     (system_tokens,) = estimate_message_tokens([system], HeuristicTokenEstimator())
 
     def inspect_errors(history: Sequence[Message]) -> Message:
@@ -247,7 +236,7 @@ def test_compacted_loki_history_guides_evidence_read_and_tempo(
         _fetch_trace,
         _answer,
     )
-    result = AgentLoop(
+    result = make_agent(
         model,
         registry=evidence_registry,
         config=AgentConfig(
@@ -256,24 +245,16 @@ def test_compacted_loki_history_guides_evidence_read_and_tempo(
             summary_max_tokens=512,
             max_steps=6,
         ),
-        context_manager=ContextManager(),
     ).run(question)
 
-    stats = result.stats
     assert (
         result.stop_reason == "final_answer"
         and result.final_answer == "POST /payments 的状态为 ERROR"
     )
-    assert result.model_call_count == stats.model_request_count == len(stats.context_rounds) == 6
-    assert result.tool_call_count == stats.tool_execution_count == 5
-    assert stats.history_compaction_count == stats.summary_request_count == 1
     assert model.tools == [model.tools[0]] * 3 + [[]] + [model.tools[0]] * 3
     assert model.histories[4][:2] == model.histories[5][:2] == model.histories[6][:2]
-    assert [row.summary_tokens > 0 for row in stats.context_rounds] == [False] * 3 + [True] * 3
-    assert [row.compressed_result_count for row in stats.context_rounds] == [0, 1, 1, 0, 0, 0]
-    assert all(row.budget.exceeded_tokens == 0 for row in stats.context_rounds)
-    assert len(result.messages) == 13 and result.messages[3] == model.histories[1][-1]
-    evidence = result.get_evidence("E001")
+    assert len(saved_messages()) == 12 and saved_messages()[2] == model.histories[1][-1]
+    evidence = saved_evidence().get("E001")
     assert evidence and len(evidence.result["data"]) == 12 and "compressed" not in evidence.result
-    assert result.messages[9].tool_result.result["data"] == [evidence.result["data"][1]]
-    assert [entry["round_number"] for entry in result.evidence_index] == [1, 5]
+    assert saved_messages()[8].tool_result.result["data"] == [evidence.result["data"][1]]
+    assert [entry["round_number"] for entry in saved_evidence().index()] == [1, 5]

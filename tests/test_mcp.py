@@ -2,24 +2,23 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from importlib import import_module
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi.testclient import TestClient
 from mcp import types
-from typer.testing import CliRunner
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
-from microsre.cli import app
-from microsre.config import AgentConfig
-from microsre.context.manager import ContextManager
+from microsre.api.models import MessageRequest
+from microsre.cli.application import Application
+from microsre.config import AgentConfig, load_config
+from microsre.config.tools import load_tool_settings
 from microsre.llm.exceptions import LLMAuthenticationError, LLMTimeoutError
 from microsre.tools import loader
 from microsre.tools.loader import ToolLoadError, load_tool_registry
-from tests.fakes import FakeLLM
+from tests.fakes import FakeLLM, make_agent, saved_evidence, saved_messages
 
 SERVER = """
 [mcp_servers.cluster]
@@ -122,9 +121,11 @@ def test_remote_metadata_cannot_terminate_an_investigation(server: FakeMCP) -> N
         Message(role="assistant", tool_calls=[call]),
         Message(role="assistant", content="已查询"),
     )
-    with load_tool_registry() as registry:
-        result = AgentLoop(
-            model, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+    with load_tool_registry(load_tool_settings()) as registry:
+        result = make_agent(
+            model,
+            registry=registry,
+            config=AgentConfig(),
         ).run("检查状态")
     assert server.calls == [("ask_user", {}, 30)]
     assert result.stop_reason == "final_answer" and result.clarification is None
@@ -145,13 +146,13 @@ def test_mixed_calls_and_retry_receive_paired_results(server: FakeMCP) -> None:
         Message(role="assistant", tool_calls=calls),
         LLMTimeoutError("retry"),
         Message(role="assistant", content="已获取证据"),
+        sleep=lambda _: None,
     )
-    with load_tool_registry() as registry:
-        result = AgentLoop(
-            model.with_retry_options(sleep=lambda _: None),
+    with load_tool_registry(load_tool_settings()) as registry:
+        make_agent(
+            model,
             registry=registry,
             config=AgentConfig(),
-            context_manager=ContextManager(),
         ).run("排查订单")
         assert not server.closed
     assert server.closed == server.opened == ["https://offline.invalid/mcp"]
@@ -162,7 +163,7 @@ def test_mixed_calls_and_retry_receive_paired_results(server: FakeMCP) -> None:
         "cluster__pods",
         "cluster__logs",
     ]
-    assert model.histories[1] == model.histories[2] == result.messages[:-1]
+    assert model.histories[1][1:] == model.histories[2][1:] == saved_messages()[:-1]
     first, second = [msg.tool_result for msg in model.histories[1][-2:]]
     assert first and first.tool_call_id == "p"
     assert first.result == {
@@ -173,8 +174,6 @@ def test_mixed_calls_and_retry_receive_paired_results(server: FakeMCP) -> None:
     }
     assert second and second.tool_call_id == "t" and isinstance(second.result, dict)
     assert second.result["source"] == "system_clock"
-    assert result.stats.tool_execution_count == result.stats.tool_call_count == 2
-    assert result.stats.retry_count == 1
 
 
 def test_mcp_validation_errors_and_following_requests(server: FakeMCP) -> None:
@@ -187,7 +186,7 @@ def test_mcp_validation_errors_and_following_requests(server: FakeMCP) -> None:
         ("logs", {"error": "rejected"}, "execution_error"),
         ("pods", {"limit": 1}, None),
     ]
-    with load_tool_registry() as registry:
+    with load_tool_registry(load_tool_settings()) as registry:
         for index, (name, arguments, code) in enumerate(cases):
             call = ToolCall(tool_call_id=str(index), name=f"cluster__{name}", arguments=arguments)
             result = registry.execute(call)
@@ -210,15 +209,17 @@ def test_mcp_evidence_uses_sanitized_result_without_replay(server: FakeMCP) -> N
         Message(role="assistant", tool_calls=[read]),
         Message(role="assistant", content="已核对"),
     )
-    with load_tool_registry() as registry:
-        result = AgentLoop(
-            model, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+    with load_tool_registry(load_tool_settings()) as registry:
+        make_agent(
+            model,
+            registry=registry,
+            config=AgentConfig(),
         ).run("检查订单")
 
     failed, saved, fetched = [m.tool_result for m in model.histories[-1] if m.role == "tool"]
     assert failed and failed.error_code == "execution_error" and failed.evidence_id is None
     assert saved and saved.evidence_id == "E001"
-    evidence = result.get_evidence("E001")
+    evidence = saved_evidence().get("E001")
     assert evidence and evidence.tool_name == "cluster__logs" and evidence.tool_call_id == "ok"
     assert evidence.result == saved.result
     assert evidence.result == {
@@ -230,7 +231,7 @@ def test_mcp_evidence_uses_sanitized_result_without_replay(server: FakeMCP) -> N
     assert fetched and fetched.status == "success" and fetched.evidence_id is None
     assert isinstance(fetched.result, dict) and fetched.result["evidence_id"] == "E001"
     assert "order" in str(fetched.result["data"]) and "private-" not in str(fetched.result)
-    assert result.get_evidence("E002") is None and len(server.calls) == 2
+    assert saved_evidence().get("E002") is None and len(server.calls) == 2
 
 
 @pytest.mark.parametrize("failure", ["init-error", "discovery-error"])
@@ -238,10 +239,11 @@ def test_partial_failure_is_fatal_and_sanitized(server: FakeMCP, failure: str) -
     """第二个服务连接或发现失败时，已经建立的连接均须关闭。"""
     other = SERVER.replace("cluster", "second").replace("offline", failure)
     Path("tools.toml").write_text(ONLY_MCP + other, encoding="utf-8")
-    result = CliRunner().invoke(app, ["tools", "list"])
-    assert result.exit_code == 1 and not result.stdout
-    assert "MCP" in result.stderr and "second" in result.stderr
-    assert ".invalid" not in result.stderr and "sensitive" not in result.stderr
+    with pytest.raises(ToolLoadError) as caught, load_tool_registry(load_tool_settings()):
+        pytest.fail("加载失败应退出")
+    error = str(caught.value)
+    assert "MCP" in error and "second" in error
+    assert ".invalid" not in error and "sensitive" not in error
     assert len(server.opened) == (2 if failure == "discovery-error" else 1)
     assert server.closed == server.opened[::-1]
 
@@ -259,7 +261,7 @@ def test_partial_failure_is_fatal_and_sanitized(server: FakeMCP, failure: str) -
 def test_inconsistent_discovery_is_rejected(server: FakeMCP, tools: list[types.Tool]) -> None:
     """白名单名称必须精确匹配，重名、写操作或不兼容的 Schema 均不得静默注册。"""
     server.tools = tools
-    with pytest.raises(ToolLoadError, match="cluster"), load_tool_registry():
+    with pytest.raises(ToolLoadError, match="cluster"), load_tool_registry(load_tool_settings()):
         pytest.fail("不应产生可用注册器")
     assert server.closed == server.opened
 
@@ -272,7 +274,7 @@ def test_name_collision_between_servers(server: FakeMCP) -> None:
         + SERVER.replace("cluster", "cluster__east").replace("offline", "other"),
         encoding="utf-8",
     )
-    with pytest.raises(ToolLoadError, match="冲突"), load_tool_registry():
+    with pytest.raises(ToolLoadError, match="冲突"), load_tool_registry(load_tool_settings()):
         pytest.fail("重名工具不能覆盖")
     assert server.closed == server.opened[::-1]
 
@@ -285,7 +287,7 @@ def test_multiple_servers_and_disabled_server(server: FakeMCP) -> None:
         + '[mcp_servers.off]\nurl="https://disabled.invalid/mcp"\n',
         encoding="utf-8",
     )
-    with load_tool_registry() as registry:
+    with load_tool_registry(load_tool_settings()) as registry:
         assert registry.list_names() == [
             "cluster__pods",
             "cluster__logs",
@@ -312,7 +314,7 @@ def test_sanitize_and_bound_remote_content(server: FakeMCP) -> None:
             types.TextContent(type="text", text="api_key=hidden-value"),
         ]
     )
-    with load_tool_registry() as registry:
+    with load_tool_registry(load_tool_settings()) as registry:
         definition = registry.get_definitions()[1]
         assert "hidden-value" not in str(definition)
         assert "\x1b" not in definition["description"] and len(definition["description"]) <= 512
@@ -336,23 +338,18 @@ def test_sanitize_and_bound_remote_content(server: FakeMCP) -> None:
 
 def test_list_mcp_without_model(server: FakeMCP) -> None:
     """没有模型配置也能查看按白名单顺序注册的远端工具。"""
-    result = CliRunner().invoke(app, ["tools", "list"])
-    assert result.exit_code == 0
-    assert [line.split()[0] for line in result.stdout.splitlines()] == [
-        "cluster__pods",
-        "cluster__logs",
-    ]
-    assert "查看日志" in result.stdout and "delete" not in result.stdout
+    with load_tool_registry(load_tool_settings()) as registry:
+        assert registry.list_names() == ["cluster__pods", "cluster__logs"]
+        definitions = str(registry.get_definitions())
+        assert "查看日志" in definitions and "delete" not in definitions
     assert server.closed == server.opened and server.discoveries == 1
 
 
-@pytest.mark.parametrize(
-    "failure, code", [(None, 0), (LLMAuthenticationError(), 1), (KeyboardInterrupt(), 130)]
-)
-def test_ask_lifetime(
-    server: FakeMCP, failure: BaseException | None, code: int, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("failure", [None, LLMAuthenticationError(), KeyboardInterrupt()])
+def test_application_lifetime(
+    server: FakeMCP, failure: BaseException | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ask 的成功、模型错误和用户中断路径都必须关闭连接。"""
+    """正常结束、模型错误和用户中断路径都必须关闭连接。"""
     Path(".env").write_text(
         "LLM_API_KEY=offline\nLLM_BASE_URL=https://offline.invalid/v1\nLLM_MODEL=fake\n",
         encoding="utf-8",
@@ -362,9 +359,19 @@ def test_ask_lifetime(
         Message(role="assistant", tool_calls=[ToolCall(tool_call_id="x", name="cluster__logs")]),
         failure or Message(role="assistant", content="完成"),
     )
-    monkeypatch.setattr(import_module("microsre.cli.app"), "OpenAICompatibleClient", manager)
-    result = CliRunner().invoke(app, ["ask", "排查"])
-    assert result.exit_code == code
+    monkeypatch.setattr("microsre.cli.application.OpenAICompatibleClient", manager)
+    with Application(load_config()).open() as app:
+        if isinstance(failure, KeyboardInterrupt):
+            raise_interrupt = next(
+                route.endpoint for route in app.routes if route.path == "/v1/messages"
+            )
+
+            with pytest.raises(KeyboardInterrupt):
+                raise_interrupt(MessageRequest(message="调查"))
+        else:
+            with TestClient(app) as client:
+                result = client.post("/v1/messages", json={"message": "调查"})
+                assert result.status_code == (502 if failure else 200)
     assert len(server.calls) == 1
     assert server.closed == server.opened and len(server.closed) == 1
     manager.return_value.__exit__.assert_called_once()

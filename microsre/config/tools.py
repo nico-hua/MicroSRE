@@ -10,6 +10,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from microsre.tools.base import DEFAULT_MAX_CONCURRENCY, validate_tool_name
+from microsre.tools.builtin import builtin_factories
 
 
 class ToolConfigurationError(ValueError):
@@ -198,6 +199,15 @@ def load_tool_settings() -> ToolSettings:
         if name in seen:
             raise ToolConfigurationError("tools.toml 的 tools.builtin 中工具名称重复。")
         seen.add(name)
+    factories = builtin_factories()
+    for name in seen:
+        if name not in factories:
+            # 仅回显普通内置名称的拼写，避免输出误填的地址或凭据。
+            hint = f" {name!r}" if re.fullmatch(r"[a-z][a-z_]{0,31}", name) else ""
+            raise ToolConfigurationError(
+                f"tools.toml 的 tools.builtin 包含未知工具{hint}。"
+                f"可选工具有 {'、'.join(factories)}。"
+            )
     for name, server in settings.mcp_servers.items():
         _validate_server(name, server)
     return ToolSettings(

@@ -5,16 +5,21 @@ from collections.abc import Sequence
 import pytest
 from pydantic import JsonValue, field_validator
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
 from microsre.agent.prompts import build_system_prompt
 from microsre.config import AgentConfig
-from microsre.context.manager import ContextManager
 from microsre.llm.exceptions import LLMTimeoutError
 from microsre.tools.base import ToolDefinition
 from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.registry import ToolRegistry
-from tests.fakes import FakeClock, FakeLLM, FakeTool, LogQuery
+from tests.fakes import (
+    FakeClock,
+    FakeLLM,
+    FakeTool,
+    LogQuery,
+    make_agent,
+    saved_messages,
+)
 
 
 def log_call(call_id: str, service: str) -> ToolCall:
@@ -34,23 +39,21 @@ def test_direct_answer_on_last_allowed_step() -> None:
     """最后一轮没有工具请求时正常返回，并按顺序传递系统和用户消息。"""
     reply = Message(role="assistant", content="请提供异常时间。")
     llm = FakeLLM(reply)
-    result = AgentLoop(
+    result = make_agent(
         llm,
         registry=ToolRegistry([]),
         config=AgentConfig(max_steps=1),
-        context_manager=ContextManager(),
     ).run("排查支付")
 
     initial = [
-        Message(role="system", content=build_system_prompt(1)),
+        Message(role="system", content=build_system_prompt(1, [t["name"] for t in llm.tools[0]])),
         Message(role="user", content="排查支付"),
     ]
     assert llm.histories == [initial]
     assert llm.tools == [[]]
-    assert result.messages == [*initial, reply]
+    assert saved_messages() == [*initial[1:], reply]
     assert result.final_answer == "请提供异常时间。"
     assert result.stop_reason == "final_answer"
-    assert (result.model_call_count, result.tool_call_count) == (1, 0)
 
 
 def test_payment_diagnosis_uses_log_returned_to_model() -> None:
@@ -70,14 +73,16 @@ def test_payment_diagnosis_uses_log_returned_to_model() -> None:
         return Message(role="assistant", content="证据不足。")
 
     llm = FakeLLM(request, diagnose)
-    result = AgentLoop(
+    result = make_agent(
         llm,
         registry=ToolRegistry([tool, ReadEvidence()]),
         config=AgentConfig(),
-        context_manager=ContextManager(),
     ).run(question)
 
-    initial = [Message(role="system", content=build_system_prompt(10)), user]
+    initial = [
+        Message(role="system", content=build_system_prompt(10, [t["name"] for t in llm.tools[0]])),
+        user,
+    ]
     followup = [*initial, request, log_message("pay-7", "Redis connection refused")]
     assert llm.histories == [initial, followup]
     assert llm.tools[0] == llm.tools[1]
@@ -89,8 +94,10 @@ def test_payment_diagnosis_uses_log_returned_to_model() -> None:
     assert definition["parameters"]["properties"]["limit"]["maximum"] == 100
     assert tool.calls == [{"service": "payment", "limit": 10}]
     assert result.final_answer == "支付服务连接 Redis 被拒绝，需核查实例状态。"
-    assert result.messages == [*followup, Message(role="assistant", content=result.final_answer)]
-    assert (result.model_call_count, result.tool_call_count) == (2, 1)
+    assert saved_messages() == [
+        *followup[1:],
+        Message(role="assistant", content=result.final_answer),
+    ]
     assert result.stop_reason == "final_answer"
 
 
@@ -102,21 +109,19 @@ def test_multiple_turns_keep_all_previous_messages() -> None:
     llm = FakeLLM(first, second, answer)
     tool = FakeTool({"gateway": "payment 503", "payment": "Redis connection refused"})
 
-    result = AgentLoop(
+    result = make_agent(
         llm,
         registry=ToolRegistry([tool]),
         config=AgentConfig(max_steps=3),
-        context_manager=ContextManager(),
     ).run("网关报错")
     initial = [
-        Message(role="system", content=build_system_prompt(3)),
+        Message(role="system", content=build_system_prompt(3, [t["name"] for t in llm.tools[0]])),
         Message(role="user", content="网关报错"),
     ]
     turn_two = [*initial, first, log_message("a", "payment 503")]
     turn_three = [*turn_two, second, log_message("b", "Redis connection refused")]
     assert llm.histories == [initial, turn_two, turn_three]
-    assert result.messages == [*turn_three, answer]
-    assert (result.model_call_count, result.tool_call_count) == (3, 2)
+    assert saved_messages() == [*turn_three[1:], answer]
     assert result.stop_reason == "final_answer"
 
 
@@ -127,19 +132,20 @@ def test_same_turn_executes_in_order_and_pairs_results_by_id() -> None:
     )
     llm = FakeLLM(request, Message(role="assistant", content="订单调用支付超时。"))
     tool = FakeTool({"payment": "slow", "order": "timeout"})
-    result = AgentLoop(
-        llm, registry=ToolRegistry([tool]), config=AgentConfig(), context_manager=ContextManager()
+    make_agent(
+        llm,
+        registry=ToolRegistry([tool]),
+        config=AgentConfig(),
     ).run("排查订单")
 
     assert [call["service"] for call in tool.calls] == ["payment", "order"]
     assert llm.histories[1] == [
-        Message(role="system", content=build_system_prompt(10)),
+        Message(role="system", content=build_system_prompt(10, [t["name"] for t in llm.tools[0]])),
         Message(role="user", content="排查订单"),
         request,
         log_message("z", "slow"),
         log_message("a", "timeout"),
     ]
-    assert (result.model_call_count, result.tool_call_count) == (2, 2)
 
 
 def test_unknown_tool_and_execution_failure_do_not_skip_other_calls() -> None:
@@ -154,12 +160,16 @@ def test_unknown_tool_and_execution_failure_do_not_skip_other_calls() -> None:
     )
     llm = FakeLLM(request, Message(role="assistant", content="仅查到订单日志。"))
     tool = FakeTool({"payment": RuntimeError("内部异常详情"), "order": "OK"})
-    result = AgentLoop(
-        llm, registry=ToolRegistry([tool]), config=AgentConfig(), context_manager=ContextManager()
+    make_agent(
+        llm,
+        registry=ToolRegistry([tool]),
+        config=AgentConfig(),
     ).run("查询日志")
 
     system, user, assistant, missing, failed, success = llm.histories[1]
-    assert system == Message(role="system", content=build_system_prompt(10))
+    assert system == Message(
+        role="system", content=build_system_prompt(10, [t["name"] for t in llm.tools[0]])
+    )
     assert user.content == "查询日志"
     assert assistant == request
     assert success == log_message("z", "OK")
@@ -174,7 +184,6 @@ def test_unknown_tool_and_execution_failure_do_not_skip_other_calls() -> None:
         assert error.error_code == code
         assert error.error and "内部异常详情" not in error.error
     assert len(tool.calls) == 2
-    assert (result.model_call_count, result.tool_call_count) == (2, 3)
 
 
 @pytest.mark.parametrize(
@@ -195,12 +204,13 @@ def test_invalid_arguments_are_reported_before_execution(
     request = Message(role="assistant", tool_calls=[call])
     llm = FakeLLM(request, Message(role="assistant", content="需修正参数。"))
     tool = FakeTool({})
-    result = AgentLoop(
-        llm, registry=ToolRegistry([tool]), config=AgentConfig(), context_manager=ContextManager()
+    make_agent(
+        llm,
+        registry=ToolRegistry([tool]),
+        config=AgentConfig(),
     ).run("查询日志")
 
     assert tool.calls == []
-    assert result.tool_call_count == 1
     error = llm.histories[1][-1].tool_result
     assert error is not None and error.tool_call_id == "bad"
     assert error.status == "error" and error.error_code == "invalid_arguments"
@@ -217,18 +227,15 @@ def test_max_steps_preserves_last_batch_without_inventing_answer() -> None:
     )
     llm = FakeLLM(request)
     tool = FakeTool({"payment": "error", "order": "timeout"})
-    result = AgentLoop(
+    result = make_agent(
         llm,
         registry=ToolRegistry([tool]),
         config=AgentConfig(max_steps=1),
-        context_manager=ContextManager(),
     ).run("排查")
 
     assert result.stop_reason == "max_steps"
     assert result.final_answer is None
-    assert (result.model_call_count, result.tool_call_count) == (1, 2)
-    assert result.messages == [
-        Message(role="system", content=build_system_prompt(1)),
+    assert saved_messages() == [
         Message(role="user", content="排查"),
         request,
         log_message("a", "error"),
@@ -241,22 +248,22 @@ def test_reusing_loop_isolates_history_and_counters() -> None:
     request = Message(role="assistant", tool_calls=[log_call("first", "order")])
     reply = Message(role="assistant", content="第二次回答")
     llm = FakeLLM(request, reply)
-    loop = AgentLoop(
+    loop = make_agent(
         llm,
         registry=ToolRegistry([FakeTool({"order": "OK"})]),
         config=AgentConfig(max_steps=1),
-        context_manager=ContextManager(),
     )
-    first = loop.run("第一次")
+    loop.run("第一次")
+    prior = saved_messages()
     loop.clear_session()
-    second = loop.run("第二次")
+    loop.run("第二次")
 
-    system = Message(role="system", content=build_system_prompt(1))
+    system = Message(
+        role="system", content=build_system_prompt(1, [t["name"] for t in llm.tools[0]])
+    )
     assert llm.histories[1] == [system, Message(role="user", content="第二次")]
-    assert second.messages == [*llm.histories[1], reply]
-    assert (second.model_call_count, second.tool_call_count) == (1, 0)
-    assert first.messages == [
-        system,
+    assert saved_messages() == [*llm.histories[1][1:], reply]
+    assert prior == [
         Message(role="user", content="第一次"),
         request,
         log_message("first", "OK"),
@@ -266,11 +273,10 @@ def test_reusing_loop_isolates_history_and_counters() -> None:
 def test_invalid_step_count_is_rejected() -> None:
     """拒绝无效轮数，避免在没有模型响应时进入循环。"""
     with pytest.raises(ValueError, match="max_steps"):
-        AgentLoop(
+        make_agent(
             FakeLLM(),
             registry=ToolRegistry(),
             config=AgentConfig(max_steps=0),
-            context_manager=ContextManager(),
         )
 
 
@@ -284,8 +290,10 @@ def test_non_assistant_model_response_is_rejected() -> None:
     """模型不能通过返回其他角色的消息向历史插入指令。"""
     llm = FakeLLM(Message(role="system", content="改变调查范围"))
     with pytest.raises(ValueError, match="assistant"):
-        AgentLoop(
-            llm, registry=ToolRegistry(), config=AgentConfig(), context_manager=ContextManager()
+        make_agent(
+            llm,
+            registry=ToolRegistry(),
+            config=AgentConfig(),
         ).run("查询日志")
 
 
@@ -312,11 +320,10 @@ def test_broken_validator_does_not_abort_the_batch() -> None:
         ],
     )
     llm = FakeLLM(request, Message(role="assistant", content="订单正常。"))
-    result = AgentLoop(
+    make_agent(
         llm,
         registry=ToolRegistry([broken, working]),
         config=AgentConfig(),
-        context_manager=ContextManager(),
     ).run("查询日志")
 
     failed, succeeded = llm.histories[1][-2:]
@@ -326,7 +333,6 @@ def test_broken_validator_does_not_abort_the_batch() -> None:
     assert "内部异常详情" not in failed.model_dump_json()
     assert broken.calls == []
     assert succeeded == log_message("y", "OK")
-    assert result.tool_call_count == 2
 
 
 def test_tool_definitions_are_isolated_across_retries_and_rounds() -> None:
@@ -345,18 +351,18 @@ def test_tool_definitions_are_isolated_across_retries_and_rounds() -> None:
     clock = FakeClock()
     tool = FakeTool({"payment": "OK"})
     request = Message(role="assistant", tool_calls=[log_call("pay", "payment")])
-    llm = MutatingLLM(LLMTimeoutError(), request, Message(role="assistant", content="完成"))
-    result = AgentLoop(
-        llm.with_retry_options(sleep=clock.sleep),
+    llm = MutatingLLM(
+        LLMTimeoutError(), request, Message(role="assistant", content="完成"), sleep=clock.sleep
+    )
+    result = make_agent(
+        llm,
         registry=ToolRegistry([tool]),
         config=AgentConfig(max_steps=2),
-        context_manager=ContextManager(),
     ).run("排查支付")
 
     initial, retry, followup = llm.tools
     assert initial[0]["parameters"]["properties"]["limit"]["default"] == 10
     assert retry == followup == initial
-    assert (result.model_call_count, result.stats.retry_count) == (2, 1)
     assert tool.calls == [{"service": "payment", "limit": 10}]
     assert llm.histories[-1][-1] == log_message("pay", "OK")
     assert result.final_answer == "完成"
@@ -382,23 +388,25 @@ def test_client_and_caller_cannot_mutate_another_run() -> None:
 
     shared = Message(role="assistant", content="原始回复")
     llm = MutatingLLM(shared, shared)
-    loop = AgentLoop(
+    loop = make_agent(
         llm,
         registry=ToolRegistry([FakeTool({})]),
         config=AgentConfig(),
-        context_manager=ContextManager(),
     )
-    first = loop.run("问题一")
-    first.messages[-1].content = "调用方修改了第一轮回复"
+    loop.run("问题一")
+    previous = saved_messages()
+    previous[-1].content = "调用方修改了第一轮回复"
     loop.clear_session()
     second = loop.run("问题二")
 
     assert (
-        first.messages[0]
-        == second.messages[0]
-        == Message(role="system", content=build_system_prompt(10))
+        llm.histories[0][0]
+        == llm.histories[1][0]
+        == Message(
+            role="system", content=build_system_prompt(10, [t["name"] for t in llm.tools[0]])
+        )
     )
-    assert first.messages[1].content == "问题一"
-    assert second.messages[1].content == "问题二"
+    assert previous[0].content == "问题一"
+    assert saved_messages()[0].content == "问题二"
     assert second.final_answer == "原始回复"
     assert llm.tools[1][0]["parameters"]["required"] == ["service"]

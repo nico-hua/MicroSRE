@@ -141,7 +141,7 @@ class QueryPrometheus(Tool):
     def __init__(
         self, client: PrometheusClient, *, clock: Callable[[], datetime] = utc_now
     ) -> None:
-        """注入命令级客户端和返回带时区时间的时钟。"""
+        """注入应用级客户端和返回带时区时间的时钟。"""
         self._client = client
         self._clock = clock
 

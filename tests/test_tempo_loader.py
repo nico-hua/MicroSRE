@@ -10,15 +10,12 @@ from unittest.mock import Mock, patch
 import httpx
 import pytest
 from mcp import types
-from typer.testing import CliRunner
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall
-from microsre.cli import app
-from microsre.config import AgentConfig, TempoSettings, load_tool_settings
-from microsre.context.manager import ContextManager
+from microsre.config import AgentConfig
+from microsre.config.tools import TempoSettings, ToolConfigurationError, load_tool_settings
 from microsre.tools.loader import ToolLoadError, load_tool_registry
-from tests.fakes import BUILTIN_NAMES, FakeLLM
+from tests.fakes import BUILTIN_NAMES, FakeLLM, make_agent, saved_messages
 
 TEMPO = '[tempo]\nenabled=true\nurl="https://traces.invalid/proxy"\n'
 LOKI = '[loki]\nenabled=true\nurl="https://logs.invalid"\n'
@@ -72,7 +69,7 @@ def test_disabled_by_default(
     assert isinstance(settings.tempo, TempoSettings) and not settings.tempo.enabled
     with (
         patch("microsre.tools.loader.TempoClient", side_effect=AssertionError),
-        load_tool_registry() as registry,
+        load_tool_registry(load_tool_settings()) as registry,
     ):
         assert registry.list_names() == BUILTIN_NAMES
 
@@ -99,9 +96,11 @@ def test_invalid_settings(config_file: Path, table: str) -> None:
     """错误的配置在创建连接前被拒绝，不向终端输出私密数据。"""
     config_file.write_text(table, encoding="utf-8")
     with patch("microsre.tools.loader.TempoClient", side_effect=AssertionError):
-        result = CliRunner().invoke(app, ["tools", "list"])
-    assert result.exit_code == 2 and "tools.toml" in result.stderr
-    assert "private-marker" not in result.output and "traces.invalid" not in result.output
+        with pytest.raises(ToolConfigurationError) as caught:
+            load_tool_settings()
+    error = str(caught.value)
+    assert "tools.toml" in error
+    assert "private-marker" not in error and "traces.invalid" not in error
 
 
 @pytest.mark.parametrize(
@@ -132,11 +131,12 @@ def test_list_without_probing(
     assert ".invalid" not in repr(load_tool_settings())
     respond = Mock(side_effect=AssertionError)
     pools = _mock_pools(monkeypatch, respond)
-    with patch("microsre.cli.app.load_run_settings", side_effect=AssertionError):
-        result = CliRunner().invoke(app, ["tools", "list"])
+    with load_tool_registry(load_tool_settings()) as registry:
+        listed = registry.list_names()
+        definitions = registry.get_definitions()
     respond.assert_not_called()
-    assert result.exit_code == 0 and ".invalid" not in result.output
-    assert [line.split()[0] for line in result.stdout.splitlines()] == names
+    assert ".invalid" not in str(definitions)
+    assert listed == names
     assert len(pools) == count and all(pool.is_closed for pool in pools)
 
 
@@ -152,7 +152,10 @@ def test_release_on_abort(
         connect.return_value.list_tools.return_value = [
             types.Tool(name="pods", inputSchema={"type": "object"})
         ]
-        with pytest.raises(failure, match="abort"), load_tool_registry() as registry:
+        with (
+            pytest.raises(failure, match="abort"),
+            load_tool_registry(load_tool_settings()) as registry,
+        ):
             assert registry.list_names()[-3:] == ["search_traces", "get_trace", "cluster__pods"]
             assert len(pools) == 1 and not pools[0].is_closed
             raise failure("abort")
@@ -169,7 +172,7 @@ def test_rollback_on_registration_failure(
     with (
         patch("microsre.tools.loader.GetTrace", side_effect=ValueError("private-marker")),
         pytest.raises(ToolLoadError, match="Tempo") as captured,
-        load_tool_registry(),
+        load_tool_registry(load_tool_settings()),
     ):
         pytest.fail("不应返回只注册了搜索工具的注册器")
     assert "private-marker" not in str(captured.value)
@@ -235,7 +238,7 @@ def test_concurrent_search_and_get_share_one_pool(
 
     pools = _mock_pools(monkeypatch, respond)
     detail = ToolCall(tool_call_id="get", name="get_trace", arguments={"trace_id": TRACE_ID})
-    with load_tool_registry() as registry:
+    with load_tool_registry(load_tool_settings()) as registry:
         search, trace = registry.execute_batch([_search(), detail])
         assert len(pools) == 1 and not pools[0].is_closed
         assert not pools[0].trust_env and not pools[0].follow_redirects
@@ -291,13 +294,15 @@ def test_agent_follows_search_hit(config_file: Path, monkeypatch: pytest.MonkeyP
         return _get(hit["trace_id"])
 
     model = FakeLLM(Message(role="assistant", tool_calls=[_search()]), fetch, _answer)
-    with load_tool_registry() as registry:
-        result = AgentLoop(
-            model, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+    with load_tool_registry(load_tool_settings()) as registry:
+        result = make_agent(
+            model,
+            registry=registry,
+            config=AgentConfig(),
         ).run("检查错误调用链。")
     assert result.final_answer == "payment 的 POST /payments 记录了 dependency_timeout"
-    assert respond.call_count == result.stats.tool_execution_count == result.tool_call_count == 2
-    assert result.model_call_count == 3 and model.histories[-1] == result.messages[:-1]
+    assert respond.call_count == 2
+    assert model.histories[-1][1:] == saved_messages()[:-1]
     assert len(pools) == 1 and pools[0].is_closed
 
 
@@ -374,12 +379,13 @@ def test_agent_follows_metrics_and_logs(config_file: Path, monkeypatch: pytest.M
     model = FakeLLM(
         Message(role="assistant", tool_calls=[first]), inspect_service, from_logs, _answer
     )
-    with load_tool_registry() as registry:
-        result = AgentLoop(
-            model, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+    with load_tool_registry(load_tool_settings()) as registry:
+        result = make_agent(
+            model,
+            registry=registry,
+            config=AgentConfig(),
         ).run("核对依赖错误和对应的调用链。")
     assert result.final_answer == "payment 的 POST /payments 记录了 dependency_timeout"
     assert hosts == ["metrics.invalid", "logs.invalid", "traces.invalid"]
-    assert result.stats.tool_execution_count == result.tool_call_count == 3
-    assert result.model_call_count == 4 and model.histories[-1] == result.messages[:-1]
+    assert model.histories[-1][1:] == saved_messages()[:-1]
     assert len(pools) == 3 and all(pool.is_closed for pool in pools)

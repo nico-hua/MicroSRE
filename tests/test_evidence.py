@@ -6,17 +6,14 @@ from typing import Any
 import pytest
 from pydantic import JsonValue, ValidationError
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
-from microsre.agent.stats import ExecutionStats
 from microsre.config import AgentConfig
-from microsre.context.manager import ContextManager
 from microsre.diagnosis.evidence import EvidenceStore
 from microsre.tools.builtin.current_time import GetCurrentTime
 from microsre.tools.builtin.read_evidence import ReadEvidence
 from microsre.tools.common.results import MAX_RESULT_BYTES, json_size
 from microsre.tools.registry import ToolRegistry
-from tests.fakes import FakeLLM, FakeTool
+from tests.fakes import FakeLLM, FakeTool, make_agent, saved_evidence, saved_messages
 
 
 def save(store: EvidenceStore, value: JsonValue) -> str:
@@ -138,8 +135,9 @@ def test_byte_limit_does_not_split_records_or_change_original_truncation() -> No
 )
 def test_invalid_reads_do_not_enter_tool(arguments: dict[str, Any]) -> None:
     """格式和类型错误不计执行次数；格式正确但不存在的编号由读取工具拒绝。"""
-    stats = ExecutionStats()
-    registry = ToolRegistry([ReadEvidence(EvidenceStore())], stats=stats)
+    registry = ToolRegistry(
+        [ReadEvidence(EvidenceStore())],
+    )
     invalid = ToolCall(name="read_evidence", tool_call_id="bad", arguments=arguments)
     missing = ToolCall(
         name="read_evidence", tool_call_id="missing", arguments={"evidence_id": "E1000"}
@@ -148,7 +146,6 @@ def test_invalid_reads_do_not_enter_tool(arguments: dict[str, Any]) -> None:
     assert [r.tool_call_id for r in results] == ["bad", "missing"]
     assert all(r.error_code == "invalid_arguments" for r in results)
     assert "private-marker" not in str(results)
-    assert stats.tool_call_count == 2 and stats.tool_execution_count == 1
 
 
 def test_injected_reader_cannot_carry_evidence_into_new_run() -> None:
@@ -160,12 +157,14 @@ def test_injected_reader_cannot_carry_evidence_into_new_run() -> None:
         name="read_evidence", tool_call_id="read", arguments={"evidence_id": identifier}
     )
     model = FakeLLM(Message(role="assistant", tool_calls=[call]))
-    result = AgentLoop(
-        model, registry=registry, config=AgentConfig(max_steps=1), context_manager=ContextManager()
+    result = make_agent(
+        model,
+        registry=registry,
+        config=AgentConfig(max_steps=1),
     ).run("复核")
-    feedback = result.messages[-1].tool_result
+    feedback = saved_messages()[-1].tool_result
     assert feedback and feedback.error_code == "invalid_arguments"
-    assert result.evidence_index == [] and "previous" not in result.model_dump_json()
+    assert saved_evidence().index() == [] and "previous" not in result.model_dump_json()
 
 
 def test_reader_conflict_and_error_protocol() -> None:
@@ -220,24 +219,25 @@ def test_same_batch_visibility_duplicate_reads_and_last_round() -> None:
     )
     source = Source({"order": "one", "payment": "two"}, name="lookup")
     registry = ToolRegistry([source, GetCurrentTime(), ReadEvidence()])
-    agent = AgentLoop(
-        model, registry=registry, config=AgentConfig(max_steps=2), context_manager=ContextManager()
+    agent = make_agent(
+        model,
+        registry=registry,
+        config=AgentConfig(max_steps=2),
     )
     result = agent.run("第一轮调查")
     assert result.stop_reason == "max_steps"
-    feedback = [msg.tool_result for msg in result.messages if msg.tool_result]
+    feedback = [msg.tool_result for msg in saved_messages() if msg.tool_result]
     assert feedback[1].error_code == "invalid_arguments"
     assert [r.evidence_id for r in feedback] == ["E001", *([None] * 6), "E002"]
     assert all(r.result["data"] == ["one"] for r in feedback[3:6])
     assert feedback[6].error_code == "duplicate_call"
-    assert result.tool_call_count == 8 and result.stats.tool_execution_count == 7
-    assert result.stats.context_rounds[-1].message_count == len(result.messages) - 6
-    assert [row["round_number"] for row in result.evidence_index] == [1, 2]
-    assert [row["tool_call_id"] for row in result.evidence_index] == ["query", "query"]
-    assert result.get_evidence("E002").result == "two"
+    assert [row["round_number"] for row in saved_evidence().index()] == [1, 2]
+    assert [row["tool_call_id"] for row in saved_evidence().index()] == ["query", "query"]
+    assert saved_evidence().get("E002").result == "two"
+    previous = saved_evidence()
     feedback[0].result = "修改历史"
     agent.clear_session()
-    following = agent.run("第二轮调查")
-    assert following.get_evidence("E001").result == "two"
-    assert following.get_evidence("E002") is None
-    assert result.get_evidence("E001").result == "one"
+    agent.run("第二轮调查")
+    assert saved_evidence().get("E001").result == "two"
+    assert saved_evidence().get("E002") is None
+    assert previous.get("E001").result == "one"

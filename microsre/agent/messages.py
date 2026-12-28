@@ -1,13 +1,13 @@
 """一次调查中模型、工具和调用方共享的数据结构。"""
 
-from typing import Any, Literal, Self
+from typing import Literal, Self
 
-from pydantic import BaseModel, Field, JsonValue, PrivateAttr, model_validator
+from pydantic import BaseModel, Field, JsonValue, field_validator, model_validator
 
-from microsre.agent.stats import ExecutionStats, TokenUsage
-from microsre.diagnosis.evidence import EVIDENCE_ID_PATTERN, Evidence, EvidenceStore
+from microsre.diagnosis.evidence import EVIDENCE_ID_PATTERN
 from microsre.diagnosis.report import DiagnosisReport
 from microsre.tools.builtin.ask_user import Clarification
+from microsre.tools.common.sanitize import clean_string_input
 
 TerminalAction = Literal["submit_report", "ask_user", "reply_to_user"]
 StopReason = Literal["final_answer", "max_steps", TerminalAction]
@@ -76,13 +76,10 @@ class Message(BaseModel, extra="forbid"):
     content: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_result: ToolResult | None = None
-    usage: TokenUsage | None = None
 
     @model_validator(mode="after")
     def validate_role(self) -> Self:
         """按角色约束消息内容，保证同一轮的请求可以逐一配对。"""
-        if self.usage is not None and self.role != "assistant":
-            raise ValueError("只有助手消息可以携带模型用量")
         if self.role == "tool":
             if self.tool_result is None or self.content is not None or self.tool_calls:
                 raise ValueError("工具消息只能携带结构化执行结果")
@@ -100,7 +97,7 @@ class Message(BaseModel, extra="forbid"):
         return self
 
     def terminal_record(self, results: list[ToolResult]) -> Self:
-        """终止批次保留调用配对和用量，只记录已校验的参数，不保存附言或被拒绝的输入。"""
+        """终止批次保留调用配对，只记录已校验的参数，不保存附言或被拒绝的输入。"""
         calls = []
         for call, result in zip(self.tool_calls, results, strict=True):
             arguments: dict[str, JsonValue] = {}
@@ -115,37 +112,25 @@ class Message(BaseModel, extra="forbid"):
 
 
 class AgentResult(BaseModel, extra="forbid", hide_input_in_errors=True):
-    """按停止原因返回单一结果，同时保留调查记录、统计和证据查询能力。"""
+    """按停止原因只返回一种业务输出，不携带内部消息或证据快照。"""
 
+    stop_reason: StopReason
     final_answer: str | None = None
     report: DiagnosisReport | None = None
     clarification: Clarification | None = None
-    messages: list[Message]
-    model_call_count: int
-    tool_call_count: int
-    stop_reason: StopReason
-    stats: ExecutionStats = Field(default_factory=ExecutionStats)
-    _evidence_store: EvidenceStore | None = PrivateAttr(default=None)
+
+    @field_validator("final_answer", mode="before")
+    @classmethod
+    def clean_answer(cls, value: object) -> object:
+        """与报告及澄清请求共用敏感信息和推理片段过滤规则。"""
+        return clean_string_input(value)
 
     @classmethod
-    def from_run(
-        cls,
-        messages: list[Message],
-        stats: ExecutionStats,
-        stop_reason: StopReason,
-        output: JsonValue,
-    ) -> Self:
-        """只从本轮回答或工具的执行结果构造输出，不解析历史中的调用参数。"""
+    def from_run(cls, stop_reason: StopReason, output: JsonValue = None) -> Self:
+        """输出来自直接答复或已校验的工具结果，不从消息历史反推。"""
         field = _OUTPUT_FIELDS[stop_reason]
         return cls.model_validate(
-            {
-                "messages": messages,
-                "model_call_count": stats.model_call_count,
-                "tool_call_count": stats.tool_call_count,
-                "stop_reason": stop_reason,
-                "stats": stats,
-                **({field: output} if field else {}),
-            }
+            {"stop_reason": stop_reason, **({field: output} if field else {})}
         )
 
     @model_validator(mode="after")
@@ -159,12 +144,3 @@ class AgentResult(BaseModel, extra="forbid", hide_input_in_errors=True):
             if isinstance(value, str) and not value.strip():
                 raise ValueError("调查输出不能为空白")
         return self
-
-    def get_evidence(self, evidence_id: str) -> Evidence | None:
-        """读取本次返回时的会话证据副本，未知编号返回 None。"""
-        return self._evidence_store.get(evidence_id) if self._evidence_store else None
-
-    @property
-    def evidence_index(self) -> list[dict[str, Any]]:
-        """返回本次结束时的会话证据索引，不向调用方开放写入接口。"""
-        return self._evidence_store.index() if self._evidence_store else []

@@ -8,15 +8,13 @@ import httpx
 import pytest
 from pydantic import JsonValue
 
-from microsre.agent.loop import AgentLoop
 from microsre.agent.messages import Message, ToolCall, ToolResult
 from microsre.agent.prompts import build_system_prompt
 from microsre.config import AgentConfig
-from microsre.context.manager import ContextManager
 from microsre.tools.prometheus.client import PrometheusClient, PrometheusResponseError
 from microsre.tools.prometheus.tools import ListMetrics
 from microsre.tools.registry import ToolRegistry
-from tests.fakes import FakeLLM
+from tests.fakes import FakeLLM, make_agent
 
 _URL = "https://metrics.invalid/private-marker"
 
@@ -262,8 +260,10 @@ def test_concurrent_discovery_returns_paired_evidence_to_model() -> None:
     llm = FakeLLM(requests, again, Message(role="assistant", content="部分查询超时。"))
     with PrometheusClient(_URL, transport=httpx.MockTransport(respond)) as client:
         registry = ToolRegistry([ListMetrics(client)])
-        result = AgentLoop(
-            llm, registry=registry, config=AgentConfig(), context_manager=ContextManager()
+        result = make_agent(
+            llm,
+            registry=registry,
+            config=AgentConfig(),
         ).run("发现指标")
     user = Message(role="user", content="发现指标")
     timeout = ToolResult(
@@ -281,7 +281,7 @@ def test_concurrent_discovery_returns_paired_evidence_to_model() -> None:
         },
     )
     assert llm.histories[1] == [
-        Message(role="system", content=build_system_prompt(10)),
+        Message(role="system", content=build_system_prompt(10, [t["name"] for t in llm.tools[0]])),
         user,
         requests,
         Message(role="tool", tool_result=timeout),
@@ -299,5 +299,4 @@ def test_concurrent_discovery_returns_paired_evidence_to_model() -> None:
         },
     )
     assert llm.histories[2] == [*llm.histories[1], again, Message(role="tool", tool_result=final)]
-    assert result.stats.tool_call_count == result.stats.tool_execution_count == 3
     assert result.stop_reason == "final_answer" and "private-marker" not in str(llm.histories)
