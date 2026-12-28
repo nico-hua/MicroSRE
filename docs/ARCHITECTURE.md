@@ -134,7 +134,7 @@ MCP（模型上下文协议）默认禁用，没有启用的服务时加载器�
 | `ToolRunState(evidence_store=…)` | Runner 每次执行时创建一次，保存本次连续调用签名、次数和证据库，跨轮复用。 |
 | `get_definitions()` | 按注册顺序返回仅含名称、描述及参数 Schema 的定义副本。 |
 | `terminal_action(calls)` | 按本地注册标记检查整批是否含终止工具。只有三个受信实现能获得标记，其他工具的名称、描述和返回内容都不能触发终止。 |
-| `execute_for_step(calls, *, round_number, state)` | 调查入口。调用 `execute_batch()`，核对整批结果，按序保存完整证据，再尝试精简可回读结果。 |
+| `execute_for_step(calls, *, round_number, state)` | 调查入口。返回 `(action, results)`。对普通批次核对配对、按序保存完整证据，再尝试精简可回读结果。 |
 | `execute_batch(calls, *, state=None)` | 处理一轮的全部请求。结果与输入等长、同序，成功和失败都保留原 `tool_call_id`。 |
 
 
@@ -188,10 +188,13 @@ flowchart TD
     View --> Model["保存最新摘要与边界，调用 chat_with_retry"]
     Model --> Decision{"存在工具调用？"}
     Decision -->|否| Text["清理并追加助手答复"]
-    Decision -->|是| Batch["ToolRegistry 执行整批并核对 ID"]
-    Batch --> Evidence["按请求顺序保存完整证据"]
+    Decision -->|是| Check{"注册器检测到终止工具且有多个调用？"}
+    Check -->|是| Reject["整批拒绝，按调用 ID 返回错误"]
+    Check -->|否| Batch["执行工具并核对 ID"]
+    Batch --> Evidence["按请求顺序保存可取证的完整结果"]
     Evidence --> Compress["可回读且有收益时压缩工具结果"]
     Compress --> Record["Runner 核对配对，整批追加助手调用及回执"]
+    Reject --> Record
     Record --> Stop{"终止动作成功？"}
     Stop -->|是| Finish["封装 AgentRunResult"]
     Text --> Finish
@@ -274,9 +277,10 @@ sequenceDiagram
             R->>R: 追加清理后的答复并结束
         else 工具请求
             R->>T: execute_for_step(calls, round_number=step, state=state)
+            T->>T: 识别终止动作，调度前拒绝违规批次
             T->>E: 按需回读、校验引用或保存完整快照
-            T-->>R: 有序结果，按需压缩
-            R->>R: 取出终止业务输出，整批追加配对消息
+            T-->>R: 终止动作及有序结果
+            R->>R: 整批追加配对消息，终止成功时从原结果构造业务输出
         end
     end
     R-->>L: AgentRunResult

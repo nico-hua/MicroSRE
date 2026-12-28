@@ -73,7 +73,7 @@ MicroSRE 是面向分布式微服务的智能故障诊断 Agent。项目旨在�
 - [历史压缩](docs/CONTEXT.md#历史压缩与增量摘要)只在本轮候选输入严格超预算时触发。默认窗口为 128K（131,072 Token），输入预算须扣除输出预留和安全余量。固定系统提示词、当前输入及紧邻的成功澄清批次和工具定义，只按完整调用批次裁剪模型视图，禁止改写调查历史或证据。按原始下标校验摘要前缀，历史或工具定义变化时失效相关缓存。
 - 摘要复用同一客户端，独立检查输入与输出空间，禁止携带或执行工具。校验结构、证据来源及最终预算后再同时提交摘要与边界，无法安全压缩时抛出 `ContextWindowExceededError`。主模型重试复用最终 `ModelContext`，每次请求独立复制输入。
 - 模型每次请求使用 `LLM_TIMEOUT_SECONDS`。SDK 自动重试保持关闭，由 `LLMClient` 按 `LLM_MAX_RETRIES` 对可恢复的模型错误进行指数退避。重试不重放工具。
-- 每轮将全部工具请求一次性交给 `ToolRegistry.execute_for_step(calls, round_number=step, state=state)`。内部复用 `execute_batch()` 按请求顺序校验、标准化和跨轮判重，按原始索引收齐结果。整批 `tool_call_id` 核对通过后，按请求顺序为可取证的成功结果编号。`AgentRunner` 复核配对后整批追加消息，末轮同样完整回填。
+- 每轮将全部工具请求一次性交给 `ToolRegistry.execute_for_step(calls, round_number=step, state=state)`，取得终止动作和有序结果。注册器与 `execute_batch()` 共用批处理逻辑，调度前统一识别终止动作，按请求顺序校验、标准化和跨轮判重。整批 `tool_call_id` 核对通过后，按请求顺序为可取证的成功结果编号。`AgentRunner` 复核配对并整批追加消息后判断是否停止，末轮同样完整回填。
 - 无工具请求时以 `final_answer` 停止。[终止工具](docs/TOOLS.md#终止工具)必须独占一轮，多项或混合调用在调度前整批拒绝。成功时保留已校验的业务输出，在历史中写入安全参数和短回执，立即以 `submit_report`、`ask_user` 或 `reply_to_user` 停止。失败逐项回填安全错误，由下一轮模型决定如何修正。末轮仍无成功输出时以 `max_steps` 停止，不额外请求修复。
 - 内置工具在 `tools/builtin/` 按职责分文件维护，通过 `builtin_factories()` 默认注册。工具实例和定义跨输入复用。只有受信本地 `ReadEvidence` 与 `SubmitReport` 在执行时由注册器显式传入 `state.evidence_store`。模型、MCP 和自定义工具不得通过同名、属性或参数获得证据库。系统提示词按实际工具清单及轮数构建。终止能力仅授予已注册的受信本地实现。提交报告时校验正文及引用列表中的编号均属于当前会话。终止工具不取证、不压缩、不等待用户输入，澄清不得索取凭据。
 - `tools.toml` 中 `[tools]` 的 `max_concurrency` 为正整数，默认 4，设为 1 时严格按请求顺序串行。并发上限不限制请求总数。新工具默认独占执行，确认线程安全后才声明 `supports_concurrency = True`。共享同一 MCP 客户端的工具用 `concurrency_group` 标识该实例，每组只提交队首，排队不占用线程。

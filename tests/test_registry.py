@@ -125,8 +125,11 @@ def test_rejected_batch_cannot_consume_a_duplicate_slot_or_save_evidence() -> No
     query = ToolCall(tool_call_id="q", name=tool.name, arguments={"service": "order"})
     end = ToolCall(tool_call_id="end", name="reply_to_user", arguments={"message": "完成"})
     with patch.object(registry, "_prepare", side_effect=AssertionError) as prepare:
-        batch = registry.execute_for_step([query, end], round_number=1, state=state)
+        action, batch = registry.execute_for_step([query, end], round_number=1, state=state)
+        direct = registry.execute_batch([query, end], state=state)
         prepare.assert_not_called()
+    assert action == "reply_to_user" and direct == batch
+    assert [result.tool_call_id for result in batch] == ["q", "end"]
     assert [result.error_code for result in batch] == ["invalid_arguments"] * 2
     assert state.evidence_store is not None and state.evidence_store.ids() == set()
     assert not tool.calls
@@ -160,8 +163,9 @@ def test_step_records_only_eligible_results_in_the_given_round(enabled: bool) ->
         ToolCall(tool_call_id="c", name=other.name, arguments={"service": "order"}),
     ]
     assert registry.execute_batch(calls[:1])[0].evidence_id is None
-    first = registry.execute_for_step(calls, round_number=2, state=state)
-    last = registry.execute_for_step(calls[:1], round_number=3, state=state)
+    first_action, first = registry.execute_for_step(calls, round_number=2, state=state)
+    last_action, last = registry.execute_for_step(calls[:1], round_number=3, state=state)
+    assert first_action is last_action is None
     assert [item.tool_call_id for item in first] == ["a", "b", "c"]
     assert [item.error_code for item in first] == [None, "tool_timeout", None]
     ids = [item.evidence_id for item in first + last]
@@ -182,7 +186,7 @@ def test_step_checks_entire_batch_before_saving(ids: tuple[str, ...]) -> None:
     state = ToolRunState()
     calls = [ToolCall(tool_call_id=i, name=tool.name) for i in ("a", "b")]
     replies = [ToolResult(tool_call_id=i, status="success", result="OK") for i in ids]
-    with patch.object(registry, "execute_batch", return_value=replies) as batch:
+    with patch.object(registry, "_execute_batch", return_value=(None, replies)) as batch:
         with pytest.raises(ValueError, match="不匹配"):
             registry.execute_for_step(calls, round_number=1, state=state)
         batch.assert_called_once_with(calls, state=state)
@@ -440,7 +444,8 @@ def test_step_saves_whole_batch_before_optional_compression(reader: bool, broken
         for service in ("order", "payment")
     ]
     with patch.object(compressor, "compress", side_effect=compress) as invoke:
-        results = registry.execute_for_step(calls, round_number=2, state=state)
+        action, results = registry.execute_for_step(calls, round_number=2, state=state)
+        assert action is None
         assert invoke.call_count == (2 if reader else 0)
     assert [r.evidence_id for r in results] == ["E001", "E002"]
     for result in results:
@@ -450,12 +455,10 @@ def test_step_saves_whole_batch_before_optional_compression(reader: bool, broken
             assert result.result["shown_count"] < len(rows)
         else:
             assert result.result == payload
-    assert (
-        registry.execute_for_step(
-            [ToolCall(name="missing", tool_call_id="x")], round_number=3, state=state
-        )[0].error_code
-        == "unknown_tool"
+    action, missing = registry.execute_for_step(
+        [ToolCall(name="missing", tool_call_id="x")], round_number=3, state=state
     )
+    assert action is None and missing[0].error_code == "unknown_tool"
     assert len(state.evidence_store.index()) == 2
 
 

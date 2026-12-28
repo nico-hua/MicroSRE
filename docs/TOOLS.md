@@ -509,7 +509,7 @@ MicroSRE 默认依次注册五个内置工具，分别是 `get_current_time`、[
 
 ### 如何读取一页
 
-- [AgentRunner](../microsre/agent/runner.py) 每轮调用 `ToolRegistry.execute_for_step(calls, round_number=step, state=state)`。注册器复用 `execute_batch()` 执行请求，核对整批 ID 后才按请求顺序保存证据。直接调用 `execute()` 或 `execute_batch()` 不会自动编号。
+- [AgentRunner](../microsre/agent/runner.py) 每轮调用 `ToolRegistry.execute_for_step(calls, round_number=step, state=state)`。注册器和 `execute_batch()` 共用批处理逻辑，核对整批 ID 后才按请求顺序保存证据。直接调用 `execute()` 或 `execute_batch()` 不会自动编号。
 - [ReadEvidence](../microsre/tools/builtin/read_evidence.py) 只查当前会话的 [EvidenceStore](../microsre/diagnosis/evidence.py)。整批执行完才保存新证据，同批请求不能提前读取。不存在的编号和非法参数返回 `invalid_arguments`。连续第 4 次相同读取仍会收到 `duplicate_call`。
 - `data` 统一返回列表。按原结果的 `metrics` 名称或 `data` 记录分页，矩阵的一条序列视为一条记录。Prometheus 标量或字符串样本对作为整体，例如 `[[1767225600,"0"]]`。MCP 读取 `content`，保留服务名和工具名。普通文本和非列表结果各占一条。
 - `total` 仅统计快照内可读的记录。`count` 是当页实际返回数。若 `has_more=true`，下次将 `offset` 增加 `count`。偏移达到或超过总数时返回空页。
@@ -563,7 +563,7 @@ MCP（模型上下文协议）允许 Agent 调用外部服务提供的工具。*
 
 - 注册器按原始请求顺序完成参数校验与判重。对普通工具使用已有的执行接口，只有受信的 `ReadEvidence` 和 `SubmitReport` 在执行时接收同一个 `evidence_store` 关键字参数。该对象不会进入参数 Schema 或 MCP 请求。
 - `execute_for_step` 在所有结果配对通过后按顺序编号并保存证据。若当前清单含可信读取工具，再将当前证据库交给共享的压缩器。压缩无收益或失败时保留原结果。
-- Runner 从终止工具成功结果取得完整输出，确认批次配对后，把助手调用和所有回执一次性追加到本次增量。只有整个请求正常完成后，Loop 才提交完整会话。
+- 注册器每批只识别一次终止动作。`execute_for_step` 返回的 `action` 在混合批次被拒绝时也会保留，供 Runner 清理被拒绝的参数和附言。Runner 核对配对并一次性追加整批消息，只在历史副本中使用短回执。单个终止工具成功时，主循环从原结果构造业务输出并停止。只有整个请求正常完成后，Loop 才提交完整会话。
 
 ## 直接验证只读工具
 

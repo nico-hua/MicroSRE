@@ -175,18 +175,22 @@ class ToolRegistry:
 
     def execute_for_step(
         self, calls: Sequence[ToolCall], *, round_number: int, state: ToolRunState
-    ) -> list[ToolResult]:
-        """执行本轮请求，整批配对通过后按请求顺序为可取证的成功结果编号。"""
+    ) -> tuple[TerminalAction | None, list[ToolResult]]:
+        """返回检测到的终止动作和有序结果。动作存在不代表执行成功。"""
         if type(round_number) is not int or round_number < 1:
             raise ValueError("round_number 必须为正整数")
         call_ids = [call.tool_call_id for call in calls]
         if len(set(call_ids)) != len(call_ids):
             raise ValueError("同一轮的工具调用标识不能重复")
 
-        results = self.execute_batch(calls, state=state)
+        action, results = self._execute_batch(calls, state=state)
         # 一次核对数量、顺序和标识，防止批次末尾错配却已保存了前几条证据。
         if [result.tool_call_id for result in results] != call_ids:
             raise ValueError("工具结果与本轮请求不匹配")
+        if action is not None:
+            # 终止工具不取证，混合批次也已在调度前整批拒绝。
+            return action, results
+
         store = state.evidence_store
 
         for call, result in zip(calls, results, strict=True):
@@ -202,7 +206,7 @@ class ToolRegistry:
         # 整批完整证据已落入当前证据库，只有可信的读取工具可用时才允许省略记录。
         reader = self.get(ReadEvidence.name)
         if reader is None or type(reader.tool) is not ReadEvidence:
-            return results
+            return None, results
         for index, (call, result) in enumerate(zip(calls, results, strict=True)):
             if not result.evidence_id:
                 continue
@@ -211,22 +215,28 @@ class ToolRegistry:
             except Exception:
                 # 压缩只是优化。保留原结果，不把异常正文、参数或证据写入日志。
                 logging.getLogger(__name__).warning("工具结果压缩失败，保留原结果。")
-        return results
+        return None, results
 
     def execute_batch(
         self, calls: Sequence[ToolCall], *, state: ToolRunState | None = None
     ) -> list[ToolResult]:
-        """按请求顺序校验和判重，再有界执行。独立调用未提供状态时仅在批内判重。"""
-        if state is None:
-            state = ToolRunState()
-        results: dict[int, ToolResult] = {}
-        pending: list[_PreparedCall] = []
+        """直接执行工具并按序返回结果，未提供状态时仅在批内判重。"""
+        _, results = self._execute_batch(calls, state=state or ToolRunState())
+        return results
+
+    def _execute_batch(
+        self, calls: Sequence[ToolCall], *, state: ToolRunState
+    ) -> tuple[TerminalAction | None, list[ToolResult]]:
+        """统一识别终止动作，按请求顺序校验、判重，再有界执行。"""
         # 先检查整批，避免拒绝终止动作前已经执行了查询或改变了连续判重状态。
-        if len(calls) > 1 and self.terminal_action(calls) is not None:
-            return [
+        action = self.terminal_action(calls)
+        if action is not None and len(calls) > 1:
+            return action, [
                 _failure(call, "invalid_arguments", "终止工具必须单独调用，本批次未执行")
                 for call in calls
             ]
+        results: dict[int, ToolResult] = {}
+        pending: list[_PreparedCall] = []
         for index, call in enumerate(calls):
             try:
                 item = self._prepare(index, call, state)
@@ -247,7 +257,7 @@ class ToolRegistry:
             else:
                 for job in jobs:
                     results[job.index] = self._execute_prepared(job)
-        return [results[index] for index in range(len(calls))]
+        return action, [results[index] for index in range(len(calls))]
 
     def _prepare(
         self, index: int, call: ToolCall, state: ToolRunState

@@ -44,24 +44,22 @@ class AgentRunResult:
     evidence: tuple[Evidence, ...]
 
 
-def _tool_batch(
+def _build_tool_messages(
     assistant: Message, results: list[ToolResult], action: TerminalAction | None
-) -> tuple[list[Message], AgentResult | None]:
+) -> list[Message]:
     """核对整批调用再构造历史。终止请求只记录校验后的参数和精简回执。"""
     calls = assistant.tool_calls
     if not calls or [call.tool_call_id for call in calls] != [r.tool_call_id for r in results]:
         raise ValueError("工具请求与结果不匹配")
-    outcome = None
-    batch = [assistant.terminal_record(results) if action else assistant]
+    batch = [assistant.terminal_record(results) if action is not None else assistant]
     for result in results:
         if action is not None and result.status == "success":
             if len(calls) != 1 or calls[0].name != action:
                 raise ValueError("终止工具必须单独调用")
-            # 先取出完整业务输出，短回执只用于历史，不替换注册器的原始结果。
-            outcome = AgentResult.from_run(action, result.result)
+            # 只替换历史副本，主循环仍需从原结果取得完整业务输出。
             result = result.model_copy(update={"result": TERMINAL_RECEIPTS[action]})
         batch.append(Message(role="tool", tool_result=result))
-    return batch, outcome
+    return batch
 
 
 class AgentRunner:
@@ -105,12 +103,10 @@ class AgentRunner:
                 new_messages.append(Message(role="assistant", content=result.final_answer))
                 break
 
-            results = self._registry.execute_for_step(calls, round_number=step, state=state)
-            action = self._registry.terminal_action(calls)
-            batch, outcome = _tool_batch(assistant, results, action)
-            new_messages.extend(batch)
-            if outcome is not None:
-                result = outcome
+            action, results = self._registry.execute_for_step(calls, round_number=step, state=state)
+            new_messages.extend(_build_tool_messages(assistant, results, action))
+            if action is not None and len(calls) == 1 and results[0].status == "success":
+                result = AgentResult.from_run(action, results[0].result)
                 break
         else:
             result = AgentResult(stop_reason="max_steps")

@@ -152,8 +152,50 @@ def test_runner_rejects_broken_batches(ids: list[str]) -> None:
     replies = [ToolResult(tool_call_id=i, status="success") for i in ids]
     session = Session()
     with (
-        patch.object(registry, "execute_for_step", return_value=replies),
+        patch.object(registry, "execute_for_step", return_value=(None, replies)),
         pytest.raises(ValueError, match="不匹配"),
     ):
         _runner(llm, registry).run(AgentRunSpec(session, Message(role="user", content="问"), 2))
     assert len(llm.histories) == 1 and not session.messages
+
+
+def test_runner_recognizes_terminal_action_once_per_batch() -> None:
+    """混合批次只识别一次终止动作，安全回填后允许模型在末轮修正。"""
+    mixed = Message(
+        role="assistant",
+        content="未校验附言",
+        tool_calls=[
+            ToolCall(name="get_current_time", tool_call_id="time"),
+            ToolCall(name="reply_to_user", tool_call_id="bad", arguments={"message": "错误回复"}),
+        ],
+    )
+    reply = ToolCall(name="reply_to_user", tool_call_id="ok", arguments={"message": "已修正"})
+    model = FakeLLM(mixed, Message(role="assistant", tool_calls=[reply]))
+    registry = ToolRegistry()
+    spec = AgentRunSpec(Session(), Message(role="user", content="问"), 2)
+    with patch.object(registry, "terminal_action", wraps=registry.terminal_action) as identify:
+        completed = _runner(model, registry).run(spec)
+    assert identify.call_count == 2
+    rejected, first, second = model.histories[1][-3:]
+    assert rejected.content is None and all(not call.arguments for call in rejected.tool_calls)
+    assert [m.tool_result.tool_call_id for m in (first, second)] == ["time", "bad"]
+    assert all(m.tool_result.error_code == "invalid_arguments" for m in (first, second))
+    assert completed.result.stop_reason == "reply_to_user"
+    assert completed.result.final_answer == "已修正"
+    assert completed.new_messages[-1].tool_result.result == "已成功回复用户"
+
+
+def test_terminal_receipt_does_not_replace_original_result() -> None:
+    """历史写短回执时保留注册器返回的原始结果，供主循环构造澄清请求。"""
+    call = ToolCall(name="ask_user", tool_call_id="ask")
+    model = FakeLLM(Message(role="assistant", tool_calls=[call]))
+    registry = ToolRegistry()
+    payload = {"question": "查询哪个服务？", "options": ["订单", "支付"]}
+    results = [ToolResult(tool_call_id="ask", status="success", result=payload)]
+    spec = AgentRunSpec(Session(), Message(role="user", content="查服务"), 1)
+    with patch.object(registry, "execute_for_step", return_value=("ask_user", results)):
+        completed = _runner(model, registry).run(spec)
+    assert results[0].result == payload
+    assert completed.result.clarification.model_dump() == payload
+    assert completed.new_messages[-2].tool_calls[0].arguments == payload
+    assert completed.new_messages[-1].tool_result.result == "等待用户回复"
